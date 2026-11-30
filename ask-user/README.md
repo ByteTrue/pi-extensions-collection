@@ -6,7 +6,7 @@ options with arrow keys + Enter instead of typing `第一个…第二个…` by 
 
 It exists because without a tool the model's question format drifts every
 session — one structured tool with a fixed schema pins the format, and each
-answer becomes a few keystrokes across both TUI and RPC (BySpace) modes.
+answer becomes a few keystrokes across both TUI and RPC modes.
 
 ## What it does
 

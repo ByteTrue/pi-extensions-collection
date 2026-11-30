@@ -4,8 +4,9 @@ pi-extensions-collection: Pi coding-agent extensions installed as one git packag
 
 ## Commands
 
-- `npm test` — root tests (`scripts/*.test.mjs`) plus every workspace's tests
+- `npm test` — root gates (`scripts/*.test.mjs`), `typecheck`, plus every workspace's tests
 - `npm run typecheck` — TypeScript across all workspaces
+- Cross-repo RPC contract test (when modifying `background-terminal` or `subagent` host-facing events/commands): run `go test ./internal/agent/pi` in `../byspace` with `BYSPACE_TEST_PI_CLI` and `BYSPACE_TEST_BACKGROUND_TERMINAL` set
 
 ## Agent skills
 

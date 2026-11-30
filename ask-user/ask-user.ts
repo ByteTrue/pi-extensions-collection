@@ -11,7 +11,7 @@
  * "第一个…第二个…" by hand. One tool with a fixed schema makes the
  * question format stable, and the built-in ctx.ui.select/input/
  * editor dialogs turn each answer into arrow keys + Enter across both TUI and
- * RPC (BySpace) modes.
+ * RPC modes.
  *
  * Surface: one ask_user tool taking `questions`, each with `question`, a
  * required `options [{label, description?}]` list of at least two entries, and

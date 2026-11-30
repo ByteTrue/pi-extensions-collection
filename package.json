@@ -23,7 +23,7 @@
     ]
   },
   "scripts": {
-    "test": "node --test scripts/*.test.mjs && npm run test --workspaces --if-present",
+    "test": "node --test scripts/*.test.mjs && npm run typecheck && npm run test --workspaces --if-present",
     "typecheck": "npm run typecheck --workspaces --if-present"
   },
   "peerDependencies": {
