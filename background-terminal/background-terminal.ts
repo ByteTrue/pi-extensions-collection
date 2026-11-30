@@ -1047,10 +1047,17 @@ const BACK = "Back";
 const VIEW_OUTPUT = "View output";
 const KILL = "Kill";
 
-export async function runBackgroundCommand(ctx: ExtensionCommandContext): Promise<void> {
-  if (!ctx.hasUI) return;
-
+export async function runBackgroundCommand(ctx: ExtensionCommandContext, args = ""): Promise<void> {
   const sessionId = ctx.sessionManager.getSessionId();
+  const trimmed = args.trim();
+  if (trimmed) {
+    const stopMatch = /^(?:(?:stop|kill)\s+)?(\S+)$/.exec(trimmed);
+    const taskId = stopMatch ? stopMatch[1]! : trimmed;
+    await manager.stopAndWait(taskId, sessionId);
+    return;
+  }
+  if (!ctx.hasUI || ctx.mode === "rpc") return;
+
   while (true) {
     const tasks = manager.list(sessionId).filter((task) => task.status === "running");
     if (tasks.length === 0) {
@@ -1068,10 +1075,13 @@ export async function runBackgroundCommand(ctx: ExtensionCommandContext): Promis
   }
 }
 
-function registerBackgroundCommand(pi: ExtensionAPI): void {
+function registerBackgroundCommand(pi: ExtensionAPI, onRefresh?: () => void): void {
   pi.registerCommand("background", {
     description: "Browse running background commands, view their output, or stop one",
-    handler: async (_args, ctx) => runBackgroundCommand(ctx),
+    handler: async (args, ctx) => {
+      await runBackgroundCommand(ctx, args);
+      if (ctx.mode === "rpc") onRefresh?.();
+    },
   });
 }
 
@@ -1210,18 +1220,7 @@ export default function registerBackgroundTerminal(pi: ExtensionAPI): void {
     () => updateStatus?.(),
   );
 
-  pi.events?.on("bytetrue.background-terminal.manage", (value) => {
-    const request = value as { sessionId: string; taskId?: string; respond: (result: Promise<unknown>) => void };
-    if (!request || typeof request.respond !== "function" || !currentSessionId || request.sessionId !== currentSessionId) return;
-    const sessionId = currentSessionId;
-    request.respond((async () => {
-      if (request.taskId !== undefined) {
-        await manager.stopAndWait(request.taskId, sessionId);
-      }
-      return manager.list(sessionId).map(({ id, command, status, createdAt }) => ({ id, command, status, createdAt }));
-    })());
-  });
-  registerBackgroundCommand(pi);
+  registerBackgroundCommand(pi, () => updateStatus?.());
   // No foreground-timeout hook here: the default for bash/powershell lives in the
   // separate bash-timeout extension, so an install of this package contains no hook
   // source at all.
@@ -1255,6 +1254,16 @@ export default function registerBackgroundTerminal(pi: ExtensionAPI): void {
     currentSessionId = sessionId;
     for (const task of manager.pendingNotifications(sessionId)) enqueueExit(task);
     updateStatus = () => {
+      if (ctx.mode === "rpc") {
+        const tasks = manager.list(sessionId).map(({ id, command, status, createdAt }) => ({
+          id,
+          command,
+          status,
+          createdAt,
+        }));
+        ctx.ui.setStatus("background-terminal", JSON.stringify(tasks));
+        return;
+      }
       const running = manager.list(sessionId).filter((task) => task.status === "running").length;
       ctx.ui.setStatus("background-terminal", running === 0 ? undefined : `bg:${running}`);
     };

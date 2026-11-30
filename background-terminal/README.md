@@ -38,7 +38,7 @@ The Agent calls `background_run`, keeps working or waits, and reports the outcom
 | `background_status` | `id` | Status, exit code, line count, output path, and recent output |
 | `background_kill` | `id` | Stops a running task; reports success after termination is confirmed, or an error after 5 seconds without confirmation |
 
-`/background` lists running commands. **View output** opens a snapshot of the recent tail (last 50 lines, up to 4,000 characters), with terminal control sequences stripped and an omission marker when earlier output is excluded. It shows the full log path and the 50 MiB file limit; it never loads the whole log into the editor. Use `read` on that path for saved output. The log keeps its first 50 MiB while the preview keeps following the latest output.
+`/background` lists running commands in TUI mode (`/background stop <id>` stops a specific task directly). In RPC mode (`ctx.mode === "rpc"`), `ctx.ui.setStatus("background-terminal", JSON.stringify(tasks))` publishes the active session's task roster (`[{ id, command, status, createdAt }]`) on `session_start` and on every task change, and `/background` refreshes that snapshot. **View output** opens a snapshot of the recent tail (last 50 lines, up to 4,000 characters), with terminal control sequences stripped and an omission marker when earlier output is excluded. It shows the full log path and the 50 MiB file limit; it never loads the whole log into the editor. Use `read` on that path for saved output. The log keeps its first 50 MiB while the preview keeps following the latest output.
 
 No built-in tool is overridden, shadowed, or registered under a built-in name.
 

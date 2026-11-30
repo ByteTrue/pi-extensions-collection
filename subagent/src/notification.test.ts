@@ -297,7 +297,7 @@ describe("subagent completion delivery", () => {
     }
   });
 
-  it("chunks oversized summaries and keeps clone-safe BySpace terminal details", async () => {
+  it("chunks oversized summaries and keeps clone-safe terminal details", async () => {
     const sessionId = "subagent-summary-chunks";
     const runtime = harness();
     await runtime.handlers.get("session_start")?.({}, ctxFor(sessionId));

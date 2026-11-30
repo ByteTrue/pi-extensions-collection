@@ -153,4 +153,15 @@ describe("/background command", () => {
     expect(ui.confirm).toHaveBeenCalledOnce();
     expect(ui.notify).not.toHaveBeenCalled();
   });
+
+  it("stops a task directly when invoked with /background stop <id>", async () => {
+    manager.init(() => {});
+    const started = manager.start('node -e "setInterval(() => {}, 1000)"', process.cwd(), SESSION_ID);
+    const { ctx, ui } = makeContext(() => undefined);
+
+    await runBackgroundCommand(ctx, `stop ${started.id}`);
+
+    expect(manager.get(started.id, SESSION_ID)?.status).toBe("killed");
+    expect(ui.select).not.toHaveBeenCalled();
+  });
 });

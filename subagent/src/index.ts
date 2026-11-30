@@ -15,7 +15,6 @@ import {
   type SubagentSettings,
 } from "./settings.js";
 import { runSubagentCommand } from "./command.js";
-import { ByspaceReporter, buildByspaceReportRecord } from "./byspace-report.js";
 import {
   BUILTIN_AGENTS_DIR,
   listBuiltinAgentNames,
@@ -1533,12 +1532,12 @@ async function scanSubagentOrphans(orphanDir: string): Promise<void> {
     return value;
   };
   for (const name of names) {
-    const paseoOwner = /^paseo-([1-9][0-9]{0,9})-[A-Za-z0-9]{6}$/.exec(name);
-    if (paseoOwner) {
+    const runOwner = /^run-([1-9][0-9]{0,9})-[A-Za-z0-9]{6}$/.exec(name);
+    if (runOwner) {
       const path = join(orphanDir, name);
       try {
         const info = lstatSync(path);
-        if (info.isDirectory() && Date.now() - info.mtimeMs > 7 * 24 * 60 * 60 * 1000 && subagentAlive(Number(paseoOwner[1])) === false) {
+        if (info.isDirectory() && Date.now() - info.mtimeMs > 7 * 24 * 60 * 60 * 1000 && subagentAlive(Number(runOwner[1])) === false) {
           // A resumed task's replay pointer must survive as long as its transcript.
           const aliasRoot = join(path, process.platform === "win32" ? "session" : "session.jsonl");
           const snapshot = (() => {
@@ -2292,58 +2291,58 @@ export interface SubagentTaskRecord {
   /** Latest streamed progress; the single source for status bar and menu views. */
   progress?: ProgressDetails;
   notificationPending?: boolean;
-  paseo?: { dir: string; snapshot?: string; settled?: boolean; resume?: boolean; sessionAlias?: string };
+  asyncRun?: { dir: string; snapshot?: string; settled?: boolean; resume?: boolean; sessionAlias?: string };
 }
 
 export type BackgroundSubagentTask = SubagentTaskRecord;
 
-function paseoOutcome(task: SubagentTaskRecord): "completed" | "failed" | "stopped" {
+function asyncRunOutcome(task: SubagentTaskRecord): "completed" | "failed" | "stopped" {
   return task.status === "succeeded" ? "completed" : task.status === "failed" ? "failed" : "stopped";
 }
 
-function paseoSessionFile(task: SubagentTaskRecord): string | undefined {
+function asyncRunSessionFile(task: SubagentTaskRecord): string | undefined {
   const run = task.progress?.runs[0];
   const file = run ? sessionLogPath(run) : task.sessionId ? sessionLogPath({ sessionId: task.sessionId, cwd: task.cwd }) : undefined;
-  if (!file || !task.paseo?.resume) return file;
-  if (task.paseo.sessionAlias) return task.paseo.sessionAlias;
-  // Paseo follows each path once, even when separate tasks resume the same transcript.
+  if (!file || !task.asyncRun?.resume) return file;
+  if (task.asyncRun.sessionAlias) return task.asyncRun.sessionAlias;
+  // Give each resumed run its own path alias so hosts that deduplicate by path still follow it.
   const win = process.platform === "win32";
-  const link = join(task.paseo.dir, win ? "session" : "session.jsonl");
+  const link = join(task.asyncRun.dir, win ? "session" : "session.jsonl");
   try {
     symlinkSync(win ? dirname(file) : file, link, win ? "junction" : "file");
-    return task.paseo.sessionAlias = win ? join(link, basename(file)) : link;
+    return task.asyncRun.sessionAlias = win ? join(link, basename(file)) : link;
   } catch {
     return file;
   }
 }
 
-function publishPaseoStatus(task: SubagentTaskRecord): boolean {
-  if (!task.paseo) return false;
-  const outcome = paseoOutcome(task);
-  const state = !task.paseo.settled ? "running" : outcome === "completed" ? "complete" : outcome;
-  const sessionFile = paseoSessionFile(task);
+function publishAsyncRunStatus(task: SubagentTaskRecord): boolean {
+  if (!task.asyncRun) return false;
+  const outcome = asyncRunOutcome(task);
+  const state = !task.asyncRun.settled ? "running" : outcome === "completed" ? "complete" : outcome;
+  const sessionFile = asyncRunSessionFile(task);
   const snapshot = JSON.stringify({ state, steps: [{ agent: task.agent ?? "subagent", sessionFile }] });
-  if (snapshot === task.paseo.snapshot) return Boolean(sessionFile);
+  if (snapshot === task.asyncRun.snapshot) return Boolean(sessionFile);
   try {
-    const temporary = join(task.paseo.dir, "status.tmp");
+    const temporary = join(task.asyncRun.dir, "status.tmp");
     writeFileSync(temporary, snapshot, { mode: 0o600 });
-    renameSync(temporary, join(task.paseo.dir, "status.json"));
-    task.paseo.snapshot = snapshot;
+    renameSync(temporary, join(task.asyncRun.dir, "status.json"));
+    task.asyncRun.snapshot = snapshot;
     return Boolean(sessionFile);
   } catch {
-    // A compatibility snapshot failure must not stop the child.
+    // A status snapshot failure must not stop the child.
     return false;
   }
 }
 
-function paseoPointer(task: SubagentTaskRecord): string {
-  if (!task.paseo) return "";
-  const file = paseoSessionFile(task);
-  return ["Retention-managed async directory: " + task.paseo.dir, ...(file && !/[\r\n]/.test(file) && file.length < EXIT_BATCH_CHAR_LIMIT / 2 ? ["Session file: " + file] : [])].join("\n") + "\n";
+function asyncRunPointer(task: SubagentTaskRecord): string {
+  if (!task.asyncRun) return "";
+  const file = asyncRunSessionFile(task);
+  return ["Retention-managed async directory: " + task.asyncRun.dir, ...(file && !/[\r\n]/.test(file) && file.length < EXIT_BATCH_CHAR_LIMIT / 2 ? ["Session file: " + file] : [])].join("\n") + "\n";
 }
 
-function paseoNoticeHeader(task: SubagentTaskRecord, count: number): string {
-  return count > 1 ? "Background tasks completed (" + count + "):" : "Background task " + paseoOutcome(task) + ": **" + task.id + "**";
+function asyncRunNoticeHeader(task: SubagentTaskRecord, count: number): string {
+  return count > 1 ? "Background tasks completed (" + count + "):" : "Background task " + asyncRunOutcome(task) + ": **" + task.id + "**";
 }
 
 /**
@@ -2361,12 +2360,12 @@ export function toMessageDetails(
     notifyOnExit: _notifyOnExit,
     notificationPending: _notificationPending,
     progress: _progress,
-    paseo: _paseo,
+    asyncRun: _asyncRun,
     ...safe
   } = task;
-  // Issue 115: hoist the child session pointer to clone-safe top-level fields so
-  // transcript replay can locate the child session log without the BySpace report
-  // bridge. progress itself stays stripped (ff 073); sessionFile resolves via a
+  // Hoist the child session pointer to clone-safe top-level fields so transcript
+  // replay can locate the child session log directly from the session entry.
+  // progress itself stays stripped (ff 073); sessionFile resolves via a
   // directory read that returns undefined until pi has written the log — absent
   // keys mean "not known", never an error.
   const run = task.progress?.runs[0];
@@ -2376,6 +2375,29 @@ export function toMessageDetails(
     ...safe,
     ...(run.sessionId ? { sessionId: run.sessionId } : {}),
     ...(run.cwd ? { cwd: run.cwd } : {}),
+    ...(sessionFile ? { sessionFile } : {}),
+  };
+}
+
+export function toSummaryDetails(
+  task: Pick<SubagentTaskRecord, "id" | "status" | "progress"> & { sessionId?: string; cwd?: string },
+  resolveSessionFile: (run: { sessionId: string; cwd: string; agentDir?: string }) => string | undefined = sessionLogPath,
+): {
+  id: string;
+  status: SubagentTaskRecord["status"];
+  sessionId?: string;
+  cwd?: string;
+  sessionFile?: string;
+} {
+  const run = task.progress?.runs[0];
+  const sessionId = run?.sessionId || task.sessionId;
+  const cwd = run?.cwd || task.cwd;
+  const sessionFile = sessionId && cwd ? resolveSessionFile({ sessionId, cwd, agentDir: run?.agentDir }) : undefined;
+  return {
+    id: task.id,
+    status: task.status,
+    ...(sessionId ? { sessionId } : {}),
+    ...(cwd ? { cwd } : {}),
     ...(sessionFile ? { sessionFile } : {}),
   };
 }
@@ -2534,7 +2556,7 @@ export class SubagentTaskManager {
           : "succeeded";
     t.output = output;
     t.finishedAt = Date.now();
-    if (t.paseo) t.paseo.settled = true;
+    if (t.asyncRun) t.asyncRun.settled = true;
     this.emitChange(t);
     if (t.notifyOnExit) {
       t.notificationPending = true;
@@ -2896,10 +2918,10 @@ export default function subagentExtension(pi: {
 
   type CompletionMessage = { content: string; tasks: BackgroundSubagentTask[]; summarized: boolean };
   const summaryDetails = (task: BackgroundSubagentTask) =>
-    buildByspaceReportRecord(task, sessionLogPath);
+    toSummaryDetails(task, sessionLogPath);
   const summarizeCompletionBatches = (batch: BackgroundSubagentTask[]): CompletionMessage[] => {
     const header = `${batch.length} background subagent tasks completed (full results omitted):`;
-    const limit = EXIT_BATCH_CHAR_LIMIT - (batch[0]?.paseo ? 100 : 0);
+    const limit = EXIT_BATCH_CHAR_LIMIT - (batch[0]?.asyncRun ? 100 : 0);
     const messages: CompletionMessage[] = [];
     let content = header;
     let tasks: BackgroundSubagentTask[] = [];
@@ -2910,7 +2932,7 @@ export default function subagentExtension(pi: {
       const sessionId = typeof details.sessionId === "string" ? details.sessionId : undefined;
       const cwd = typeof details.cwd === "string" ? details.cwd : undefined;
       const location = sessionFile ?? (sessionId && cwd ? `${sessionId} (cwd: ${cwd})` : sessionId ?? cwd ?? "unavailable");
-      const pointer = paseoPointer(task);
+      const pointer = asyncRunPointer(task);
       const line = pointer + oneLine(`- ${task.id} — ${state}; session log: ${location}`, limit - header.length - pointer.length - 1);
       if (tasks.length > 0 && content.length + line.length + 1 > limit) {
         messages.push({ content, tasks, summarized: true });
@@ -2930,10 +2952,10 @@ export default function subagentExtension(pi: {
       const separator = batch.length > 1 && index > 0 ? "\n\n---\n\n" : "";
       const task = batch[index]!;
       const result = formatSubagentExitMessage(task);
-      const formatted = task.paseo
-        ? paseoPointer(task) + result.replace(/^(?=Retention-managed async directory: |Session file: )/gm, " ")
+      const formatted = task.asyncRun
+        ? asyncRunPointer(task) + result.replace(/^(?=Retention-managed async directory: |Session file: )/gm, " ")
         : result;
-      if (full.length + separator.length + formatted.length > EXIT_BATCH_CHAR_LIMIT - (task.paseo ? 100 : 0)) {
+      if (full.length + separator.length + formatted.length > EXIT_BATCH_CHAR_LIMIT - (task.asyncRun ? 100 : 0)) {
         return summarizeCompletionBatches(batch);
       }
       full += separator + formatted;
@@ -2942,11 +2964,11 @@ export default function subagentExtension(pi: {
   };
 
   const completionEntries = (batch: BackgroundSubagentTask[]): Completion[] => {
-    const compatible = batch.filter((task) => task.paseo);
+    const withRun = batch.filter((task) => task.asyncRun);
     const messages = [
-      ...formatCompletionBatches(batch.filter((task) => !task.paseo)),
-      ...formatCompletionBatches(compatible.filter((task) => task.status === "succeeded")),
-      ...compatible.filter((task) => task.status !== "succeeded").flatMap((task) => formatCompletionBatches([task])),
+      ...formatCompletionBatches(batch.filter((task) => !task.asyncRun)),
+      ...formatCompletionBatches(withRun.filter((task) => task.status === "succeeded")),
+      ...withRun.filter((task) => task.status !== "succeeded").flatMap((task) => formatCompletionBatches([task])),
     ];
     return messages.map((completion) => {
       const tasks = completion.tasks;
@@ -2954,8 +2976,8 @@ export default function subagentExtension(pi: {
       return {
         ids: tasks.map((task) => task.id),
         message: {
-          customType: first.paseo ? "subagent-notify" : "subagent-exit",
-          content: first.paseo ? paseoNoticeHeader(first, tasks.length) + "\n" + completion.content : completion.content,
+          customType: "subagent-notify",
+          content: first.asyncRun ? asyncRunNoticeHeader(first, tasks.length) + "\n" + completion.content : completion.content,
           display: true,
           details: completion.summarized
             ? tasks.length === 1 ? summaryDetails(tasks[0]!) : tasks.map(summaryDetails)
@@ -2988,7 +3010,6 @@ export default function subagentExtension(pi: {
     }
   };
 
-  const byspaceReporter = new ByspaceReporter();
   subagentManager.init(
     (task) => {
       enqueueExit(task);
@@ -2999,8 +3020,7 @@ export default function subagentExtension(pi: {
     (task) => {
       updateStatus?.();
       if (task) {
-        publishPaseoStatus(task);
-        byspaceReporter.report(buildByspaceReportRecord(task, sessionLogPath));
+        publishAsyncRunStatus(task);
       }
     },
   );
@@ -3159,9 +3179,9 @@ export default function subagentExtension(pi: {
       record.cwd = launchCwd;
       try {
         if (ensureSubagentOrphanDir(SUBAGENT_ORPHAN_DIR)) {
-          const dir = mkdtempSync(join(SUBAGENT_ORPHAN_DIR, `paseo-${process.pid}-`));
+          const dir = mkdtempSync(join(SUBAGENT_ORPHAN_DIR, `run-${process.pid}-`));
           if (/[\r\n]/.test(dir)) rmSync(dir, { recursive: true });
-          else record.paseo = { dir, resume: Boolean(item.resume) };
+          else record.asyncRun = { dir, resume: Boolean(item.resume) };
         }
       } catch {}
       subagentManager.register(record);
@@ -3199,10 +3219,10 @@ export default function subagentExtension(pi: {
         .finally(lease.release);
 
       record.done = execution;
-      if (record.paseo && !publishPaseoStatus(record)) {
+      if (record.asyncRun && !publishAsyncRunStatus(record)) {
         // The child can create its transcript without emitting a progress update.
         const discover = setInterval(() => {
-          if (record.status !== "running" || publishPaseoStatus(record)) clearInterval(discover);
+          if (record.status !== "running" || publishAsyncRunStatus(record)) clearInterval(discover);
         }, 500);
         discover.unref();
         void execution.finally(() => clearInterval(discover));
@@ -3219,16 +3239,15 @@ export default function subagentExtension(pi: {
             ].join("\n"),
           },
         ],
-        // Issue 115: the transcript's launch record doubles as the durable pointer
-        // to the child session — the BySpace report bridge is memory-only and dies
-        // with the daemon. Clone-safe strings only; sessionFile is omitted (the
+        // The transcript's launch record doubles as the durable pointer to the
+        // child session. Clone-safe strings only; sessionFile is omitted (the
         // child jsonl may not exist yet; replay locates it from sessionId + cwd).
         details: {
           id: taskId,
           status: "running",
           sessionId: childSessionId,
           cwd: launchCwd,
-          ...(record.paseo && { mode: "single", runId: taskId, asyncId: taskId, asyncDir: record.paseo.dir, results: [] }),
+          ...(record.asyncRun && { mode: "single", runId: taskId, asyncId: taskId, asyncDir: record.asyncRun.dir, results: [] }),
         },
       };
     },

@@ -1,6 +1,6 @@
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { basename, join, resolve } from "node:path";
 import { expect, it, vi } from "vitest";
 import register, { acquireSubagentSession, reapSubagentOrphans, subagentManager } from "./index.js";
 
@@ -8,7 +8,7 @@ it.each(["normal", "shutdown", "stop-on-shutdown", "resume"])("publishes a live 
   const stopping = mode === "stop-on-shutdown";
   const shutdown = mode === "shutdown" || stopping;
   const resume = mode === "resume" ? "sub_resume_fixture" : undefined;
-  const dir = mkdtempSync(join(tmpdir(), "subagent-paseo-"));
+  const dir = mkdtempSync(join(tmpdir(), "subagent-async-run-"));
   const child = join(dir, "fake-pi.cjs");
   const released = join(dir, "release");
   const childAgentDir = join(dir, "child-agent");
@@ -32,7 +32,7 @@ it.each(["normal", "shutdown", "stop-on-shutdown", "resume"])("publishes a live 
   const tools = new Map<string, unknown>();
   const handlers = new Map<string, (event: unknown, ctx: unknown) => unknown>();
   const sendMessage = vi.fn();
-  const session = "paseo-test";
+  const session = "async-run-test";
   const ctx = { sessionManager: { getSessionId: () => session } };
   let asyncDir: string | undefined;
   try {
@@ -47,9 +47,10 @@ it.each(["normal", "shutdown", "stop-on-shutdown", "resume"])("publishes a live 
     });
     await handlers.get("session_start")?.({}, ctx);
     const { execute } = tools.get("subagent") as { execute: (...args: unknown[]) => Promise<{ details: { id: string; sessionId: string; asyncDir: string } }> };
-    const { details } = await execute("call-paseo", { agent: "explore", task: "Read", description: "Read the fixture", cwd: dir, resume }, undefined, undefined, ctx);
+    const { details } = await execute("call-async-run", { agent: "explore", task: "Read", description: "Read the fixture", cwd: dir, resume }, undefined, undefined, ctx);
     asyncDir = details.asyncDir;
     expect(details).toMatchObject({ mode: "single", status: "running", asyncId: details.id, results: [] });
+    expect(basename(asyncDir)).toMatch(/^run-\d+-[A-Za-z0-9]{6}$/);
     const file = join(sessionDir, "test_" + details.sessionId + ".jsonl");
     const status = () => JSON.parse(readFileSync(join(asyncDir!, "status.json"), "utf8"));
     let pointer = file;
@@ -92,11 +93,11 @@ it.each(["normal", "shutdown", "stop-on-shutdown", "resume"])("publishes a live 
   }
 });
 
-it("keeps an aged Paseo resume pointer only while its transcript exists", async () => {
-  const dir = mkdtempSync(join(tmpdir(), "subagent-paseo-reap-"));
+it("keeps an aged async-run resume pointer only while its transcript exists", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "subagent-async-run-reap-"));
   try {
     const transcript = join(dir, "child.jsonl");
-    const run = join(dir, "paseo-2147483647-ABC123");
+    const run = join(dir, "run-2147483647-ABC123");
     mkdirSync(run);
     writeFileSync(transcript, "history");
     const win = process.platform === "win32";

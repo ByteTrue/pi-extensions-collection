@@ -19,6 +19,7 @@ import {
   normalizeTask,
   SubagentTaskManager,
   toMessageDetails,
+  toSummaryDetails,
   subagentManager,
   describeTask,
   formatSubagentStatus,
@@ -37,7 +38,6 @@ import {
   loadSubagentSettings,
   updateSubagentSettings,
 } from "./settings.js";
-import { buildByspaceReportRecord } from "./byspace-report.js";
 import { writeFileSync, unlinkSync, mkdirSync, existsSync, rmSync, readFileSync, mkdtempSync, realpathSync, symlinkSync } from "node:fs";
 import { join, resolve, dirname } from "node:path";
 import { tmpdir } from "node:os";
@@ -1232,8 +1232,8 @@ You are an expert researcher. Read references carefully.
       const { pkgRoot, cliPath } = makePiPackage(["sdk-host", "node_modules", "@earendil-works", "pi-coding-agent"]);
       process.env.PI_PACKAGE_DIR = pkgRoot;
 
-      // Host process started via its own non-Pi JS script (e.g. Paseo daemon)
-      process.argv[1] = makeEntry("paseo", "daemon.js");
+      // Host process started via its own non-Pi JS script (e.g. custom daemon)
+      process.argv[1] = makeEntry("host", "daemon.js");
       expect(resolvePiCli()).toEqual({ command: process.execPath, args: [cliPath] });
 
       // Host process with no argv[1]
@@ -1701,7 +1701,7 @@ You are an expert researcher. Read references carefully.
 
     // The notification went through the real flushPendingExits path.
     await vi.waitFor(() => expect(sent.length).toBe(1));
-    expect(sent[0]?.customType).toBe("subagent-exit");
+    expect(sent[0]?.customType).toBe("subagent-notify");
     const details = sent[0]?.details as Record<string, unknown>;
     expect(details).not.toHaveProperty("controller");
     expect(details).not.toHaveProperty("done");
@@ -1829,7 +1829,7 @@ describe("subagent launch details session pointer (issue 115, fake pi cli)", () 
 
       const task = subagentManager.get(String(details.id));
       expect(task?.progress?.final).toBe(true);
-      expect(buildByspaceReportRecord(task!)).toMatchObject({
+      expect(toSummaryDetails(task!)).toMatchObject({
         status: "succeeded",
         sessionId: details.sessionId,
         cwd: resolve(dir),

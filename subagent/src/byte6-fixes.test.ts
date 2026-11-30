@@ -134,7 +134,7 @@ describe("session_shutdown reload keeps notifications (BYTE-6 #17)", () => {
     // /reload used to return early here, losing the notification.
     await handlers.get("session_shutdown")?.({ reason: "reload" });
     expect(sent).toHaveLength(1);
-    expect(sent[0]?.customType).toBe("subagent-exit");
+    expect(sent[0]?.customType).toBe("subagent-notify");
   });
 });
 

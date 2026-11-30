@@ -11,3 +11,15 @@ _Avoid_: Activity group
 **Group summary**:
 Counts of calls in a **Tool group**, broken down by tool name and outcome.
 _Avoid_: Total call count
+
+**Async Run**:
+A background **Subagent Task** execution whose lifecycle state and transcript pointer are published to a retention-managed run directory for external hosts to observe.
+_Avoid_: Paseo run, Paseo task, custom host bridge
+
+**Subagent Task**:
+An isolated child agent session delegated by a parent session to complete one self-contained unit of work and report back via a completion notification.
+_Avoid_: Background process, worker thread
+
+**Background Task**:
+A detached shell command managed by the `background-terminal` extension within a parent session, observable through RPC status snapshots and controllable via `/background`.
+_Avoid_: Daemon job, BySpace terminal

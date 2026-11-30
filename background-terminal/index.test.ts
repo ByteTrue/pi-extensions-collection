@@ -163,6 +163,36 @@ describe("background-terminal extension", () => {
     await manager.clearSession(sessionId);
   });
 
+  it("emits JSON task roster in setStatus when running in rpc mode", async () => {
+    const { handlers } = harness();
+    const sessionId = "rpc-status-session";
+    const setStatus = vi.fn();
+    const ctx = { ...ctxFor(sessionId, setStatus), mode: "rpc" as const };
+    await handlers.session_start?.({ type: "session_start", reason: "startup" }, ctx);
+    expect(setStatus).toHaveBeenLastCalledWith("background-terminal", "[]");
+
+    const task = manager.start('node -e "setInterval(() => {}, 1000)"', process.cwd(), sessionId);
+    expect(JSON.parse(setStatus.mock.lastCall?.[1] as string)).toEqual([
+      {
+        id: task.id,
+        command: 'node -e "setInterval(() => {}, 1000)"',
+        status: "running",
+        createdAt: task.createdAt.toISOString(),
+      },
+    ]);
+
+    await manager.stopAndWait(task.id, sessionId);
+    expect(JSON.parse(setStatus.mock.lastCall?.[1] as string)).toEqual([
+      {
+        id: task.id,
+        command: 'node -e "setInterval(() => {}, 1000)"',
+        status: "killed",
+        createdAt: task.createdAt.toISOString(),
+      },
+    ]);
+    await manager.clearSession(sessionId);
+  });
+
   it("survives /reload but clears tasks and their output files on a real session end", async () => {
     const { handlers } = harness();
     const sessionId = "reload-test-session";
