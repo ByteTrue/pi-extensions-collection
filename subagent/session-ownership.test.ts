@@ -3,7 +3,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync,
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { describe, expect, it, vi } from "vitest";
-import register, { acquireSubagentSession, subagentManager, SUBAGENT_ORPHAN_DIR, type JsonObject } from "./index.js";
+import register, { acquireSubagentSession, subagentManager, SUBAGENT_ORPHAN_DIR, type JsonObject } from "./subagent.js";
 
 function fixture() {
   const dir = realpathSync(mkdtempSync(join(tmpdir(), "subagent-owner-")));

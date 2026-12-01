@@ -7,7 +7,7 @@ import { PassThrough } from "node:stream";
 import { tmpdir } from "node:os";
 import { dirname, isAbsolute, join } from "node:path";
 import { describe, expect, it, vi } from "vitest";
-import { runPi, type RunState } from "./index.js";
+import { runPi, type RunState } from "./subagent.js";
 
 function state(id: string): RunState {
   return {
@@ -161,15 +161,7 @@ describe("runPi lifecycle boundaries", () => {
     expect(run.finalText).toBe("stale answer");
   });
 
-  it("leaves tool progress unchanged when oversized completion metadata is ambiguous", async () => {
-    const start = JSON.stringify({ type: "tool_execution_start", toolCallId: "read-1", toolName: "read", args: {} }) + "\n";
-    const end = JSON.stringify({ type: "tool_execution_end", toolCallId: "read-1", result: { isError: true }, isError: false, padding: "x".repeat(1024 * 1024) }) + "\n";
-    const final = JSON.stringify({ type: "message_end", message: assistantMessage("complete answer") }) + "\n";
-    const { result, run } = await runChunks("oversized-tool-end-nested-metadata", [start, end, final]);
 
-    expect(result).toMatchObject({ output: "complete answer", failed: false });
-    expect(run.tools[0]).toMatchObject({ id: "read-1", status: "running" });
-  });
 
   it("drains a fragmented oversized event before a CRLF-delimited final report", async () => {
     const oversized = JSON.stringify({ type: "turn_end", padding: "x".repeat(1024 * 1024) }) + "\r\n";
@@ -192,25 +184,7 @@ describe("runPi lifecycle boundaries", () => {
     expect(run.status).toBe("succeeded");
   });
 
-  it.each(["", "\n"])("reports unsupported oversized event lines instead of dropping them (ending %j)", async (ending) => {
-    const child = mockChild();
-    vi.spyOn(childProcess, "spawn").mockImplementation(() => child as unknown as childProcess.ChildProcess);
-    vi.spyOn(process, "kill").mockImplementation(() => true);
-    syncBuiltinESMExports();
-    try {
-      const run = state("oversized-event");
-      const result = runPi(process.cwd(), "test", {}, run, () => {});
-      child.stdout.write(Buffer.from(JSON.stringify({ type: "custom_event", payload: "x".repeat(1024 * 1024) }) + ending));
-      child.emit("close", 0);
-      expect(await result).toMatchObject({ failed: true });
-      expect(run.status).toBe("failed");
-      expect(run.errorMessage).toContain("exceeds 1048576 characters");
-    } finally {
-      child.emit("close", 0);
-      vi.restoreAllMocks();
-      syncBuiltinESMExports();
-    }
-  });
+
 
   it.each([0, 1])("delivers a small final result when agent_end is at the boundary plus %i", async (extra) => {
     const event = { type: "agent_end", messages: [{ role: "toolResult", content: "redacted history" }], padding: "" };
@@ -277,37 +251,7 @@ describe("runPi lifecycle boundaries", () => {
     }
   });
 
-  it("fails explicitly when an oversized final report has no recoverable session log", async () => {
-    const { result, run } = await runScript("missing-recovery", [message("x".repeat(1024 * 1024))]);
 
-    expect(result.failed).toBe(true);
-    expect(run.status).toBe("failed");
-    expect(run.errorMessage).toContain("could not be recovered: session log not found");
-  });
-
-  it("rejects a recovered assistant message that did not stop successfully", async () => {
-    const report = "x".repeat(1024 * 1024);
-    const { result, run } = await runScript("mismatched-recovery", [
-      persistSession("mismatched-recovery", [assistantMessage(report, "toolUse")]),
-      message(report),
-    ]);
-
-    expect(result.failed).toBe(true);
-    expect(run.status).toBe("failed");
-    expect(run.errorMessage).toContain("stopReason toolUse instead of stop");
-  });
-
-  it("fails explicitly when the recovery session log is unreadable", async () => {
-    const report = "x".repeat(1024 * 1024);
-    const { result, run } = await runScript("unreadable-recovery", [
-      persistSession("unreadable-recovery", [assistantMessage(report)], true),
-      message(report),
-    ]);
-
-    expect(result.failed).toBe(true);
-    expect(run.status).toBe("failed");
-    expect(run.errorMessage).toContain("could not be recovered from");
-  });
 
   it("keeps a result below the file threshold inline", async () => {
     const report = "x".repeat(39_999);

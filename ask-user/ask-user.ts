@@ -143,24 +143,19 @@ function normalizeOptions(raw?: AskUserOption[]): AskUserOption[] {
 }
 
 function optionIdentityError(questions: NormalizedQuestion[]): string | undefined {
-  for (const [questionIndex, question] of questions.entries()) {
-    const identities = new Map<string, number>();
-    for (const [optionIndex, option] of question.options.entries()) {
-      const row = option.description ? `${option.label} — ${option.description}` : option.label;
-      // Selectors also accept bare labels/rows, so every accepted spelling must be unambiguous.
-      const aliases = new Set([option.label, row, ...(question.multiple ? [`[ ] ${row}`, `[✓] ${row}`] : [])]);
-      for (const alias of aliases) {
-        const control = alias.replace(/^\[(?: |✓)\] /, "");
-        if (control === OTHER_LABEL || control === BACK_LABEL || /^✓ Done \(\d+ selected\)$/.test(control) ||
-          (question.multiple && control.startsWith("Other: "))) {
-          return `ask_user question ${questionIndex + 1}: option ${optionIndex + 1} (${JSON.stringify(option.label)}) conflicts with a generated Other/Back/Done row. Rename its label or description; these rows are added automatically.`;
-        }
-        const previous = identities.get(alias);
-        if (previous !== undefined && previous !== optionIndex) {
-          return `ask_user question ${questionIndex + 1}: options ${previous + 1} and ${optionIndex + 1} share the label or displayed row ${JSON.stringify(alias)}. Use unique labels and unambiguous descriptions; descriptions do not distinguish duplicate labels.`;
-        }
-        identities.set(alias, optionIndex);
+  for (const [qIdx, q] of questions.entries()) {
+    const seen = new Set<string>();
+    for (const opt of q.options) {
+      const strip = (s: string) => s.replace(/^\[[ ✓]\]\s*/, "").trim();
+      const row = opt.description ? `${opt.label} — ${opt.description}` : opt.label;
+      const keys = [strip(opt.label), strip(row)];
+      if (keys.some((k) => k === OTHER_LABEL || k === BACK_LABEL || /^✓ Done \(\d+ selected\)$/.test(k) || (q.multiple && k.startsWith("Other: ")))) {
+        return `ask_user question ${qIdx + 1}: option ${JSON.stringify(opt.label)} conflicts with a generated Other/Back/Done row. Rename its label.`;
       }
+      if (keys.some((k) => seen.has(k))) {
+        return `ask_user question ${qIdx + 1}: duplicate option label ${JSON.stringify(opt.label)}. Use unique labels.`;
+      }
+      for (const k of keys) seen.add(k);
     }
   }
   return undefined;

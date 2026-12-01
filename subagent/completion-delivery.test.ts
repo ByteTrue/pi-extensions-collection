@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { registerCompletionSource, type Completion } from "../../shared/completion-delivery.js";
+import { registerCompletionSource, type Completion } from "../shared/completion-delivery.js";
 
 const state = (globalThis as unknown as Record<symbol, { sources: Map<string, unknown>; timers: Map<string, ReturnType<typeof setTimeout>> }>)[Symbol.for("pi-extensions.completion-delivery")]!;
 afterEach(() => {

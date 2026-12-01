@@ -124,7 +124,7 @@ package.json      private, never published — exists only so workspace CI runs 
 | `agent_before_settle` | The loop: while active, appends one hidden continuation message and returns `continue: true` |
 | `agent_start` / `tool_call` | Count whether the current segment did real work |
 | `session_start` / `session_tree` | Restore the goal from the transcript branch |
-| `agent_settled` | Pauses interrupted goals, withdraws a completed goal's tool, and releases the print/json-mode command handler |
+| `agent_settled` | Pauses interrupted goals and withdraws a completed goal's tool |
 | footer status | `goal:active(N/50)` / `goal:paused` |
 
 Implementing the loop at `agent_before_settle` (rather than with timers, idle
@@ -132,25 +132,6 @@ polling, or a `bash`-style tool) is what makes it exact: Pi calls it at the one
 point where no automatic retry, compaction, or queued work remains, and its
 documented contract is "append entries, request one more model request."
 
-In print and json modes (`pi -p "/goal …"`), the command handler holds the
-session open until the run settles; otherwise the process would exit mid-loop.
-Before an idle-session kickoff or resume, it checks for a selected model and
-configured or resolvable provider authentication. Missing model/auth, auth
-resolution errors, and synchronous dispatch failures pause the stored goal and
-report an error without waiting for settlement. Configure the model (`--model`)
-or provider credentials (`/login <provider>` where supported), then `/goal resume`.
-Configured keyless/virtual providers are accepted. TUI/RPC still return after
-dispatch, busy sessions still queue a follow-up, and there is no wall-clock timeout.
-
-Known host limitation: `pi.sendUserMessage()` has no awaitable dispatch result.
-If another extension consumes the input, or an asynchronous failure occurs before
-a run starts after these checks (for example, configuration changes or active
-compaction), no settled event may arrive and the headless command can remain
-pending. Provider auth resolution itself is host-owned and has no extension-level
-time bound. Full coverage needs a host dispatch outcome API; a global timeout
-would also interrupt legitimate long goals.
-
 `npm --workspace goal test` covers command controls, persistence and branch
 restoration, continuation/retry accounting, interrupted completion, malformed
-stored counters, background provider isolation, print/json startup failure and
-recovery, keyless/header-based auth, immediate settlement, and long headless waits.
+stored counters, and background work coordination.

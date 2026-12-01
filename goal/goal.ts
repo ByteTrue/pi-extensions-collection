@@ -33,6 +33,7 @@ import type {
   ExtensionContext,
 } from "@earendil-works/pi-coding-agent";
 import type { TSchema } from "typebox";
+import { runningBackgroundWork } from "../shared/completion-delivery.js";
 
 /** Custom-entry tag holding the goal state; also the custom-message tag of continuations. */
 export const GOAL_ENTRY = "goal";
@@ -57,30 +58,6 @@ const BOOT_KEY = Symbol.for("pi-extensions.goal.boot");
 const bootStore = globalThis as unknown as Record<symbol, string | undefined>;
 export const BOOT_ID: string = (bootStore[BOOT_KEY] ??= globalThis.crypto.randomUUID());
 
-interface BackgroundWorkItem {
-  kind: "shell" | "subagent";
-  id: string;
-  label: string;
-}
-
-/** Running background shells/subagents for this session, if any provider is loaded. */
-function runningBackgroundWork(sessionId: string): BackgroundWorkItem[] {
-  const key = Symbol.for("pi-extensions.background-work");
-  const providers = (globalThis as unknown as Record<
-    symbol,
-    Map<string, { running(sessionId: string): BackgroundWorkItem[] }> | undefined
-  >)[key];
-  if (!providers) return [];
-  const items: BackgroundWorkItem[] = [];
-  for (const provider of providers.values()) {
-    try {
-      items.push(...provider.running(sessionId));
-    } catch {
-      // A broken provider must not stall the goal loop.
-    }
-  }
-  return items;
-}
 
 /** Escape an objective before placing it in an XML-ish wrapper. */
 function escapeObjective(text: string): string {
@@ -420,52 +397,13 @@ export function registerGoal(pi: ExtensionAPI): void {
     ctx.ui.notify(`Goal paused: ${reason}. /goal resume to continue.`, "warning");
   };
 
-  // Print and json modes are single-shot: the session is disposed as soon as the command's
-  // prompt resolves, so a run started from here would be torn down mid-loop. Holding the
-  // handler open until the run settles keeps `/goal` usable headlessly; TUI/RPC return at once.
-  const settleWaiters: (() => void)[] = [];
   pi.on("agent_settled", async (event, ctx) => {
-    // Pi skips agent_before_settle for aborted runs, so pause at the real final boundary.
     if (event.aborted) pauseGoal(ctx, "the run was interrupted");
-    // If the boundary committed a continuation but pi suppressed it (the run was
-    // aborted), the flag must not classify the next user run as a continuation.
     continuationInjected = false;
     runIsContinuation = false;
     runUsedTools = false;
     syncTool();
-    for (const resolve of settleWaiters.splice(0)) resolve();
   });
-  const startRun = async (ctx: ExtensionContext, text: string) => {
-    if (ctx.mode !== "print" && ctx.mode !== "json") {
-      send(ctx, text);
-      return;
-    }
-    let release: (() => void) | undefined;
-    try {
-      if (ctx.isIdle()) {
-        const model = ctx.model;
-        if (!model) throw new Error("No model selected; configure one with --model before resuming the goal");
-        // Check configured auth first, as the host does for keyless/virtual providers.
-        if (!ctx.modelRegistry.hasConfiguredAuth(model) &&
-          !(await ctx.modelRegistry.getProviderAuth(model.provider))) {
-          throw new Error(`No authentication for "${model.provider}"; configure credentials or run /login ${model.provider} before resuming the goal`);
-        }
-      }
-      // Register before dispatch so even an immediate settlement releases the command.
-      const settled = new Promise<void>((resolve) => {
-        release = resolve;
-        settleWaiters.push(resolve);
-      });
-      send(ctx, text);
-      await settled;
-    } catch (error) {
-      pauseGoal(ctx, `could not start the goal: ${error instanceof Error ? error.message : String(error)}`);
-      throw error;
-    } finally {
-      const index = release ? settleWaiters.indexOf(release) : -1;
-      if (index >= 0) settleWaiters.splice(index, 1);
-    }
-  };
 
   pi.registerCommand("goal", {
     description:
@@ -502,7 +440,7 @@ export function registerGoal(pi: ExtensionAPI): void {
           });
           syncTool();
           ctx.ui.notify("Goal resumed.", "info");
-          await startRun(ctx, RESUME_MESSAGE);
+          send(ctx, RESUME_MESSAGE);
           return;
         }
         case "clear": {
@@ -519,7 +457,7 @@ export function registerGoal(pi: ExtensionAPI): void {
           const objective = startGoal(ctx, command.objective);
           if (objective) {
             syncTool();
-            await startRun(ctx, objective);
+            send(ctx, objective);
           }
         }
       }

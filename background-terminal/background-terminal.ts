@@ -1,15 +1,17 @@
-import { execFile } from "node:child_process";
+import { execFile, spawn, type ChildProcess } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { once } from "node:events";
-import { chmodSync, createWriteStream, lstatSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
-import { rm } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import { basename, delimiter, isAbsolute, join, resolve } from "node:path";
+import { createWriteStream, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { access, rm } from "node:fs/promises";
+import { constants as osConstants, tmpdir } from "node:os";
+import { delimiter, join } from "node:path";
 import { StringDecoder } from "node:string_decoder";
+import type { Readable } from "node:stream";
 import { finished } from "node:stream/promises";
 import { stripVTControlCharacters } from "node:util";
 import {
   getAgentDir,
+  getShellConfig,
   SettingsManager,
   truncateLine,
   type ExtensionAPI,
@@ -18,8 +20,273 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import { Box, Text } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
-import { pendingCompletionIds, registerCompletionSource, type Completion } from "../shared/completion-delivery.js";
-import { createBackgroundBashOperations, type BackgroundOperations } from "./execution.js";
+import {
+  registerBackgroundWork as registerBackgroundWorkProvider,
+  registerCompletionSource,
+  runningBackgroundWork,
+  type BackgroundWorkItem,
+  type Completion,
+} from "../shared/completion-delivery.js";
+
+export { registerBackgroundWorkProvider, runningBackgroundWork, type BackgroundWorkItem };
+
+// ---------------------------------------------------------------------------
+// background shell execution
+// ---------------------------------------------------------------------------
+
+export interface BackgroundExecOptions {
+  onData: (data: Buffer) => void | Promise<void>;
+  signal?: AbortSignal;
+  timeout?: number;
+  env?: NodeJS.ProcessEnv;
+}
+
+export interface BackgroundOperations {
+  exec: (command: string, cwd: string, options: BackgroundExecOptions) => Promise<{ exitCode: number | null }>;
+}
+
+const MAX_TIMEOUT_SECONDS = 2_147_483;
+const POST_EXIT_PIPE_GRACE_MS = 100;
+const EXECUTIONS_KEY = Symbol.for("@bytetrue/pi-background-terminal.executions.v1");
+const EXIT_HOOK_KEY = Symbol.for("@bytetrue/pi-background-terminal.exit-hook.v1");
+const globalExecutionState = globalThis as unknown as Record<symbol, unknown>;
+const activeExecutions = (globalExecutionState[EXECUTIONS_KEY] as Map<number, () => void> | undefined) ??
+  ((globalExecutionState[EXECUTIONS_KEY] = new Map<number, () => void>()) as Map<number, () => void>);
+
+if (!globalExecutionState[EXIT_HOOK_KEY]) {
+  globalExecutionState[EXIT_HOOK_KEY] = true;
+  process.on("exit", () => {
+    for (const killTree of activeExecutions.values()) killTree();
+  });
+}
+
+function readAvailable(pipe: Readable | null): Buffer | null {
+  if (!pipe) return null;
+  const chunks: Buffer[] = [];
+  for (let chunk = pipe.read() as Buffer | string | null; chunk !== null; chunk = pipe.read() as Buffer | string | null) {
+    chunks.push(typeof chunk === "string" ? Buffer.from(chunk) : chunk);
+  }
+  return chunks.length === 0 ? null : chunks.length === 1 ? chunks[0]! : Buffer.concat(chunks);
+}
+
+export function createBackgroundBashOperations(
+  killProcessTree: (pid: number) => Promise<boolean>,
+  shellPath?: string,
+  onSpawn?: (pid: number) => void,
+): BackgroundOperations {
+  return {
+    async exec(command, cwd, { onData, signal, timeout, env }) {
+      if (signal?.aborted) throw new Error("aborted");
+      if (timeout !== undefined && (typeof timeout !== "number" || !Number.isFinite(timeout) || timeout <= 0 || timeout > MAX_TIMEOUT_SECONDS)) {
+        throw new Error(`Invalid timeout: ${timeout}. Expected a positive number up to ${MAX_TIMEOUT_SECONDS}.`);
+      }
+      await access(cwd).catch(() => {
+        throw new Error(`Working directory does not exist: ${cwd}`);
+      });
+      if (signal?.aborted) throw new Error("aborted");
+
+      const { shell, args, commandTransport } = getShellConfig(shellPath);
+      if (commandTransport === "stdin") {
+        throw new Error("WSL-backed shells with stdin command transport are not supported");
+      }
+
+      let spawnEnv = env;
+      if (!spawnEnv) {
+        const binDir = join(getAgentDir(), "bin");
+        const pathKey = Object.keys(process.env).find((key) => key.toLowerCase() === "path") ?? "PATH";
+        const currentPath = process.env[pathKey] ?? "";
+        const entries = currentPath.split(delimiter).filter(Boolean);
+        spawnEnv = entries.includes(binDir)
+          ? { ...process.env }
+          : { ...process.env, [pathKey]: currentPath ? `${binDir}${delimiter}${currentPath}` : binDir };
+      }
+
+      return new Promise<{ exitCode: number | null }>((resolve, reject) => {
+        let child: ChildProcess;
+        try {
+          child = spawn(shell, [...args, command], {
+            cwd,
+            detached: process.platform !== "win32",
+            env: spawnEnv,
+            stdio: ["ignore", "pipe", "pipe"],
+            windowsHide: true,
+          });
+        } catch (err) {
+          reject(err);
+          return;
+        }
+        const pipes = [child.stdout, child.stderr].filter((pipe): pipe is Readable => pipe !== null);
+        for (const pipe of pipes) pipe.pause();
+
+        const pid = child.pid;
+        const unregisterExecution = () => {
+          if (pid && activeExecutions.get(pid) === stopTree) activeExecutions.delete(pid);
+        };
+        const stopTree = () => {
+          if (!pid) return;
+          try {
+            void Promise.resolve(killProcessTree(pid)).catch(() => {});
+          } catch {}
+        };
+        if (pid) {
+          activeExecutions.set(pid, stopTree);
+          try {
+            onSpawn?.(pid);
+          } catch {}
+        }
+
+        let exited = false;
+        let settled = false;
+        let writing = false;
+        let code: number | null = null;
+        let exitSignal: NodeJS.Signals | null = null;
+        let sinkError: unknown;
+        let termination: "aborted" | "timeout" | undefined;
+        let timeoutHandle: ReturnType<typeof setTimeout> | undefined;
+        let pipeGraceHandle: ReturnType<typeof setTimeout> | undefined;
+
+        const armPipeGrace = () => {
+          if (!exited || settled || writing || pipes.every((pipe) => pipe.readableEnded || pipe.destroyed)) return;
+          clearTimeout(pipeGraceHandle);
+          pipeGraceHandle = setTimeout(() => {
+            for (const pipe of pipes) pipe.destroy();
+            maybeFinish();
+          }, POST_EXIT_PIPE_GRACE_MS);
+        };
+
+        const cleanup = () => {
+          clearTimeout(timeoutHandle);
+          clearTimeout(pipeGraceHandle);
+          unregisterExecution();
+          signal?.removeEventListener("abort", onAbort);
+          child.removeListener("error", onChildError);
+          child.removeListener("exit", onExit);
+          for (const pipe of pipes) {
+            pipe.removeListener("readable", pump);
+            pipe.removeListener("end", maybeFinish);
+            pipe.removeListener("error", maybeFinish);
+          }
+        };
+
+        const maybeFinish = () => {
+          if (settled || writing || !exited) return;
+          if (!sinkError && !termination && !pipes.every((pipe) => pipe.readableEnded || pipe.destroyed)) {
+            armPipeGrace();
+            return;
+          }
+          settled = true;
+          cleanup();
+          if (sinkError) reject(sinkError);
+          else if (termination === "aborted") reject(new Error("aborted"));
+          else if (termination === "timeout") reject(new Error(`timeout:${timeout}`));
+          else {
+            const sigNum = exitSignal ? osConstants.signals[exitSignal as keyof typeof osConstants.signals] : undefined;
+            resolve({ exitCode: code ?? (exitSignal ? 128 + (sigNum ?? 1) : null) });
+          }
+        };
+
+        const terminate = (reason: "aborted" | "timeout") => {
+          if (settled || termination) return;
+          termination = reason;
+          clearTimeout(timeoutHandle);
+          signal?.removeEventListener("abort", onAbort);
+          if (exited) {
+            for (const pipe of pipes) pipe.destroy();
+            maybeFinish();
+            return;
+          }
+          stopTree();
+        };
+
+        const onAbort = () => terminate("aborted");
+        const onChildError = (err: Error) => {
+          if (settled) return;
+          if (writing) {
+            sinkError ??= err;
+            exited = true;
+            return;
+          }
+          settled = true;
+          cleanup();
+          for (const pipe of pipes) pipe.destroy();
+          reject(err);
+        };
+        const onExit = (exitCodeValue: number | null, signalValue: NodeJS.Signals | null) => {
+          exited = true;
+          code = exitCodeValue;
+          exitSignal = signalValue;
+          unregisterExecution();
+          pump();
+        };
+
+        const pump = () => {
+          if (writing) {
+            for (const pipe of pipes) pipe.pause();
+            return;
+          }
+          if (settled || sinkError || termination) {
+            maybeFinish();
+            return;
+          }
+          const chunk = readAvailable(child.stdout) ?? readAvailable(child.stderr);
+          if (!chunk) {
+            maybeFinish();
+            return;
+          }
+          clearTimeout(pipeGraceHandle);
+          let pending: void | Promise<void>;
+          try {
+            pending = onData(chunk);
+          } catch (err) {
+            sinkError = err;
+            for (const pipe of pipes) pipe.destroy();
+            if (!exited) stopTree();
+            maybeFinish();
+            return;
+          }
+          if (pending && typeof pending.then === "function") {
+            writing = true;
+            for (const pipe of pipes) pipe.pause();
+            pending.then(
+              () => {
+                writing = false;
+                pump();
+              },
+              (err) => {
+                writing = false;
+                sinkError = err;
+                for (const pipe of pipes) pipe.destroy();
+                if (!exited) stopTree();
+                maybeFinish();
+              },
+            );
+            return;
+          }
+          pump();
+        };
+
+        child.on("error", onChildError);
+        child.on("exit", onExit);
+        for (const pipe of pipes) {
+          pipe.on("readable", pump);
+          pipe.on("end", maybeFinish);
+          pipe.on("error", maybeFinish);
+        }
+        if (signal) {
+          if (signal.aborted) {
+            onAbort();
+            return;
+          }
+          signal.addEventListener("abort", onAbort, { once: true });
+        }
+        if (timeout !== undefined) {
+          timeoutHandle = setTimeout(() => terminate("timeout"), timeout * 1000);
+        }
+        pump();
+      });
+    },
+  };
+}
 
 // ---------------------------------------------------------------------------
 // shell-timeout
@@ -74,10 +341,10 @@ interface InternalTask extends BackgroundTask {
   notifyOnExit: boolean;
   notified: boolean;
   notificationPending: boolean;
+  retired?: boolean;
   settledAt?: number;
   done: Promise<void>;
   pidPath: string;
-  startPath: string;
   journalPath: string;
 }
 
@@ -104,30 +371,8 @@ const TASK_ID_PATTERN = /^bg_[a-f0-9]{16}$/;
 
 function ensureOutputDir(): void {
   mkdirSync(OUTPUT_DIR, { recursive: true, mode: 0o700 });
-  const info = lstatSync(OUTPUT_DIR);
-  if (!info.isDirectory() || info.isSymbolicLink()) {
-    throw new Error(`background-terminal refuses non-directory state path: ${OUTPUT_DIR}`);
-  }
-  if (process.platform !== "win32") {
-    const uid = process.getuid?.();
-    if (uid === undefined || info.uid !== uid) {
-      throw new Error(`background-terminal refuses state directory owned by another user: ${OUTPUT_DIR}`);
-    }
-    if ((info.mode & 0o077) !== 0) chmodSync(OUTPUT_DIR, 0o700);
-  }
 }
 
-function readOwnedStateFile(path: string): string {
-  const info = lstatSync(path);
-  if (!info.isFile() || info.isSymbolicLink()) throw new Error(`unsafe background state file: ${path}`);
-  if (process.platform !== "win32") {
-    const uid = process.getuid?.();
-    if (uid === undefined || info.uid !== uid) throw new Error(`foreign background state file: ${path}`);
-  }
-  return readFileSync(path, "utf8");
-}
-
-/** Maximum wait for a task to settle after a stop request. */
 const TASK_SETTLE_WAIT_MS = 5_000;
 
 async function waitForTask(done: Promise<void>): Promise<boolean> {
@@ -142,142 +387,68 @@ async function waitForTask(done: Promise<void>): Promise<boolean> {
   }
 }
 
-/** Orphan logs older than this are swept at extension load. With no task lifetime,
- * a live task in another Pi process can be silent for a long time; keep this well
- * above any plausible live task age. $TMPDIR is OS-cleaned eventually. */
 const ORPHAN_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000;
-/** A spawned wrapper can survive its owner before it has written its PID. */
 const ORPHAN_STARTUP_GRACE_MS = 10_000;
-
-/** A log records its notice store because all Pi profiles share the temporary output directory. */
-function outputHasPendingNotice(outputPath: string, stores: Map<string, Set<string> | null>): boolean {
-  try {
-    const marker = outputPath + ".profile";
-    const info = lstatSync(marker, { throwIfNoEntry: false });
-    if (info && info.size > 32_768) throw new Error("oversized output profile marker: " + marker);
-    const storageDir = info ? readOwnedStateFile(marker) : join(getAgentDir(), "completion-notices");
-    if (!isAbsolute(storageDir)) throw new Error("invalid output profile marker: " + marker);
-    const profile = resolve(storageDir);
-    if (!stores.has(profile)) {
-      try {
-        stores.set(profile, pendingCompletionIds(profile, "background-terminal"));
-      } catch (error) {
-        stores.set(profile, null);
-        console.warn("Could not inspect pending background notices; keeping their logs:", error);
-      }
-    }
-    const pending = stores.get(profile);
-    return pending === null || pending!.has(basename(outputPath, ".log"));
-  } catch (error) {
-    console.warn("Could not inspect background output ownership; keeping log:", error);
-    return true;
-  }
-}
 
 async function removeOutput(path: string): Promise<void> {
   try {
     await rm(path, { force: true });
-    await rm(path + ".profile", { force: true });
-  } catch {
-    // Keep ownership metadata if the log cannot be removed.
-  }
+  } catch {}
 }
 
-/**
- * Removes bg_*.log files left behind by crashed Pi processes. Crash paths
- * (uncaughtException, terminal EIO) kill detached children without firing
- * session_shutdown, so the extension's normal cleanup never runs. Files owned by
- * live tasks in this process and logs with a task journal are skipped, including
- * silent tasks still running in another process.
- */
 export function sweepOrphanLogs(): void {
   ensureOutputDir();
   let entries: string[];
   try {
     entries = readdirSync(OUTPUT_DIR);
   } catch {
-    return; // No dir yet, or unreadable — nothing to sweep.
+    return;
   }
-  const stores = new Map<string, Set<string> | null>();
-  const live = new Set([
-    ...manager.listAll().map((task) => task.outputPath),
-    ...(manager.retiredOutputs?.() ?? []),
-  ]);
+  const live = new Set(manager.listAll(true).map((task) => task.outputPath));
   const journaled = new Set(
     entries.filter((entry) => entry.startsWith("bg_") && entry.endsWith(".journal.json")).map((entry) => entry.slice(0, -".journal.json".length)),
   );
   const cutoff = Date.now() - ORPHAN_MAX_AGE_MS;
   for (const entry of entries) {
-    if (entry.startsWith("bg_") && entry.endsWith(".log.profile")) {
-      const marker = join(OUTPUT_DIR, entry);
-      try {
-        if (!lstatSync(marker.slice(0, -".profile".length), { throwIfNoEntry: false }) && lstatSync(marker).mtimeMs < cutoff) rmSync(marker, { force: true });
-      } catch {}
-      continue;
-    }
     if (!entry.startsWith("bg_") || !entry.endsWith(".log")) continue;
     const path = join(OUTPUT_DIR, entry);
     const taskId = entry.slice(0, -".log".length);
     if (live.has(path) || journaled.has(taskId)) continue;
     try {
-      if (statSync(path).mtimeMs < cutoff && !outputHasPendingNotice(path, stores)) {
-        rmSync(path, { force: true });
-        rmSync(path + ".profile", { force: true });
-      }
-    } catch {
-      // A single unreadable/unremovable file must not abort the sweep.
-    }
+      if (statSync(path).mtimeMs < cutoff) rmSync(path, { force: true });
+    } catch {}
   }
 }
 
-/** POSIX single-quote escaping for the wrapper's pid/start files. */
 function shellQuote(value: string): string {
   return `'${value.replaceAll("'", "'\\''")}'`;
 }
 
 const WINDOWS_SYSTEM_DIR = join(process.env.SystemRoot || "C:\\Windows", "System32");
-const WINDOWS_POWERSHELL = join(WINDOWS_SYSTEM_DIR, "WindowsPowerShell", "v1.0", "powershell.exe");
-const POWERSHELL_ARGS = ["-NoProfile", "-NonInteractive", "-Command"];
 
-function windowsStartCommand(pid: number | string): string {
-  return "(Get-Process -Id " + pid + " -ErrorAction Stop).StartTime.ToUniversalTime().Ticks";
-}
-
-/** Record the process identity before the prefix or user command can run. */
-function wrapCommand(command: string, pidPath: string, startPath: string, taskId: string): string {
+function wrapCommand(command: string, pidPath: string): string {
   const windows = process.platform === "win32";
-  const start = windows
-    ? shellQuote(WINDOWS_POWERSHELL.replaceAll("\\", "/")) + ' -NoProfile -NonInteractive -Command "' + windowsStartCommand("$__pi_bg_pid") + '"'
-    : 'ps -p "$__pi_bg_pid" -o lstart=';
   return [
-    // MSYS/Cygwin PIDs differ from the native PIDs used by Node and taskkill.
-    windows ? '__pi_bg_pid=$(cat /proc/$$/winpid 2>/dev/null)' : '__pi_bg_pid=$$',
+    windows ? "__pi_bg_pid=$(cat /proc/$$/winpid 2>/dev/null || echo $$)" : "__pi_bg_pid=$$",
     'printf \'%s\\n\' "$__pi_bg_pid" > ' + shellQuote(pidPath),
-    start + " > " + shellQuote(startPath) + " 2>/dev/null || true",
-    "# pi-bg:" + taskId,
-    // Keep the native Windows parent alive even when the command uses exec.
-    windows ? '(\n' + command + '\n)\n__pi_bg_exit=$?\nexit "$__pi_bg_exit"' : command,
+    windows ? "(\n" + command + '\n)\n__pi_bg_exit=$?\nexit "$__pi_bg_exit"' : command,
   ].join("\n");
 }
 
-function cleanupTaskMeta(task: { pidPath: string; startPath: string; journalPath: string }): void {
-  for (const path of [task.journalPath, task.pidPath, task.startPath]) {
+function cleanupTaskMeta(task: { pidPath: string; journalPath: string }): void {
+  for (const path of [task.journalPath, task.pidPath]) {
     try {
       rmSync(path, { force: true });
-    } catch {
-      // Metadata cleanup must not suppress the completion notification.
-    }
+    } catch {}
   }
 }
 
 interface JournalRecord {
   taskId: string;
   ownerPid: number;
-  ownerStart?: string;
   command: string;
   outputPath: string;
   pidPath: string;
-  startPath: string;
   journalPath: string;
   startedAt: number;
 }
@@ -287,7 +458,6 @@ function isProcessAlive(pid: number): boolean {
     process.kill(pid, 0);
     return true;
   } catch (error) {
-    // A denied probe does not prove the process is gone.
     return (error as NodeJS.ErrnoException).code !== "ESRCH";
   }
 }
@@ -301,35 +471,6 @@ function execFileAsync(file: string, args: string[]): Promise<string> {
   });
 }
 
-async function processStart(pid: number): Promise<string> {
-  try {
-    const stdout = await execFileAsync(
-      process.platform === "win32" ? WINDOWS_POWERSHELL : "ps",
-      process.platform === "win32" ? [...POWERSHELL_ARGS, windowsStartCommand(pid)] : ["-p", String(pid), "-o", "lstart="],
-    );
-    return stdout.trim();
-  } catch {
-    return "";
-  }
-}
-
-// Cache the in-flight query too: concurrent task starts share the same OS probe.
-let cachedOwnerStart: Promise<string> | undefined;
-
-async function processCommand(pid: number): Promise<string> {
-  try {
-    const stdout = await execFileAsync(
-      process.platform === "win32" ? WINDOWS_POWERSHELL : "ps",
-      process.platform === "win32"
-        ? [...POWERSHELL_ARGS, "(Get-CimInstance Win32_Process -Filter 'ProcessId = " + pid + "').CommandLine"]
-        : ["-p", String(pid), "-o", "command="],
-    );
-    return stdout;
-  } catch {
-    return "";
-  }
-}
-
 async function killTaskTree(pid: number): Promise<boolean> {
   if (process.platform === "win32") {
     try {
@@ -340,7 +481,6 @@ async function killTaskTree(pid: number): Promise<boolean> {
     }
   }
   if (process.platform === "darwin") {
-    // Stop the group before a dying child can wake its shell into the next command.
     try {
       process.kill(-pid, "SIGSTOP");
     } catch {}
@@ -358,32 +498,14 @@ async function killTaskTree(pid: number): Promise<boolean> {
   }
 }
 
-function orphanPaths(taskId: string): { journalPath: string; pidPath: string; startPath: string; outputPath: string } {
-  return {
-    journalPath: join(OUTPUT_DIR, `${taskId}.journal.json`),
-    pidPath: join(OUTPUT_DIR, `${taskId}.pid`),
-    startPath: join(OUTPUT_DIR, `${taskId}.start`),
-    outputPath: join(OUTPUT_DIR, `${taskId}.log`),
-  };
-}
-
-function cleanupOrphan(record: Pick<JournalRecord, "taskId" | "journalPath" | "pidPath" | "startPath" | "outputPath">, stores: Map<string, Set<string> | null>): void {
+function cleanupOrphan(record: Pick<JournalRecord, "journalPath" | "pidPath" | "outputPath">): void {
   rmSync(record.journalPath, { force: true });
   rmSync(record.pidPath, { force: true });
-  rmSync(record.startPath, { force: true });
-  if (!outputHasPendingNotice(record.outputPath, stores)) {
-    rmSync(record.outputPath, { force: true });
-    rmSync(record.outputPath + ".profile", { force: true });
-  }
+  rmSync(record.outputPath, { force: true });
 }
 
 let reaping: Promise<void> | undefined;
 
-/**
- * Kill tasks left behind by a Pi process that was SIGKILLed or crashed. The
- * owner PID/start pair is checked before verifying the child identity. Legacy
- * records and unknown owner identities retain the conservative PID-only check.
- */
 export function reapOrphans(): Promise<void> {
   if (reaping) return reaping;
   ensureOutputDir();
@@ -392,17 +514,6 @@ export function reapOrphans(): Promise<void> {
 }
 
 async function reapOrphanPass(): Promise<void> {
-  const stores = new Map<string, Set<string> | null>();
-  // Reuse identities only within this pass; a later pass must detect PID reuse.
-  const processes = new Map<number, { alive: boolean; start?: Promise<string>; command?: Promise<string>; killed?: Promise<boolean> }>();
-  const probe = (pid: number) => {
-    let entry = processes.get(pid);
-    if (!entry) {
-      entry = { alive: isProcessAlive(pid) };
-      processes.set(pid, entry);
-    }
-    return entry;
-  };
   let names: string[];
   try {
     names = readdirSync(OUTPUT_DIR);
@@ -413,64 +524,39 @@ async function reapOrphanPass(): Promise<void> {
     if (!name.startsWith("bg_") || !name.endsWith(".journal.json")) continue;
     const journalPath = join(OUTPUT_DIR, name);
     try {
-      const parsed = JSON.parse(readOwnedStateFile(journalPath)) as Partial<JournalRecord>;
+      const parsed = JSON.parse(readFileSync(journalPath, "utf8")) as Partial<JournalRecord>;
       const id = name.slice(0, -".journal.json".length);
       if (!TASK_ID_PATTERN.test(id) || parsed.taskId !== id) continue;
       if (!Number.isInteger(parsed.ownerPid) || (parsed.ownerPid ?? 0) <= 0) continue;
-      const paths = orphanPaths(id);
+      if (isProcessAlive(parsed.ownerPid!)) continue;
+
       const record: JournalRecord = {
         taskId: id,
         ownerPid: parsed.ownerPid!,
-        ownerStart: typeof parsed.ownerStart === "string" ? parsed.ownerStart.trim() : "",
         command: typeof parsed.command === "string" ? parsed.command : "",
-        outputPath: paths.outputPath,
-        pidPath: paths.pidPath,
-        startPath: paths.startPath,
+        outputPath: join(OUTPUT_DIR, `${id}.log`),
+        pidPath: join(OUTPUT_DIR, `${id}.pid`),
         journalPath,
         startedAt: typeof parsed.startedAt === "number" && Number.isFinite(parsed.startedAt) ? parsed.startedAt : 0,
       };
-      const owner = probe(record.ownerPid);
-      if (owner.alive) {
-        if (!record.ownerStart) continue;
-        const currentOwnerStart = await (owner.start ??= processStart(record.ownerPid));
-        if (!currentOwnerStart || currentOwnerStart === record.ownerStart) continue;
-      }
 
       let pid = 0;
       try {
-        pid = Number(readOwnedStateFile(record.pidPath).trim());
+        pid = Number(readFileSync(record.pidPath, "utf8").trim());
       } catch (error) {
         if ((error as NodeJS.ErrnoException).code !== "ENOENT") continue;
       }
       const hasPid = Number.isInteger(pid) && pid > 0;
       if (!hasPid && record.startedAt > 0 && Date.now() - record.startedAt < ORPHAN_STARTUP_GRACE_MS) continue;
-      if (!hasPid || !probe(pid).alive) {
-        cleanupOrphan(record, stores);
-        continue;
+      if (!hasPid || !isProcessAlive(pid) || await killTaskTree(pid)) {
+        cleanupOrphan(record);
       }
-
-      let recordedStart = "";
-      try {
-        recordedStart = readOwnedStateFile(record.startPath).trim();
-      } catch (error) {
-        if ((error as NodeJS.ErrnoException).code !== "ENOENT") continue;
-      }
-      const child = probe(pid);
-      const currentStart = await (child.start ??= processStart(pid));
-      const verified = recordedStart !== "" && currentStart !== ""
-        ? currentStart === recordedStart
-        : (await (child.command ??= processCommand(pid))).includes(`pi-bg:${id}`);
-      // Keep unverifiable or unkillable tasks journaled so a later load can retry.
-      if (verified && await (child.killed ??= killTaskTree(pid))) cleanupOrphan(record, stores);
-    } catch {
-      // Corrupt journal or a filesystem race: leave it for the next load.
-    }
+    } catch {}
   }
 }
 
 export class BackgroundManager {
   private readonly tasks = new Map<string, InternalTask>();
-  private readonly retiredOutputPaths = new Map<string, Set<string>>();
   private onExit?: (task: BackgroundTask) => void;
   private onChange?: () => void;
 
@@ -493,17 +579,8 @@ export class BackgroundManager {
     const id = `bg_${randomBytes(8).toString("hex")}`;
     const outputPath = join(OUTPUT_DIR, `${id}.log`);
     const pidPath = join(OUTPUT_DIR, `${id}.pid`);
-    const startPath = join(OUTPUT_DIR, `${id}.start`);
     const journalPath = join(OUTPUT_DIR, `${id}.journal.json`);
-    // Create the file synchronously so callers can rely on it existing the moment start() returns;
-    // createWriteStream opens asynchronously and would otherwise race the caller.
     writeFileSync(outputPath, "", { flag: "wx", mode: 0o600 });
-    try {
-      writeFileSync(outputPath + ".profile", resolve(getAgentDir(), "completion-notices"), { flag: "wx", mode: 0o600 });
-    } catch (error) {
-      rmSync(outputPath, { force: true });
-      throw error;
-    }
     const fileStream = createWriteStream(outputPath, { flags: "a" });
     const controller = new AbortController();
     const decoder = new StringDecoder("utf8");
@@ -527,7 +604,6 @@ export class BackgroundManager {
       notificationPending: false,
       done: Promise.resolve(),
       pidPath,
-      startPath,
       journalPath,
     };
 
@@ -548,23 +624,20 @@ export class BackgroundManager {
     // The journal lets the next extension load kill a task whose owner Pi was
     // SIGKILLed or crashed (session_shutdown cannot run on those paths).
     const execution = (async () => {
-      const ownerStart = await (cachedOwnerStart ??= processStart(process.pid));
       controller.signal.throwIfAborted();
       writeFileSync(
         journalPath,
         JSON.stringify({
           taskId: id,
           ownerPid: process.pid,
-          ownerStart,
           command,
           outputPath,
           pidPath,
-          startPath,
           startedAt: Date.now(),
         }),
         { flag: "wx", mode: 0o600 },
       );
-      const wrapped = wrapCommand(options?.commandPrefix ? options.commandPrefix + "\n" + command : command, pidPath, startPath, id);
+      const wrapped = wrapCommand(options?.commandPrefix ? options.commandPrefix + "\n" + command : command, pidPath);
       return ops.exec(wrapped, cwd, {
         signal: controller.signal,
         env: options?.env,
@@ -627,7 +700,7 @@ export class BackgroundManager {
 
   get(id: string, parentSessionId: string): BackgroundTask | null {
     const task = this.tasks.get(id);
-    if (!task || task.parentSessionId !== parentSessionId) return null;
+    if (!task || task.retired || task.parentSessionId !== parentSessionId) return null;
     return this.toPublic(task);
   }
 
@@ -636,8 +709,9 @@ export class BackgroundManager {
   }
 
   /** All tasks across sessions — used by the orphan sweep to protect live output files. */
-  listAll(): BackgroundTask[] {
+  listAll(includeRetired = false): BackgroundTask[] {
     return Array.from(this.tasks.values())
+      .filter((task) => includeRetired || !task.retired)
       .sort((a, b) => b.createdAt.getTime() - a.createdAt.getTime())
       .map((task) => this.toPublic(task));
   }
@@ -669,10 +743,6 @@ export class BackgroundManager {
     this.pruneSettledHistory();
   }
 
-  retiredOutputs(): string[] {
-    return Array.from(this.retiredOutputPaths.values()).flatMap((paths) => Array.from(paths));
-  }
-
   pendingNotifications(parentSessionId: string): BackgroundTask[] {
     return Array.from(this.tasks.values())
       .filter((task) => task.parentSessionId === parentSessionId && task.notificationPending)
@@ -687,20 +757,16 @@ export class BackgroundManager {
 
   private pruneSettledHistory(): void {
     const removable = Array.from(this.tasks.values())
-      .filter((task) => task.status !== "running" && task.notified && !task.notificationPending)
+      .filter((task) => !task.retired && task.status !== "running" && task.notified && !task.notificationPending)
       .sort((a, b) => (a.settledAt ?? a.createdAt.getTime()) - (b.settledAt ?? b.createdAt.getTime()));
     for (const task of removable.slice(0, -SETTLED_HISTORY_LIMIT)) {
-      this.tasks.delete(task.id);
-      const paths = this.retiredOutputPaths.get(task.parentSessionId) ?? new Set<string>();
-      paths.add(task.outputPath);
-      this.retiredOutputPaths.set(task.parentSessionId, paths);
+      task.retired = true;
+      task.tail = "";
     }
   }
 
   async clearSession(parentSessionId: string, preservePending = false): Promise<void> {
     const tasks = Array.from(this.tasks.values()).filter((task) => task.parentSessionId === parentSessionId);
-    const retiredOutputs = this.retiredOutputPaths.get(parentSessionId) ?? new Set<string>();
-    this.retiredOutputPaths.delete(parentSessionId);
 
     for (const task of tasks) {
       task.notifyOnExit = false;
@@ -708,18 +774,15 @@ export class BackgroundManager {
       this.tasks.delete(task.id);
     }
 
-    await Promise.all([
-      ...tasks.map(async (task) => {
-        // Do not hang Pi forever on a process that refuses to die. If the wait
-        // times out, the journal stays and the next-start reaper kills it.
+    await Promise.all(
+      tasks.map(async (task) => {
         if (!(await waitForTask(task.done))) return;
         cleanupTaskMeta(task);
         if (!preservePending || !task.notificationPending) {
           await removeOutput(task.outputPath);
         }
       }),
-      ...Array.from(retiredOutputs, removeOutput),
-    ]);
+    );
   }
 
   private emitChange(): void {
@@ -743,10 +806,10 @@ export class BackgroundManager {
       notifyOnExit: _notifyOnExit,
       notified: _notified,
       notificationPending: _notificationPending,
+      retired: _retired,
       settledAt: _settledAt,
       done: _done,
       pidPath: _pidPath,
-      startPath: _startPath,
       journalPath: _journalPath,
       ...publicTask
     } = task;
@@ -754,64 +817,9 @@ export class BackgroundManager {
   }
 }
 
-// Pi's /reload re-imports every extension through jiti with `moduleCache: false`, which
-// re-evaluates this module. A plain module-level instance would therefore be replaced on every
-// /reload, orphaning tasks started before it: invisible to background_status, unstoppable by
-// background_kill, and never notified. Pinning to a process global keeps one manager across
-// re-imports. Tasks stay isolated by parentSessionId, so sharing one manager is safe.
-//
-// Changing the global state contract requires a Pi restart, not a live upgrade.
 const MANAGER_KEY = Symbol.for("@bytetrue/pi-background-terminal.manager.v2");
 const globalStore = globalThis as unknown as Record<symbol, BackgroundManager | undefined>;
 export const manager = (globalStore[MANAGER_KEY] ??= new BackgroundManager());
-
-// ---------------------------------------------------------------------------
-// background work registry (cross-extension, optional)
-// ---------------------------------------------------------------------------
-// goal (E6) and subagent (D10) need to know what is still running in a session.
-// pi has no job service, so the extensions that own background work publish a
-// provider here. The registry is process-global and keyed by extension id, so a
-// `/reload` replaces a provider instead of stacking duplicates; consumers that
-// load without any provider simply see no running work.
-//
-// Contract: `running(sessionId)` returns only work that is still running and
-// belongs to that session. Providers must be cheap and side-effect free.
-export interface BackgroundWorkItem {
-  kind: "shell" | "subagent";
-  id: string;
-  label: string;
-}
-
-export interface BackgroundWorkProvider {
-  running(sessionId: string): BackgroundWorkItem[];
-}
-
-const WORK_REGISTRY_KEY = Symbol.for("pi-extensions.background-work");
-const workGlobal = globalThis as unknown as Record<
-  symbol,
-  Map<string, BackgroundWorkProvider> | undefined
->;
-const workProviders = (workGlobal[WORK_REGISTRY_KEY] ??= new Map<string, BackgroundWorkProvider>());
-
-export function registerBackgroundWorkProvider(
-  id: string,
-  running: (sessionId: string) => BackgroundWorkItem[],
-): void {
-  workProviders.set(id, { running });
-}
-
-/** Read-only view for other extensions; missing providers mean no running work. */
-export function runningBackgroundWork(sessionId: string): BackgroundWorkItem[] {
-  const items: BackgroundWorkItem[] = [];
-  for (const provider of workProviders.values()) {
-    try {
-      items.push(...provider.running(sessionId));
-    } catch {
-      // A broken provider must not take the goal loop or a completion notice down.
-    }
-  }
-  return items;
-}
 
 registerBackgroundWorkProvider("background-terminal", (sessionId) =>
   manager

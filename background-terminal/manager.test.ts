@@ -111,26 +111,6 @@ describe("BackgroundManager", () => {
     }
   });
 
-  it("removes the unused log and never launches when its profile marker cannot be written", async () => {
-    const manager = createManager();
-    const exec = vi.fn(async () => ({ exitCode: 0 }));
-    const actual = await vi.importActual<typeof import("node:fs")>("node:fs");
-    let outputPath = "";
-    vi.mocked(fs.writeFileSync).mockImplementation((...args) => {
-      if (String(args[0]).endsWith(".log")) outputPath = String(args[0]);
-      if (String(args[0]).endsWith(".profile")) throw new Error("ENOSPC: profile full");
-      return actual.writeFileSync(...args);
-    });
-    try {
-      expect(() => manager.start("unused", process.cwd(), SESSION_A, { operations: { exec } })).toThrow("ENOSPC: profile full");
-      expect(exec).not.toHaveBeenCalled();
-      expect(outputPath).not.toBe("");
-      expect(existsSync(outputPath)).toBe(false);
-      expect(manager.list(SESSION_A)).toEqual([]);
-    } finally {
-      vi.mocked(fs.writeFileSync).mockImplementation(actual.writeFileSync);
-    }
-  });
 
   it("flushes an incomplete final UTF-8 character into the preview", async () => {
     const manager = createManager();

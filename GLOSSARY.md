@@ -23,3 +23,7 @@ _Avoid_: Background process, worker thread
 **Background Task**:
 A detached shell command managed by the `background-terminal` extension within a parent session, observable through RPC status snapshots and controllable via `/background`.
 _Avoid_: Daemon job, BySpace terminal
+
+**Background Work**:
+Any in-flight **Background Task** or **Subagent Task** registered in the shared process-global registry so `goal` can hold continuations and completion notices can report still-running work.
+_Avoid_: Background job

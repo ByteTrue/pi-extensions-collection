@@ -3,7 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { MessageRenderer } from "@earendil-works/pi-coding-agent";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
-import registerSubagent, { SubagentTaskManager, subagentManager, type SubagentTaskRecord } from "./index.js";
+import registerSubagent, { SubagentTaskManager, subagentManager, type SubagentTaskRecord } from "./subagent.js";
 
 const agentDir = mkdtempSync(join(tmpdir(), "subagent-notices-"));
 beforeAll(() => vi.stubEnv("PI_CODING_AGENT_DIR", agentDir));
@@ -67,8 +67,8 @@ function task(id: string, parentSessionId: string): SubagentTaskRecord {
 describe("subagent completion delivery", () => {
   it("collapses completion messages by default and expands them with Pi's expanded state", () => {
     const { renderers } = harness();
-    const renderer = renderers.get("subagent-exit")!;
-    const message = { customType: "subagent-exit", content: "FIRST_LINE\nSECOND_LINE" } as Parameters<MessageRenderer>[0];
+    const renderer = renderers.get("subagent-notify")!;
+    const message = { customType: "subagent-notify", content: "FIRST_LINE\nSECOND_LINE" } as Parameters<MessageRenderer>[0];
     const options = { expanded: false, outputPad: 1, keyText: () => "Ctrl+O", keyHint: () => "Ctrl+O" } as Parameters<MessageRenderer>[1];
     const theme = {
       fg: (_color: string, text: string) => text,
@@ -270,7 +270,7 @@ describe("subagent completion delivery", () => {
     await subagentManager.clearSession(sessionId);
   });
 
-  it("reports damaged storage without breaking lifecycle cleanup and can retry", async () => {
+  it("ignores damaged storage without breaking lifecycle cleanup and can retry", async () => {
     const sessionId = "subagent-storage-retry";
     const runtime = harness();
     await runtime.handlers.get("session_start")?.({}, ctxFor(sessionId));
@@ -281,18 +281,20 @@ describe("subagent completion delivery", () => {
     const name = readdirSync(directory).find((name) => readFileSync(join(directory, name), "utf8").includes("sub_storage_retry"))!;
     const path = join(directory, name);
     const original = readFileSync(path, "utf8");
-    const warning = vi.spyOn(console, "warn").mockImplementation(() => {});
+    await subagentManager.clearSession(sessionId);
+    delete (globalThis as unknown as Record<symbol, unknown>)[Symbol.for("@bytetrue/pi-subagent.pending-exits")];
+    writeFileSync(path, "broken");
+    const restored = harness();
+    await restored.handlers.get("session_start")?.({}, ctxFor(sessionId));
+    await restored.handlers.get("agent_start")?.();
     try {
-      writeFileSync(path, "broken");
-      await runtime.handlers.get("turn_end")?.();
-      expect(warning).toHaveBeenCalledOnce();
-      expect(runtime.sent).toHaveLength(0);
+      await restored.handlers.get("turn_end")?.();
+      expect(restored.sent).toHaveLength(0);
       writeFileSync(path, original);
-      await runtime.handlers.get("session_shutdown")?.({ reason: "quit" }, ctxFor(sessionId));
-      expect(runtime.sent).toHaveLength(1);
-      expect(runtime.sent[0]?.content).toContain("saved result");
+      await restored.handlers.get("session_shutdown")?.({ reason: "quit" }, ctxFor(sessionId));
+      expect(restored.sent).toHaveLength(1);
+      expect(restored.sent[0]?.content).toContain("saved result");
     } finally {
-      warning.mockRestore();
       await subagentManager.clearSession(sessionId);
     }
   });

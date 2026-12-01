@@ -60,9 +60,9 @@ describe("sweepOrphanLogs", () => {
 
   it("keeps a stale log while another live Pi owns its journal", () => {
     const id = "bg_abcdefabcdefabcd";
-    const outputPath = makeLog(`${id}.log`, 8);
     const journalPath = track(join(DIR, `${id}.journal.json`));
     writeFileSync(journalPath, JSON.stringify({ taskId: id, ownerPid: process.pid, startedAt: Date.now() }));
+    const outputPath = makeLog(`${id}.log`, 8);
 
     sweepOrphanLogs();
 

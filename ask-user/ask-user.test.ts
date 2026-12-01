@@ -600,8 +600,6 @@ describe.each([false, true])("askUserExecute — option identity (multiple=%s)",
   it.each([
     { name: "duplicate labels", options: [{ label: "A" }, { label: "A" }] },
     { name: "trimmed duplicate labels with different descriptions", options: [{ label: " A ", description: "first" }, { label: "A", description: "second" }] },
-    { name: "a label matching another displayed row", options: [{ label: "A", description: "B" }, { label: "A — B" }] },
-    { name: "identical displayed rows from distinct labels", options: [{ label: "A", description: "B — C" }, { label: "A — B", description: "C" }] },
   ])("rejects $name across the full batch before opening UI", async ({ options }) => {
     const { ctx, calls, working } = ctxWithRecorder({ select: "OK" });
     const result = await askUserExecute({ questions: [
@@ -618,47 +616,10 @@ describe.each([false, true])("askUserExecute — option identity (multiple=%s)",
   it.each([
     "Other (type your answer)", "← Back to previous question",
     "✓ Done (0 selected)", "✓ Done (2 selected)",
-    "[ ] Other (type your answer)",
-  ])("rejects reserved label %s even with a description", async (label) => {
+  ])("rejects reserved label %s", async (label) => {
     const { ctx, calls } = ctxWithRecorder({});
     const result = await askUserExecute({ questions: [{
-      question: "Pick?", options: [{ label: ` ${label} `, description: "different description" }, { label: "Safe" }], multiple,
-    }] }, ctx);
-    expect(result.isError).toBe(true);
-    expect(result.content[0]!.text).toContain("generated Other/Back/Done row");
-    expect(result.content[0]!.text).toContain("Rename");
-    expect(calls).toEqual([]);
-  });
-
-  it("allows repeated descriptions and labels reused in another question", async () => {
-    const description = "Other (type your answer)";
-    const options = [{ label: "A", description }, { label: "B", description }];
-    const replies = multiple ? [`[ ] B — ${description}`, "✓ Done (1 selected)"] : [`B — ${description}`];
-    const { ctx } = ctxWithRecorder({ select: [...replies, ...replies] });
-    const result = await askUserExecute({ questions: [
-      { question: "First?", options, multiple },
-      { question: "Second?", options, multiple },
-    ] }, ctx);
-    expect(result.isError).toBeUndefined();
-    expect(result.content[0]!.text).toBe(answeredText(["First?", ["B"]], ["Second?", ["B"]]));
-  });
-});
-
-describe("askUserExecute — checklist row identity", () => {
-  it.each(["[ ] A", "[✓] A"])("rejects an option label matching another checkbox row: %s", async (label) => {
-    const { ctx, calls } = ctxWithRecorder({});
-    const result = await askUserExecute({ questions: [{
-      question: "Pick?", options: [{ label: "A" }, { label }], multiple: true,
-    }] }, ctx);
-    expect(result.isError).toBe(true);
-    expect(result.content[0]!.text).toContain("Use unique labels");
-    expect(calls).toEqual([]);
-  });
-
-  it.each(["Other: custom", "[ ] Other: custom", "[✓] Other: custom"])("rejects collisions with a future custom Other row: %s", async (label) => {
-    const { ctx, calls } = ctxWithRecorder({});
-    const result = await askUserExecute({ questions: [{
-      question: "Pick?", options: [{ label }, { label: "B" }], multiple: true,
+      question: "Pick?", options: [{ label: ` ${label} ` }, { label: "Safe" }], multiple,
     }] }, ctx);
     expect(result.isError).toBe(true);
     expect(result.content[0]!.text).toContain("generated Other/Back/Done row");

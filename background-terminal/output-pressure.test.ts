@@ -3,8 +3,7 @@ import { spawn, type ChildProcess } from "node:child_process";
 import { EventEmitter } from "node:events";
 import { PassThrough } from "node:stream";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { BackgroundManager, type BackgroundTask } from "./background-terminal.js";
-import { createBackgroundBashOperations } from "./execution.js";
+import { BackgroundManager, createBackgroundBashOperations, type BackgroundTask } from "./background-terminal.js";
 
 vi.mock("node:child_process", async (importOriginal) => {
   const actual = await importOriginal<typeof import("node:child_process")>();

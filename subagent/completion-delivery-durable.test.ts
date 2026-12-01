@@ -1,0 +1,152 @@
+import { execFileSync } from "node:child_process";
+import fs from "node:fs";
+import { tmpdir } from "node:os";
+import { basename, join } from "node:path";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { registerCompletionSource, type Completion } from "../shared/completion-delivery.js";
+
+const key = Symbol.for("pi-extensions.completion-delivery");
+type State = { sources: Map<string, unknown>; timers: Map<string, ReturnType<typeof setTimeout>> };
+const globals = globalThis as unknown as Record<symbol, State>;
+const originalState = globals[key]!;
+const directories: string[] = [];
+
+afterEach(() => {
+  vi.restoreAllMocks();
+  for (const state of new Set([globals[key]!, originalState])) {
+    for (const timer of state.timers.values()) clearTimeout(timer);
+    state.timers.clear();
+    state.sources.clear();
+  }
+  globals[key] = originalState;
+  vi.useRealTimers();
+  for (const directory of directories.splice(0)) fs.rmSync(directory, { recursive: true, force: true });
+});
+
+function directory(): string {
+  const path = fs.realpathSync(fs.mkdtempSync(join(tmpdir(), "pi-completion-delivery-")));
+  directories.push(path);
+  return path;
+}
+
+function completion(...ids: string[]): Completion {
+  return {
+    ids,
+    message: { customType: "task-exit", content: ids.join(","), display: true, details: { ids } },
+    delivered: vi.fn(),
+  };
+}
+
+function source(storageDir: string, sessionId: string | null = "parent", id = "shell", send = vi.fn()) {
+  const pending: Completion[] = [];
+  const runtime = { sessionId, pending, send };
+  const delivery = registerCompletionSource(id, {
+    storageDir,
+    sessionId: () => runtime.sessionId,
+    pending: () => pending.slice(),
+    send,
+  });
+  const add = (...ids: string[]) => {
+    const item = completion(...ids);
+    item.delivered = vi.fn(() => { pending.splice(pending.indexOf(item), 1); });
+    pending.push(item);
+    return item;
+  };
+  return { ...runtime, runtime, delivery, add };
+}
+
+function recordFiles(storageDir: string): string[] {
+  return fs.existsSync(storageDir)
+    ? fs.readdirSync(storageDir).filter((name) => name.endsWith(".json")).map((name) => join(storageDir, name))
+    : [];
+}
+
+describe("durable shared completion delivery", () => {
+  it("restores after losing process-global and source state", async () => {
+    const storageDir = directory();
+    const old = source(storageDir, null);
+    const item = completion("one");
+    old.delivery.persist("parent", item);
+    expect(recordFiles(storageDir)).toHaveLength(1);
+    delete globals[key];
+    vi.resetModules();
+    const freshModule = await import("../shared/completion-delivery.js");
+    const send = vi.fn();
+    const fresh = freshModule.registerCompletionSource("shell", { storageDir, sessionId: () => "parent", pending: () => [], send });
+    old.delivery.persist("parent", completion("stale"));
+    old.runtime.sessionId = "parent";
+    old.delivery.flush();
+    fresh.flush();
+    expect(old.send).not.toHaveBeenCalled();
+    expect(send.mock.calls).toEqual([[item.message, { deliverAs: "steer", triggerTurn: true }]]);
+    expect(recordFiles(storageDir)).toHaveLength(0);
+  });
+
+  it("isolates original parent, source, and profile even when a record is copied", () => {
+    const firstDir = directory();
+    const secondDir = directory();
+    const old = source(firstDir);
+    old.delivery.persist("parent", completion("one"));
+    const [file] = recordFiles(firstDir);
+    fs.copyFileSync(file!, join(secondDir, basename(file!)));
+    source(firstDir, "other-parent").delivery.flush();
+    source(firstDir, "parent", "child").delivery.flush();
+    source(secondDir).delivery.flush();
+    expect(recordFiles(firstDir)).toHaveLength(1);
+    const restored = source(firstDir);
+    restored.delivery.flush();
+    expect(restored.send).toHaveBeenCalledTimes(1);
+    expect(recordFiles(firstDir)).toHaveLength(0);
+  });
+
+  it("deduplicates grouped memory, repeated IDs, and disk while batching all sources", () => {
+    const storageDir = directory();
+    const send = vi.fn();
+    const shell = source(storageDir, "parent", "shell", send);
+    const child = source(storageDir, "parent", "child", send);
+    for (const id of ["one", "two", "three"]) shell.delivery.persist("parent", completion(id));
+    child.delivery.persist("parent", completion("one"));
+    const grouped = shell.add("one", "two", "one");
+    grouped.message.content = "grouped memory card";
+    const duplicate = shell.add("two");
+    shell.delivery.flush();
+    child.delivery.flush();
+    expect(send.mock.calls.map(([message]) => message.content)).toEqual(["grouped memory card", "three", "one"]);
+    expect(send.mock.calls.map(([, options]) => options.triggerTurn)).toEqual([false, false, true]);
+    expect(grouped.delivered).toHaveBeenCalledOnce();
+    expect(duplicate.delivered).toHaveBeenCalledOnce();
+    expect(shell.pending).toHaveLength(0);
+    expect(recordFiles(storageDir)).toHaveLength(0);
+  });
+
+  it("removes accepted IDs, retains failed sends, and retries with one continuation", () => {
+    const storageDir = directory();
+    const send = vi.fn().mockImplementationOnce(() => {}).mockImplementationOnce(() => { throw new Error("offline"); });
+    const shell = source(storageDir, "parent", "shell", send);
+    const child = source(storageDir, "parent", "child", send);
+    const accepted = shell.add("accepted");
+    const failed = child.add("failed");
+    shell.delivery.persist("parent", accepted);
+    child.delivery.persist("parent", failed);
+    shell.delivery.flush();
+    expect(accepted.delivered).toHaveBeenCalledOnce();
+    expect(failed.delivered).not.toHaveBeenCalled();
+    child.delivery.flush();
+    expect(send.mock.calls.map(([message]) => message.content)).toEqual(["accepted", "failed", "failed"]);
+    expect(send.mock.calls[2]?.[1]).toEqual({ deliverAs: "steer", triggerTurn: true });
+    expect(failed.delivered).toHaveBeenCalledOnce();
+    expect(recordFiles(storageDir)).toHaveLength(0);
+  });
+
+  const [major, minor] = process.versions.node.split(".").map(Number);
+  it.skipIf(major! < 22 || (major === 22 && minor! < 18))("survives a real Node process restart", () => {
+    const storageDir = directory();
+    const helper = new URL("../shared/completion-delivery.ts", import.meta.url).href;
+    const setup = "import { registerCompletionSource } from " + JSON.stringify(helper) + "; const delivery = registerCompletionSource('shell', { storageDir: " + JSON.stringify(storageDir) + ", sessionId: () => 'parent', pending: () => [], send: (message, options) => console.log(JSON.stringify({message, options})) });";
+    execFileSync(process.execPath, ["--input-type=module", "-e", setup + "delivery.persist('parent', {ids:['restart'], message:{customType:'task-exit', content:'survived restart', display:true}, delivered:()=>{}});"], { encoding: "utf8" });
+    expect(recordFiles(storageDir)).toHaveLength(1);
+    const output = execFileSync(process.execPath, ["--input-type=module", "-e", setup + "delivery.flush(); delivery.flush();"], { encoding: "utf8" }).trim();
+    expect(JSON.parse(output)).toEqual({ message: { customType: "task-exit", content: "survived restart", display: true }, options: { deliverAs: "steer", triggerTurn: true } });
+    expect(recordFiles(storageDir)).toHaveLength(0);
+  });
+});

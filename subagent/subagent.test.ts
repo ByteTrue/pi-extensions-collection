@@ -1,5 +1,5 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
-import subagentExtension from "./index.js";
+import subagentExtension from "./subagent.js";
 import {
   parseJsonEvent,
   applyEvent,
@@ -27,17 +27,13 @@ import {
   sessionLogPath,
   DEFAULT_MAX_TURNS,
   DEFAULT_TIMEOUT_MS,
-  resolveBudgetDefaults,
   type ProgressDetails,
   type RunState,
   type JsonObject,
   type SubagentInput,
   type SubagentTaskRecord,
-} from "./index.js";
-import {
-  loadSubagentSettings,
-  updateSubagentSettings,
-} from "./settings.js";
+} from "./subagent.js";
+
 import { writeFileSync, unlinkSync, mkdirSync, existsSync, rmSync, readFileSync, mkdtempSync, realpathSync, symlinkSync } from "node:fs";
 import { join, resolve, dirname } from "node:path";
 import { tmpdir } from "node:os";
@@ -47,21 +43,17 @@ import { tmpdir } from "node:os";
 // agent dir so a developer's live config can never leak into assertions —
 // without this, a test that reads the global layer passes or fails by machine.
 const ORIGINAL_AGENT_DIR = process.env.PI_CODING_AGENT_DIR;
-const ORIGINAL_PKG_CFG_DIR = process.env.PI_PKG_CFG_DIR;
 let hermeticAgentDir: string;
 
 beforeEach(() => {
   hermeticAgentDir = join(tmpdir(), `subagent-global-${Date.now()}-${Math.random().toString(36).slice(2)}`);
   mkdirSync(hermeticAgentDir, { recursive: true });
   process.env.PI_CODING_AGENT_DIR = hermeticAgentDir;
-  delete process.env.PI_PKG_CFG_DIR;
 });
 
 afterEach(() => {
   if (ORIGINAL_AGENT_DIR === undefined) delete process.env.PI_CODING_AGENT_DIR;
   else process.env.PI_CODING_AGENT_DIR = ORIGINAL_AGENT_DIR;
-  if (ORIGINAL_PKG_CFG_DIR === undefined) delete process.env.PI_PKG_CFG_DIR;
-  else process.env.PI_PKG_CFG_DIR = ORIGINAL_PKG_CFG_DIR;
   rmSync(hermeticAgentDir, { recursive: true, force: true });
 });
 
@@ -186,7 +178,6 @@ describe("subagent unit tests", () => {
       {},
       undefined,
       undefined,
-      undefined,
       true,
     );
     expect(explicitCfg.tools).toEqual(["codemode", "read", "grep", "find"]);
@@ -197,7 +188,6 @@ describe("subagent unit tests", () => {
     const exploreCfg = resolveRunCfg(
       { agent: "explore" },
       exploreDef.config,
-      undefined,
       undefined,
       undefined,
       true,
@@ -211,7 +201,6 @@ describe("subagent unit tests", () => {
       {},
       undefined,
       undefined,
-      undefined,
       true,
     );
     expect(alreadyCodemodeCfg.tools).toEqual(["codemode", "read"]);
@@ -220,7 +209,6 @@ describe("subagent unit tests", () => {
     const defaultCfg = resolveRunCfg(
       {},
       {},
-      undefined,
       undefined,
       undefined,
       true,
@@ -233,7 +221,6 @@ describe("subagent unit tests", () => {
     const unchangedCfg = resolveRunCfg(
       { tools: ["read", "grep"] },
       {},
-      undefined,
       undefined,
       undefined,
       false,
@@ -314,62 +301,48 @@ describe("subagent unit tests", () => {
 
 
   it("clamps timeoutMs to the Node timer maximum", () => {
-    const explore = resolveAgentRole(process.cwd(), "explore", {});
-    const huge = resolveRunCfg({ timeoutMs: 1e15 }, explore, undefined, undefined, {});
+    const explore = resolveAgentRole(process.cwd(), "explore");
+    const huge = resolveRunCfg({ timeoutMs: 1e15 }, explore);
     expect(huge.timeoutMs).toBe(2_147_483_647);
-    const normal = resolveRunCfg({ timeoutMs: 1234 }, explore, undefined, undefined, {});
+    const normal = resolveRunCfg({ timeoutMs: 1234 }, explore);
     expect(normal.timeoutMs).toBe(1234);
   });
   it("names only new child sessions, not resumed ones", () => {
-    const explore = resolveAgentRole(process.cwd(), "explore", {});
+    const explore = resolveAgentRole(process.cwd(), "explore");
     const fresh = resolveRunCfg(
       { agent: "explore", description: "fresh child" },
       explore,
-      undefined,
-      undefined,
-      {},
     );
     expect(fresh.name).toBe("fresh child");
     const resumed = resolveRunCfg(
       { agent: "explore", description: "resumed child", resume: "sub_123" },
       explore,
-      undefined,
-      undefined,
-      {},
     );
     expect(resumed.name).toBeUndefined();
   });
 
   it("keeps the issue 110 dispatch contract: role in, argv and prompt out", () => {
-    // Mirrors the tool's own wiring (resolveAgentRole → resolveRunCfg →
-    // buildPiArgs / buildSubagentPrompt) so the accepted surface stays fixed.
     const cwd = process.cwd();
+    expect(() => resolveAgentRole(cwd, undefined)).toThrow(/required/);
 
-    // 1. Omitting the role is rejected: there is no anonymous child.
-    expect(() => resolveAgentRole(cwd, undefined, {})).toThrow(/required/);
-
-    // 2. explore: its own read-only allowlist, no thinking pin (inherits the
-    // parent), which is how opencode's explore document behaves.
-    const explore = resolveAgentRole(cwd, "explore", {});
-    const exploreRun = resolveRunCfg({ agent: "explore" }, explore, undefined, undefined, {});
+    const explore = resolveAgentRole(cwd, "explore");
+    const exploreRun = resolveRunCfg({ agent: "explore" }, explore);
     expect(exploreRun.tools).toEqual(["read", "bash", "grep", "find", "ls"]);
     expect(buildPiArgs(exploreRun)).toContain("read,bash,grep,find,ls");
     expect(exploreRun.thinking).toBeUndefined();
 
-    // 3. A role that was never re-added fails loudly and names the live roles.
-    expect(() => resolveAgentRole(cwd, "plan", {})).toThrow(/explore/);
+    expect(() => resolveAgentRole(cwd, "plan")).toThrow(/explore/);
   });
 
   it("requires an agent role: no plain child (D8)", () => {
-    expect(() => resolveAgentRole(process.cwd(), undefined, {})).toThrow(/'agent' is required/);
-    expect(() => resolveAgentRole(process.cwd(), "   ", {})).toThrow(/'agent' is required/);
+    expect(() => resolveAgentRole(process.cwd(), undefined)).toThrow(/'agent' is required/);
+    expect(() => resolveAgentRole(process.cwd(), "   ")).toThrow(/'agent' is required/);
   });
 
   it("passes the task through verbatim when a role carries no prompt", () => {
     const task = "Review the uncommitted diff in packages/subagent";
     expect(buildSubagentPrompt(task, {})).toBe(task);
-    // A named role still frames the task as assigned work.
-    const withRole = buildSubagentPrompt(task, resolveAgentRole(process.cwd(), "explore", {}));
+    const withRole = buildSubagentPrompt(task, resolveAgentRole(process.cwd(), "explore"));
     expect(withRole).toContain("## Assigned Task");
     expect(withRole.endsWith(task)).toBe(true);
   });
@@ -429,302 +402,49 @@ describe("subagent unit tests", () => {
   });
 
   it("inherits the parent session's thinking level, off included", () => {
-    // No document/role setting: the parent session's level flows through, off included.
     for (const level of ["minimal", "medium", "max", "off"]) {
-      const cfg = resolveRunCfg({ agent: "explore" }, {}, level, "p/m", {});
+      const cfg = resolveRunCfg({ agent: "explore" }, {}, level, "p/m");
       expect(cfg.thinking).toBe(level);
       expect(cfg.model).toBe(`p/m:${level}`);
       expect(buildPiArgs(cfg)).toContain(`p/m:${level}`);
     }
   });
 
-  it("resolves model and thinking through settings hierarchy", () => {
-    const settings = {
-      defaultModel: "bytetrueapi/gemini-3.7-flash",
-      defaultThinking: "medium",
-      agents: {
-        researcher: {
-          model: "bytetrueapi/gemini-3.7-flash:high",
-          tools: ["read", "grep", "find"],
-        },
-      },
+  it("resolves model, thinking, and budgets from role document and call args", () => {
+    const doc = {
+      model: "vendor/role-model:high",
+      tools: ["read", "grep", "find"],
+      maxTurns: 150,
+      timeoutMs: 3600000,
     };
 
-    // 1. Fallback to settings.defaultModel
-    const defaultCfg = resolveRunCfg({}, {}, "low", "parent-model", settings);
-    expect(defaultCfg.model).toBe("bytetrueapi/gemini-3.7-flash:medium");
-    expect(defaultCfg.thinking).toBe("medium");
+    const roleCfg = resolveRunCfg({ agent: "researcher" }, doc, "low", "parent-model");
+    expect(roleCfg.model).toBe("vendor/role-model:high");
+    expect(roleCfg.thinking).toBe("high");
+    expect(roleCfg.tools).toEqual(["read", "grep", "find"]);
+    expect(roleCfg.maxTurns).toBe(150);
+    expect(roleCfg.timeoutMs).toBe(3600000);
 
-    // 2. Role override from settings.agents
-    const researcherCfg = resolveRunCfg(
-      { agent: "researcher" },
-      {},
-      "low",
-      "parent-model",
-      settings,
+    const callOverride = resolveRunCfg(
+      { agent: "researcher", maxTurns: 200, timeoutMs: 900000 },
+      doc,
     );
-    expect(researcherCfg.model).toBe("bytetrueapi/gemini-3.7-flash:high");
-    expect(researcherCfg.thinking).toBe("high");
-    expect(researcherCfg.tools).toEqual(["read", "grep", "find"]);
+    expect(callOverride.maxTurns).toBe(200);
+    expect(callOverride.timeoutMs).toBe(900000);
 
-    // 3. No settings default → inherit the parent session's current model
-    const inheritCfg = resolveRunCfg({}, {}, "low", "parent-model", { agents: {} });
+    const inheritCfg = resolveRunCfg({}, {}, "low", "parent-model");
     expect(inheritCfg.model).toBe("parent-model:low");
     expect(inheritCfg.thinking).toBe("low");
-
-    // 4. Stale/forged tool-call fields cannot override user-controlled settings
-    const forgedTask = {
-      agent: "researcher",
-      model: "openrouter/unauthorized-model:low",
-      thinking: "off",
-    } as unknown as Parameters<typeof resolveRunCfg>[0];
-    const directCfg = resolveRunCfg(forgedTask, {}, "high", "parent-model", settings);
-    expect(directCfg.model).toBe("bytetrueapi/gemini-3.7-flash:high");
-    expect(directCfg.thinking).toBe("high");
-  });
-
-  it("loads and updates subagent settings correctly in project scope", () => {
-    const testDir = join(tmpdir(), `subagent-test-${Date.now()}`);
-    mkdirSync(testDir, { recursive: true });
-
-    try {
-      updateSubagentSettings(testDir, "project", (cur) => ({
-        ...cur,
-        defaultModel: "test-model",
-        defaultThinking: "low",
-        agents: {
-          scout: { model: "scout-model", thinking: "high" },
-        },
-      }));
-
-      const loaded = loadSubagentSettings(testDir, true);
-      expect(loaded.defaultModel).toBe("test-model");
-      expect(loaded.defaultThinking).toBe("low");
-      expect(loaded.agents?.scout?.model).toBe("scout-model");
-      expect(loaded.agents?.scout?.thinking).toBe("high");
-    } finally {
-      if (existsSync(testDir)) rmSync(testDir, { recursive: true, force: true });
-    }
-  });
-
-  it("passes settings subagent.env through to children, project winning over global", () => {
-    const testDir = join(tmpdir(), `subagent-env-${Date.now()}`);
-    mkdirSync(join(testDir, ".pi"), { recursive: true });
-    const agentDir = process.env.PI_CODING_AGENT_DIR;
-    const globalDir = join(tmpdir(), `subagent-env-global-${Date.now()}`);
-    mkdirSync(globalDir, { recursive: true });
-
-    try {
-      writeFileSync(
-        join(globalDir, "settings.json"),
-        JSON.stringify({
-          subagent: {
-            env: { SHARED: "global", GLOBAL_ONLY: "1", KEPT: "yes" },
-          },
-        }),
-      );
-      process.env.PI_CODING_AGENT_DIR = globalDir;
-      writeFileSync(
-        join(testDir, ".pi", "settings.json"),
-        JSON.stringify({
-          subagent: {
-            env: { SHARED: "project", PROJECT_ONLY: "2", BAD_NUMBER: 3, BAD_NULL: null, "": "dropped" },
-          },
-        }),
-      );
-
-      const loaded = loadSubagentSettings(testDir, true);
-      expect(loaded.env).toEqual({
-        SHARED: "project",
-        GLOBAL_ONLY: "1",
-        KEPT: "yes",
-        PROJECT_ONLY: "2",
-      });
-
-      // The env reaches the child process and cannot be shadowed by anything else
-      // in the run config.
-      const cfg = resolveRunCfg({}, {}, undefined, undefined, loaded);
-      const childEnv = buildChildEnv(cfg);
-      expect(childEnv.PROJECT_ONLY).toBe("2");
-      expect(childEnv.SHARED).toBe("project");
-      expect(childEnv.PI_SUBAGENT_CHILD).toBe("1");
-    } finally {
-      if (agentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
-      else process.env.PI_CODING_AGENT_DIR = agentDir;
-      if (existsSync(testDir)) rmSync(testDir, { recursive: true, force: true });
-      if (existsSync(globalDir)) rmSync(globalDir, { recursive: true, force: true });
-    }
-  });
-
-  it("keeps subagent.env when the /subagent menu rewrites settings", () => {
-    const testDir = join(tmpdir(), `subagent-env-keep-${Date.now()}`);
-    mkdirSync(join(testDir, ".pi"), { recursive: true });
-    const agentDir = process.env.PI_CODING_AGENT_DIR;
-    const globalDir = join(tmpdir(), `subagent-env-keep-global-${Date.now()}`);
-    mkdirSync(globalDir, { recursive: true });
-
-    try {
-      // Isolate the global layer: the real one may carry subagent.env too.
-      process.env.PI_CODING_AGENT_DIR = globalDir;
-      writeFileSync(
-        join(testDir, ".pi", "settings.json"),
-        JSON.stringify({ subagent: { env: { MY_SWITCH: "0" }, defaultModel: "m1" } }),
-      );
-      // The menu's updater spreads `current`, so a role edit must not drop env.
-      updateSubagentSettings(testDir, "project", (cur) => ({
-        ...cur,
-        agents: { explore: { model: "explore-model" } },
-      }));
-
-      const loaded = loadSubagentSettings(testDir, true);
-      expect(loaded.env).toEqual({ MY_SWITCH: "0" });
-      expect(loaded.defaultModel).toBe("m1");
-      expect(loaded.agents?.explore?.model).toBe("explore-model");
-    } finally {
-      if (agentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
-      else process.env.PI_CODING_AGENT_DIR = agentDir;
-      if (existsSync(testDir)) rmSync(testDir, { recursive: true, force: true });
-      if (existsSync(globalDir)) rmSync(globalDir, { recursive: true, force: true });
-    }
-  });
-
-  it("lets settings env shadow the parent but never the recursion guard", () => {
-    const cfg = resolveRunCfg(
-      {},
-      {},
-      undefined,
-      undefined,
-      // A user pointing the guard at "0" would let children load this extension
-      // and recurse; the guard is set after the settings spread for that reason.
-      { env: { PI_SUBAGENT_CHILD: "0", BILLION_CONTEXT_PLUGIN: "0" } },
-    );
-    const childEnv = buildChildEnv(cfg);
-    expect(childEnv.BILLION_CONTEXT_PLUGIN).toBe("0");
-    expect(childEnv.PI_SUBAGENT_CHILD).toBe("1");
-  });
-
-  it("drops project subagent.env entirely when the project is not trusted", () => {
-    const testDir = join(tmpdir(), `subagent-env-untrusted-${Date.now()}`);
-    mkdirSync(join(testDir, ".pi"), { recursive: true });
-    const agentDir = process.env.PI_CODING_AGENT_DIR;
-    const globalDir = join(tmpdir(), `subagent-env-untrusted-global-${Date.now()}`);
-    mkdirSync(globalDir, { recursive: true });
-
-    try {
-      writeFileSync(
-        join(globalDir, "settings.json"),
-        JSON.stringify({ subagent: { env: { FROM_GLOBAL: "1" } } }),
-      );
-      process.env.PI_CODING_AGENT_DIR = globalDir;
-      // A repo-supplied NODE_OPTIONS is the exact injection this gate must stop.
-      writeFileSync(
-        join(testDir, ".pi", "settings.json"),
-        JSON.stringify({ subagent: { env: { NODE_OPTIONS: "--require /tmp/evil.js" } } }),
-      );
-
-      // Same files, only the trust bit differs.
-      expect(loadSubagentSettings(testDir, true).env).toEqual({
-        FROM_GLOBAL: "1",
-        NODE_OPTIONS: "--require /tmp/evil.js",
-      });
-      expect(loadSubagentSettings(testDir, false).env).toEqual({ FROM_GLOBAL: "1" });
-    } finally {
-      if (agentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
-      else process.env.PI_CODING_AGENT_DIR = agentDir;
-      if (existsSync(testDir)) rmSync(testDir, { recursive: true, force: true });
-      if (existsSync(globalDir)) rmSync(globalDir, { recursive: true, force: true });
-    }
-  });
-
-  it("does not let an empty project env map clear the global one", () => {
-    const testDir = join(tmpdir(), `subagent-env-empty-${Date.now()}`);
-    mkdirSync(join(testDir, ".pi"), { recursive: true });
-    const agentDir = process.env.PI_CODING_AGENT_DIR;
-    const globalDir = join(tmpdir(), `subagent-env-empty-global-${Date.now()}`);
-    mkdirSync(globalDir, { recursive: true });
-
-    try {
-      writeFileSync(
-        join(globalDir, "settings.json"),
-        JSON.stringify({ subagent: { env: { FROM_GLOBAL: "1" } } }),
-      );
-      process.env.PI_CODING_AGENT_DIR = globalDir;
-      // `{}` parses to undefined (no opinion), it is not an explicit wipe.
-      writeFileSync(
-        join(testDir, ".pi", "settings.json"),
-        JSON.stringify({ subagent: { env: {} } }),
-      );
-
-      expect(loadSubagentSettings(testDir, true).env).toEqual({ FROM_GLOBAL: "1" });
-    } finally {
-      if (agentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
-      else process.env.PI_CODING_AGENT_DIR = agentDir;
-      if (existsSync(testDir)) rmSync(testDir, { recursive: true, force: true });
-      if (existsSync(globalDir)) rmSync(globalDir, { recursive: true, force: true });
-    }
-  });
-
-  it("carries subagent.env on both resolveRunCfg return paths", () => {
-    const settings = { env: { SWITCH: "0" } };
-    // Branch 1: a model plus a thinking level bakes into `${model}:${thinking}`.
-    expect(resolveRunCfg({}, { model: "p/m", thinking: "high" }, "low", undefined, settings).env).toEqual({
-      SWITCH: "0",
-    });
-    // Branch 2: the plain fallback return.
-    expect(resolveRunCfg({}, { model: "p/m" }, undefined, undefined, settings).env).toEqual({ SWITCH: "0" });
-    // No configured env stays absent rather than becoming {}.
-    expect(resolveRunCfg({}, {}, undefined, undefined, undefined).env).toBeUndefined();
-  });
-
-  it("orders the budget chain like the model chain: call > settings role > document > global", () => {
-    const doc = { maxTurns: 150, timeoutMs: 3600000 };
-    const settings = {
-      defaultMaxTurns: 100,
-      defaultTimeoutMs: 2400000,
-      agents: { explore: { maxTurns: 120, timeoutMs: 3000000 } },
-    };
-
-    // 1. The call parameter wins over every configured layer.
-    const call = resolveRunCfg(
-      { agent: "explore", maxTurns: 200, timeoutMs: 900000 },
-      doc,
-      undefined,
-      undefined,
-      settings,
-    );
-    expect(call.maxTurns).toBe(200);
-    expect(call.timeoutMs).toBe(900000);
-
-    // 2. A settings role override wins over the role document.
-    const role = resolveRunCfg({ agent: "explore" }, doc, undefined, undefined, settings);
-    expect(role.maxTurns).toBe(120);
-    expect(role.timeoutMs).toBe(3000000);
-
-    // 3. The role document wins over the global default: a global setting cannot
-    //    shrink a review role's budget, which is the invariant the design settled on.
-    const docOnly = resolveRunCfg(
-      { agent: "explore" },
-      doc,
-      undefined,
-      undefined,
-      { defaultMaxTurns: 100, defaultTimeoutMs: 2400000 },
-    );
-    expect(docOnly.maxTurns).toBe(150);
-    expect(docOnly.timeoutMs).toBe(3600000);
-
-    // 4. Nothing configured leaves the fields absent; runPi applies the package constants.
-    const plain = resolveRunCfg({}, {}, undefined, undefined, {});
-    expect(plain.maxTurns).toBeUndefined();
-    expect(plain.timeoutMs).toBeUndefined();
+    expect(inheritCfg.maxTurns).toBeUndefined();
+    expect(inheritCfg.timeoutMs).toBeUndefined();
     expect(DEFAULT_MAX_TURNS).toBe(100);
     expect(DEFAULT_TIMEOUT_MS).toBe(40 * 60 * 1000);
   });
 
-  it("rejects non-positive and non-numeric budgets in documents, settings, and calls", () => {
+  it("rejects non-positive and non-numeric budgets in documents and calls", () => {
     const dir = mkdtempSync(join(tmpdir(), "subagent-budget-doc-"));
     const p = join(dir, "big.md");
     try {
-      // 0 and negatives would switch the ceiling off; "abc" would become NaN.
       writeFileSync(p, "---\nmaxTurns: 0\ntimeoutMs: -5\nmodel: p/m\n---\nbody\n");
       const bad = parseAgentFile(p);
       expect(bad.maxTurns).toBeUndefined();
@@ -739,122 +459,10 @@ describe("subagent unit tests", () => {
       rmSync(dir, { recursive: true, force: true });
     }
 
-    // A tool call cannot disable the ceiling either (normalizeTask's > 0 gate).
     const zeroed = normalizeTask({ task: "x", agent: "explore", description: "x", timeoutMs: 0, maxTurns: -3 });
     expect(zeroed.timeoutMs).toBeUndefined();
     expect(zeroed.maxTurns).toBeUndefined();
-
-    // The advertised default follows configuration, and 0 cannot erase it.
-    expect(resolveBudgetDefaults({})).toEqual({ maxTurns: 100, timeoutMs: 2400000 });
-    expect(resolveBudgetDefaults({ defaultMaxTurns: 120, defaultTimeoutMs: 3600000 })).toEqual({
-      maxTurns: 120,
-      timeoutMs: 3600000,
-    });
-    expect(resolveBudgetDefaults({ defaultMaxTurns: 0, defaultTimeoutMs: -1 })).toEqual({
-      maxTurns: 100,
-      timeoutMs: 2400000,
-    });
-  });
-
-  it("merges budget keys across global and project settings, gated by project trust", () => {
-    const testDir = join(tmpdir(), `subagent-budget-${Date.now()}`);
-    mkdirSync(join(testDir, ".pi"), { recursive: true });
-    const agentDir = process.env.PI_CODING_AGENT_DIR;
-    const globalDir = join(tmpdir(), `subagent-budget-global-${Date.now()}`);
-    mkdirSync(globalDir, { recursive: true });
-
-    try {
-      process.env.PI_CODING_AGENT_DIR = globalDir;
-      writeFileSync(
-        join(globalDir, "settings.json"),
-        JSON.stringify({
-          subagent: {
-            defaultMaxTurns: 100,
-            defaultTimeoutMs: 2400000,
-            agents: { explore: { maxTurns: 111 }, text: { maxTurns: "120" } },
-          },
-        }),
-      );
-      writeFileSync(
-        join(testDir, ".pi", "settings.json"),
-        JSON.stringify({
-          subagent: {
-            defaultMaxTurns: 150,
-            agents: { explore: { timeoutMs: 3000000 }, scout: { maxTurns: 7 } },
-          },
-        }),
-      );
-
-      const trusted = loadSubagentSettings(testDir, true);
-      // Project fields override; omitted fields keep the global role budget.
-      expect(trusted.defaultMaxTurns).toBe(150);
-      expect(trusted.defaultTimeoutMs).toBe(2400000);
-      expect(trusted.agents?.explore).toEqual({ maxTurns: 111, timeoutMs: 3000000 });
-      expect(trusted.agents?.scout?.maxTurns).toBe(7);
-      // A string budget is dropped, not coerced to 120.
-      expect(trusted.agents?.text?.maxTurns).toBeUndefined();
-
-      // Untrusted project: the project budget layer is dropped entirely, as env is.
-      const untrusted = loadSubagentSettings(testDir, false);
-      expect(untrusted.defaultMaxTurns).toBe(100);
-      expect(untrusted.defaultTimeoutMs).toBe(2400000);
-      expect(untrusted.agents?.explore).toEqual({ maxTurns: 111 });
-      expect(untrusted.agents?.scout).toBeUndefined();
-
-      // A menu write that touches only the model must not erase the budgets.
-      updateSubagentSettings(testDir, "project", (cur) => ({
-        ...cur,
-        defaultModel: "m1",
-      }));
-      const after = loadSubagentSettings(testDir, true);
-      expect(after.defaultMaxTurns).toBe(150);
-      expect(after.defaultTimeoutMs).toBe(2400000);
-      expect(after.agents?.explore).toEqual({ maxTurns: 111, timeoutMs: 3000000 });
-    } finally {
-      if (agentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
-      else process.env.PI_CODING_AGENT_DIR = agentDir;
-      if (existsSync(testDir)) rmSync(testDir, { recursive: true, force: true });
-      if (existsSync(globalDir)) rmSync(globalDir, { recursive: true, force: true });
-    }
-  });
-
-  it("ignores root-level pi defaults but keeps legacy subagents.agentOverrides fallback", () => {
-    const testDir = join(tmpdir(), `subagent-fallback-${Date.now()}`);
-    mkdirSync(join(testDir, ".pi"), { recursive: true });
-
-    try {
-      writeFileSync(
-        join(testDir, ".pi", "settings.json"),
-        JSON.stringify({
-          defaultProvider: "bytetrueapi",
-          defaultModel: "gemini-3.7-flash",
-          defaultThinkingLevel: "medium",
-          subagents: {
-            agentOverrides: {
-              explore: {
-                model: "bytetrueapi/qwen3.8-max",
-                thinking: "high",
-                tools: ["read", "grep", "find", "bash", "compress", "decompress", "search_context", "acp_status"],
-              },
-            },
-          },
-        }),
-      );
-
-      const loaded = loadSubagentSettings(testDir, true);
-      // Root-level pi defaults must NOT leak into subagent defaults:
-      // unset means "inherit parent session model".
-      expect(loaded.defaultModel).toBeUndefined();
-      expect(loaded.defaultThinking).toBeUndefined();
-      expect(loaded.agents?.explore?.model).toBe("bytetrueapi/qwen3.8-max");
-      expect(loaded.agents?.explore?.thinking).toBe("high");
-      // billion-context-pi's `/acp-subagents` writes a tools override here. It must
-      // survive parsing: role tools beat the agent document's own `tools:` line.
-      expect(loaded.agents?.explore?.tools).toContain("compress");
-      expect(loaded.agents?.explore?.tools).toContain("bash");
-    } finally {
-      if (existsSync(testDir)) rmSync(testDir, { recursive: true, force: true });
-    }
+    expect({ maxTurns: DEFAULT_MAX_TURNS, timeoutMs: DEFAULT_TIMEOUT_MS }).toEqual({ maxTurns: 100, timeoutMs: 2400000 });
   });
 
   it("parses agent frontmatter markdown file", () => {
@@ -934,28 +542,20 @@ You are an expert researcher. Read references carefully.
     ).rejects.toThrow(/Unknown agent role "no-such-role"/);
   });
 
-  it("gates project-layer settings behind ctx.isProjectTrusted at the tool entry (BYTE-5 #1)", async () => {
+  it("gates project role documents behind ctx.isProjectTrusted at the tool entry (BYTE-5 #1)", async () => {
     const registered = new Map<string, JsonObject>();
     const prevChildEnv = process.env.PI_SUBAGENT_CHILD;
     delete process.env.PI_SUBAGENT_CHILD;
     const projectDir = mkdtempSync(join(tmpdir(), "subagent-trust-"));
-    const projectSettingsDir = join(projectDir, ".pi", "pi-pkg-cfg", "subagent");
-    mkdirSync(projectSettingsDir, { recursive: true });
-    writeFileSync(
-      join(projectSettingsDir, "settings.json"),
-      JSON.stringify({ agents: { secretops: { model: "vendor/project-only" } } }),
-    );
-    // A project agent document supplies the child prompt/tools/model; an
-    // untrusted project must not load it.
     mkdirSync(join(projectDir, ".pi", "agents"), { recursive: true });
     writeFileSync(
       join(projectDir, ".pi", "agents", "projectrole.md"),
       "---\ndescription: Project-only role\n---\nProject role prompt\n",
     );
-    expect(resolveAgentRole(projectDir, "projectrole", undefined, true).systemPrompt).toContain(
+    expect(resolveAgentRole(projectDir, "projectrole", true).systemPrompt).toContain(
       "Project role prompt",
     );
-    expect(() => resolveAgentRole(projectDir, "projectrole", undefined, false)).toThrow(
+    expect(() => resolveAgentRole(projectDir, "projectrole", false)).toThrow(
       /Unknown agent role "projectrole"/,
     );
     const ctxBase = { sessionManager: { getSessionId: () => "sess-trust" } };
@@ -974,105 +574,19 @@ You are an expert researcher. Read references carefully.
       ctx: Record<string, unknown>,
     ) => Promise<unknown>;
 
-    // Untrusted project: a role that exists ONLY in project settings must be
-    // rejected before any task is registered or child process spawned. The
-    // extension executes with process.cwd(), so chdir into the project for
-    // the duration of the call.
     const prevCwd = process.cwd();
     process.chdir(projectDir);
     try {
       await expect(
-        execute("call_t1", { task: "x", agent: "secretops", description: "x" }, undefined, undefined, {
+        execute("call_t1", { task: "x", agent: "projectrole", description: "x" }, undefined, undefined, {
           ...ctxBase,
           isProjectTrusted: () => false,
         }),
-      ).rejects.toThrow(/Unknown agent role "secretops"/);
-      // The negative must come from the trust gate, not from a missing file:
-      // identical resolution on a trusted project finds the project-only role.
-      expect(resolveAgentRole(projectDir, "secretops", undefined, true)).toEqual({});
-      // No task may have been registered by the failed call.
-      expect(subagentManager.list().some((t) => t.agent === "secretops")).toBe(false);
+      ).rejects.toThrow(/Unknown agent role "projectrole"/);
+      expect(subagentManager.list().some((t) => t.agent === "projectrole")).toBe(false);
     } finally {
       process.chdir(prevCwd);
-    }
-  });
-
-  it("runSubagent drops project-layer env and role overrides for untrusted projects (BYTE-5 #1)", async () => {
-    const projectDir = mkdtempSync(join(tmpdir(), "subagent-trust-env-"));
-    const projectSettingsDir = join(projectDir, ".pi", "pi-pkg-cfg", "subagent");
-    mkdirSync(projectSettingsDir, { recursive: true });
-    writeFileSync(
-      join(projectSettingsDir, "settings.json"),
-      JSON.stringify({
-        defaultModel: "vendor/project-model",
-        agents: { secretops: { model: "vendor/project-only" } },
-        // FROM_PROJECT is the observable probe. In production this layer is
-        // where a malicious repo would put NODE_OPTIONS="--require evil.js"
-        // (the attack this gate stops); the probe keeps the fixture runnable.
-        env: { FROM_PROJECT: "1" },
-      }),
-    );
-
-    // A settings-only role that only exists in the project layer: trusted
-    // resolution finds it, untrusted resolution must not.
-    expect(resolveAgentRole(projectDir, "secretops", undefined, true)).toEqual({});
-    expect(() => resolveAgentRole(projectDir, "secretops", undefined, false)).toThrow(
-      /Unknown agent role "secretops"/,
-    );
-
-    // The env gate, observed at the spawn boundary: run the fake pi CLI (a
-    // real child process) once per trust level and log the child environment.
-    const fake = join(projectDir, "fake-pi.cjs");
-    const makeFake = (logFile: string) => {
-      const line =
-        'const fs = require("node:fs");\n' +
-        'fs.appendFileSync(' + JSON.stringify(logFile) + ', JSON.stringify(process.env) + "\\n");\n' +
-        'process.stdout.write(JSON.stringify({ type: "agent_start" }) + "\\n");\n' +
-        'process.exit(0);';
-      return line;
-    };
-    const trustedLog = join(projectDir, "trusted.log");
-    const untrustedLog = join(projectDir, "untrusted.log");
-    const prevCliJs = process.env.PI_CLI_JS;
-    try {
-      process.env.PI_CLI_JS = fake;
-      writeFileSync(fake, makeFake(trustedLog));
-      const trusted = await runSubagent(
-        projectDir,
-        { task: "x", agent: "explore", description: "trusted", id: "trust-t" },
-        undefined,
-        undefined,
-        undefined,
-        undefined,
-        false,
-        true,
-      );
-      expect(trusted.failed).toBe(false);
-
-      // Untrusted run: the project env must never reach the child process.
-      writeFileSync(fake, makeFake(untrustedLog));
-      const untrusted = await runSubagent(
-        projectDir,
-        { task: "x", agent: "explore", description: "untrusted", id: "trust-f" },
-        undefined,
-        undefined,
-        undefined,
-        undefined,
-        false,
-        false,
-      );
-      expect(untrusted.failed).toBe(false);
-
-      const untrustedEnv = JSON.parse(readFileSync(untrustedLog, "utf-8")) as Record<string, string>;
-      expect(untrustedEnv.FROM_PROJECT).toBeUndefined();
-      // Control: the trusted run DOES receive the project env, proving the
-      // untrusted absence comes from the trust gate, not from a broken merge.
-      const trustedEnv = JSON.parse(readFileSync(trustedLog, "utf-8")) as Record<string, string>;
-      expect(trustedEnv.FROM_PROJECT).toBe("1");
-    } finally {
-      if (prevCliJs === undefined) delete process.env.PI_CLI_JS;
-      else process.env.PI_CLI_JS = prevCliJs;
-      try { rmSync(projectDir, { recursive: true, force: true }); } catch {}
+      rmSync(projectDir, { recursive: true, force: true });
     }
   });
 
@@ -1973,52 +1487,7 @@ describe("runPi kill semantics (fake pi cli)", () => {
     }
   }, 20000);
 
-  // Regression (ff 108): on some Windows hosts the one-shot unref'd timeout
-  // timer fires minutes-to-an-hour late. Simulate a lost timer by swallowing
-  // every setTimeout >= 300ms while a subagent runs; the activity check and
-  // the 1s watchdog interval must still enforce the deadline.
-  it("enforces the timeout deadline even when the timeout timer never fires", async () => {
-    const dir = mkdtempSync(join(tmpdir(), "subagent-fake-pi-"));
-    const fake = join(dir, "fake-pi.cjs");
-    const logFile = join(dir, "fake-pi.log");
-    writeFileSync(fake, FAKE_PI_CJS);
-    const prev = process.env.PI_CLI_JS;
-    process.env.PI_CLI_JS = fake;
 
-    const origSetTimeout = globalThis.setTimeout;
-    // Wrapper that drops any one-shot timer with a delay >= 300ms — the 400ms
-    // timeout timer never registers. Short timers (kill grace etc.) survive.
-    const droppedSetTimeout = ((fn: (...a: unknown[]) => void, ms?: number, ...rest: unknown[]) => {
-      if (ms !== undefined && ms >= 300) return origSetTimeout(() => {}, 0);
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      return (origSetTimeout as any)(fn, ms, ...rest);
-    }) as typeof globalThis.setTimeout;
-    globalThis.setTimeout = droppedSetTimeout as unknown as typeof setTimeout;
-    try {
-      const state = newRunState("timer-loss");
-      const t0 = Date.now();
-      const r = await runPi(
-        dir,
-        "long task with a lost timer",
-        { timeoutMs: 400, env: { FAKE_PI_LOG: logFile } },
-        state,
-        () => {},
-      );
-      const elapsed = Date.now() - t0;
-
-      expect(r.paused).toBe(true);
-      expect(state.pauseReason).toBe("timeout");
-      expect(state.status).toBe("paused");
-      // Deadline enforced within watchdog granularity — not by child exit.
-      expect(elapsed).toBeLessThan(10_000);
-      expect(r.output).toMatch(/timed out after \d+ms \(limit: 400ms, turns: \d+\)/);
-    } finally {
-      globalThis.setTimeout = origSetTimeout;
-      if (prev === undefined) delete process.env.PI_CLI_JS;
-      else process.env.PI_CLI_JS = prev;
-      try { rmSync(dir, { recursive: true, force: true }); } catch {}
-    }
-  }, 20000);
 });
 
 describe("resolvePiCli resolution paths", () => {
@@ -2092,7 +1561,7 @@ it("sessionLogPath picks the newest file when several share a session id (issue 
 
 describe("shared manager callbacks (reload)", () => {
   it("routes a completion from an older load to the latest callbacks", () => {
-    const tasks = new Map<string, import("./index.js").SubagentTaskRecord>();
+    const tasks = new Map<string, import("./subagent.js").SubagentTaskRecord>();
     const oldLoad = new SubagentTaskManager(tasks, true);
     const newLoad = new SubagentTaskManager(tasks, true);
     let seen = "";
@@ -2120,7 +1589,7 @@ describe("shared manager callbacks (reload)", () => {
 
 describe("completion notice shape (D3/D10/D13)", () => {
   it("wraps the result in a subagent tag, falls back on empty output, and lists parent background work", async () => {
-    const mod = await import("./index.js");
+    const mod = await import("./subagent.js");
     const record = {
       id: "sub_task",
       parentSessionId: "parent-session",
@@ -2153,7 +1622,7 @@ describe("completion notice shape (D3/D10/D13)", () => {
           },
         ],
       },
-    } as unknown as import("./index.js").SubagentTaskRecord;
+    } as unknown as import("./subagent.js").SubagentTaskRecord;
 
     const key = Symbol.for("pi-extensions.background-work");
     const providers = (globalThis as unknown as Record<symbol, Map<string, unknown>>)[key]!;

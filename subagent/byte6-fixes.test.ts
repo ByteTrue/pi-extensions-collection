@@ -8,7 +8,7 @@ import {
   normalizeTask,
   SubagentTaskManager,
   type SubagentTaskRecord,
-} from "./index.js";
+} from "./subagent.js";
 
 const agentDir = mkdtempSync(join(tmpdir(), "subagent-byte6-"));
 beforeAll(() => vi.stubEnv("PI_CODING_AGENT_DIR", agentDir));
@@ -47,7 +47,7 @@ describe("stop vs close race (BYTE-6 #17)", () => {
       const log = makeFakePi(dir, 3, 60_000);
       process.env.PI_CLI_JS = join(dir, "fake-pi.cjs");
 
-      const { runSubagent } = await import("./index.js");
+      const { runSubagent } = await import("./subagent.js");
       const controller = new AbortController();
       const run = runSubagent(dir, { task: "long work", agent: "explore", description: "long work" }, controller.signal);
       // Give the child time to start, then stop it.
@@ -95,7 +95,7 @@ describe("session_shutdown reload keeps notifications (BYTE-6 #17)", () => {
   it("flushes pending exit notifications and stops the ticker on /reload", async () => {
     const sent: Array<{ customType?: string }> = [];
     const handlers = new Map<string, (event?: unknown, ctx?: unknown) => unknown>();
-    const mod = await import("./index.js");
+    const mod = await import("./subagent.js");
     const subagentExtension = mod.default;
     const subagentManager = mod.subagentManager;
     const prevChild = process.env.PI_SUBAGENT_CHILD;
@@ -115,7 +115,7 @@ describe("session_shutdown reload keeps notifications (BYTE-6 #17)", () => {
     handlers.get("session_start")?.({}, { sessionManager: { getSessionId: () => "s-reload" } });
     handlers.get("agent_start")?.();
 
-    const record: import("./index.js").SubagentTaskRecord = {
+    const record: import("./subagent.js").SubagentTaskRecord = {
       id: "sub_reload_1",
       parentSessionId: "s-reload",
       description: "d",

@@ -1,8 +1,8 @@
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, join, resolve } from "node:path";
 import { expect, it, vi } from "vitest";
-import register, { acquireSubagentSession, reapSubagentOrphans, subagentManager } from "./index.js";
+import register, { acquireSubagentSession, subagentManager } from "./subagent.js";
 
 it.each(["normal", "shutdown", "stop-on-shutdown", "resume"])("publishes a live pointer and replayable completion (%s)", async (mode) => {
   const stopping = mode === "stop-on-shutdown";
@@ -11,16 +11,11 @@ it.each(["normal", "shutdown", "stop-on-shutdown", "resume"])("publishes a live 
   const dir = mkdtempSync(join(tmpdir(), "subagent-async-run-"));
   const child = join(dir, "fake-pi.cjs");
   const released = join(dir, "release");
-  const childAgentDir = join(dir, "child-agent");
-  const sessionDir = join(childAgentDir, "sessions", "--" + resolve(dir).replace(/^[/\\]/, "").replace(/[/\\:]/g, "-") + "--");
+  const sessionDir = join(dir, "sessions", "--" + resolve(dir).replace(/^[/\\]/, "").replace(/[/\\:]/g, "-") + "--");
   mkdirSync(sessionDir, { recursive: true });
-  writeFileSync(join(dir, "settings.json"), JSON.stringify({
-    subagent: { env: { PI_CODING_AGENT_DIR: childAgentDir } },
-  }));
   writeFileSync(child, [
     'const fs = require("node:fs");',
     'const id = process.argv[process.argv.indexOf(process.argv.includes("--session") ? "--session" : "--session-id") + 1];',
-    'if (process.env.PI_CODING_AGENT_DIR !== ' + JSON.stringify(childAgentDir) + ') process.exit(42);',
     'const file = process.argv.includes("--session") ? id : ' + JSON.stringify(sessionDir + '/') + ' + "test_" + id + ".jsonl";',
     'fs.writeFileSync(file, "{}\\n");',
     'console.log(JSON.stringify({ type: "agent_start" }));',
@@ -37,7 +32,7 @@ it.each(["normal", "shutdown", "stop-on-shutdown", "resume"])("publishes a live 
   let asyncDir: string | undefined;
   try {
     if (resume) {
-      acquireSubagentSession(dir, childAgentDir, resume, session, false).release();
+      acquireSubagentSession(dir, dir, resume, session, false).release();
       writeFileSync(join(sessionDir, `test_${resume}.jsonl`), "{}\n");
     }
     register({
@@ -61,7 +56,7 @@ it.each(["normal", "shutdown", "stop-on-shutdown", "resume"])("publishes a live 
       expect(readFileSync(pointer, "utf8")).toBe("{}\n");
     }, { timeout: 3000 });
     if (resume) expect(details.sessionId).toBe(resume);
-    expect(pointer === file).toBe(!resume);
+    expect(pointer).toBe(file);
     if (shutdown) await handlers.get("agent_start")?.({}, ctx);
     if (!stopping) {
       writeFileSync(released, "");
@@ -81,38 +76,10 @@ it.each(["normal", "shutdown", "stop-on-shutdown", "resume"])("publishes a live 
       "Retention-managed async directory: " + asyncDir,
       "Session file: " + pointer,
     ]);
-    if (resume) {
-      rmSync(file);
-      expect(() => readFileSync(pointer)).toThrow(/ENOENT/);
-    }
   } finally {
     await subagentManager.clearSession(session);
     if (asyncDir) rmSync(asyncDir, { recursive: true, force: true });
     vi.unstubAllEnvs();
-    rmSync(dir, { recursive: true, force: true });
-  }
-});
-
-it("keeps an aged async-run resume pointer only while its transcript exists", async () => {
-  const dir = mkdtempSync(join(tmpdir(), "subagent-async-run-reap-"));
-  try {
-    const transcript = join(dir, "child.jsonl");
-    const run = join(dir, "run-2147483647-ABC123");
-    mkdirSync(run);
-    writeFileSync(transcript, "history");
-    const win = process.platform === "win32";
-    const link = join(run, win ? "session" : "session.jsonl");
-    symlinkSync(win ? dir : transcript, link, win ? "junction" : "file");
-    const sessionFile = win ? join(link, "child.jsonl") : link;
-    writeFileSync(join(run, "status.json"), JSON.stringify({ steps: [{ sessionFile }] }));
-    const past = new Date(Date.now() - 8 * 24 * 60 * 60 * 1000);
-    utimesSync(run, past, past);
-    await reapSubagentOrphans(dir);
-    expect(readFileSync(sessionFile, "utf8")).toBe("history");
-    rmSync(transcript);
-    await reapSubagentOrphans(dir);
-    expect(existsSync(run)).toBe(false);
-  } finally {
     rmSync(dir, { recursive: true, force: true });
   }
 });

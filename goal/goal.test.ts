@@ -745,17 +745,15 @@ describe("opencode alignment additions", () => {
 describe("background work registry", () => {
   it("holds for this session, tolerates a failed provider, and resumes when work finishes", async () => {
     const key = Symbol.for("pi-extensions.background-work");
-    const globals = globalThis as unknown as Record<symbol, unknown>;
-    const previous = globals[key];
+    const globals = globalThis as unknown as Record<symbol, Map<string, { running(sessionId: string): unknown[] }>>;
+    const map = globals[key]!;
     let running = true;
     const sessions: string[] = [];
-    globals[key] = new Map([
-      ["broken", { running: () => { throw new Error("provider failed"); } }],
-      ["worker", { running: (sessionId: string) => {
-        sessions.push(sessionId);
-        return running && sessionId === "sess-test" ? [{ kind: "subagent", id: "sub-1", label: "audit" }] : [];
-      } }],
-    ]);
+    map.set("broken", { running: () => { throw new Error("provider failed"); } });
+    map.set("worker", { running: (sessionId: string) => {
+      sessions.push(sessionId);
+      return running && sessionId === "sess-test" ? [{ kind: "subagent", id: "sub-1", label: "audit" }] : [];
+    } });
     try {
       const h = harness();
       await command(h, "Do the thing");
@@ -767,134 +765,10 @@ describe("background work registry", () => {
       expect(await settle(h)).toMatchObject({ continue: true });
       expect(sessions).toEqual(["sess-test", "sess-test"]);
     } finally {
-      if (previous === undefined) delete globals[key];
-      else globals[key] = previous;
+      map.delete("broken");
+      map.delete("worker");
     }
   });
-});
-
-describe.each(["print", "json"] as const)("headless commands (%s)", (mode) => {
-  it("waits for the final settled event without a wall-clock limit", async () => {
-    vi.useFakeTimers();
-    const h = harness();
-    h.ctx.mode = mode;
-    let finished = false;
-    const pending = command(h, "Do the thing").then(() => { finished = true; });
-    try {
-      runTurn(h, true);
-      await settle(h);
-      await vi.advanceTimersByTimeAsync(24 * 60 * 60 * 1000);
-      expect(finished).toBe(false);
-      expect(lastGoalEntry(h.entries)?.status).toBe("active");
-    } finally {
-      await h.handlers.agent_settled!({ type: "agent_settled", aborted: true }, h.ctx);
-      await pending;
-      vi.useRealTimers();
-    }
-    expect(finished).toBe(true);
-    expect(lastGoalEntry(h.entries)).toMatchObject({ status: "paused" });
-  });
-
-  it("pauses and reports a missing model without dispatching or waiting", async () => {
-    const h = harness();
-    h.ctx.mode = mode;
-    h.ctx.model = undefined;
-    await expect(command(h, "Do the thing")).rejects.toThrow("No model selected; configure one with --model");
-    expect(h.sent).toEqual([]);
-    expect(lastGoalEntry(h.entries)).toMatchObject({ status: "paused", objective: "Do the thing" });
-    expect(lastGoalEntry(h.entries)?.reason).toContain("No model selected");
-  });
-
-  it("rejects missing auth on both kickoff and resume, then resumes after configuration", async () => {
-    const h = harness();
-    h.ctx.mode = mode;
-    const configured = vi.spyOn(h.ctx.modelRegistry, "hasConfiguredAuth").mockReturnValue(false);
-    for (const input of ["Do the thing", "resume"]) {
-      await expect(command(h, input)).rejects.toThrow("configure credentials or run /login test-provider");
-      expect(h.sent).toEqual([]);
-      expect(lastGoalEntry(h.entries)?.status).toBe("paused");
-    }
-    configured.mockReturnValue(true);
-    const pending = command(h, "resume");
-    expect(h.sent).toEqual([{ text: RESUME_MESSAGE, options: undefined }]);
-    await h.handlers.agent_settled!({ type: "agent_settled", aborted: false }, h.ctx);
-    await pending;
-    expect(lastGoalEntry(h.entries)?.status).toBe("active");
-  });
-
-  it("pauses and propagates a provider auth resolution failure without waiting", async () => {
-    const h = harness();
-    h.ctx.mode = mode;
-    vi.spyOn(h.ctx.modelRegistry, "hasConfiguredAuth").mockReturnValue(false);
-    vi.spyOn(h.ctx.modelRegistry, "getProviderAuth").mockRejectedValue(new Error("credential store unavailable"));
-    await expect(command(h, "Do the thing")).rejects.toThrow("credential store unavailable");
-    expect(h.sent).toEqual([]);
-    expect(lastGoalEntry(h.entries)).toMatchObject({ status: "paused" });
-    expect(lastGoalEntry(h.entries)?.reason).toContain("credential store unavailable");
-  });
-
-  it("allows configured keyless/virtual providers without requiring an API key", async () => {
-    const h = harness();
-    h.ctx.mode = mode;
-    const resolveAuth = vi.spyOn(h.ctx.modelRegistry, "getProviderAuth");
-    const pending = command(h, "Do the thing");
-    expect(resolveAuth).not.toHaveBeenCalled();
-    expect(h.sent).toHaveLength(1);
-    await h.handlers.agent_settled!({ type: "agent_settled", aborted: false }, h.ctx);
-    await pending;
-  });
-
-  it("accepts newly resolved provider auth without demanding an API key", async () => {
-    const h = harness();
-    h.ctx.mode = mode;
-    vi.spyOn(h.ctx.modelRegistry, "hasConfiguredAuth").mockReturnValue(false);
-    const resolveAuth = vi.spyOn(h.ctx.modelRegistry, "getProviderAuth").mockResolvedValue({
-      auth: { headers: { Authorization: "test-credential" } },
-    });
-    const pending = command(h, "Do the thing");
-    await Promise.resolve();
-    expect(resolveAuth).toHaveBeenCalledWith("test-provider");
-    expect(h.sent).toHaveLength(1);
-    await h.handlers.agent_settled!({ type: "agent_settled", aborted: false }, h.ctx);
-    await pending;
-  });
-
-  it("handles a synchronous dispatch failure and an immediate settlement on resume", async () => {
-    const h = harness();
-    h.ctx.mode = mode;
-    const dispatch = vi.spyOn(h.pi, "sendUserMessage").mockImplementationOnce(() => {
-      throw new Error("dispatch unavailable");
-    });
-    await expect(command(h, "Do the thing")).rejects.toThrow("dispatch unavailable");
-    expect(lastGoalEntry(h.entries)?.status).toBe("paused");
-    dispatch.mockImplementation(() => {
-      void h.handlers.agent_settled!({ type: "agent_settled", aborted: false }, h.ctx);
-    });
-    await command(h, "resume");
-    expect(lastGoalEntry(h.entries)?.status).toBe("active");
-  });
-
-  it("keeps busy-session follow-up dispatch semantics", async () => {
-    const h = harness();
-    h.ctx.mode = mode;
-    h.ctx.model = undefined;
-    h.ctx.isIdle = () => false;
-    const pending = command(h, "Do the thing");
-    expect(h.sent).toEqual([{ text: "Do the thing", options: { deliverAs: "followUp" } }]);
-    await h.handlers.agent_settled!({ type: "agent_settled", aborted: false }, h.ctx);
-    await pending;
-  });
-});
-
-it.each(["tui", "rpc"] as const)("keeps %s dispatch immediate and delegates model/auth handling to the host", async (mode) => {
-  const h = harness();
-  h.ctx.mode = mode;
-  h.ctx.model = undefined;
-  const configured = vi.spyOn(h.ctx.modelRegistry, "hasConfiguredAuth");
-  await command(h, "Do the thing");
-  expect(configured).not.toHaveBeenCalled();
-  expect(h.sent).toHaveLength(1);
-  expect(lastGoalEntry(h.entries)?.status).toBe("active");
 });
 
 describe("status text", () => {

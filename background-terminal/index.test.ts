@@ -371,8 +371,6 @@ describe("background-terminal extension", () => {
     // Simulate a fresh process: the manager was cleared on quit and the memory queue is gone.
     const state = globalThis as unknown as Record<symbol, unknown>;
     delete state[Symbol.for("@bytetrue/pi-background-terminal.pending-exits.v2")];
-    const old = Date.now() - 8 * 24 * 60 * 60 * 1000;
-    utimesSync(task.outputPath, old / 1000, old / 1000);
     const restored = harness();
     await restored.handlers.session_start?.({}, ctxFor("another-session"));
     await settle();
@@ -385,7 +383,6 @@ describe("background-terminal extension", () => {
     await restored.handlers.turn_end?.({}, ctx);
     expect(restored.sent).toHaveLength(1);
     rmSync(task.outputPath, { force: true });
-    rmSync(task.outputPath + ".profile", { force: true });
   });
 
 

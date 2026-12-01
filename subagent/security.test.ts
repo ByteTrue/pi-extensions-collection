@@ -9,7 +9,7 @@ import subagentExtension, {
   resolveRunCfg,
   subagentManager,
   type JsonObject,
-} from "./index.js";
+} from "./subagent.js";
 
 async function executeWithFakePi(cwd: string, input: JsonObject, projectTrusted = true) {
   const fake = join(cwd, "fake-pi.cjs");
@@ -73,7 +73,7 @@ describe("subagent security boundaries", () => {
         "---",
         "PROJECT_EXPLORE_MARKER",
       ].join("\n"));
-      expect(resolveAgentRole(dir, "explore", undefined, true).systemPrompt).toContain("PROJECT_EXPLORE_MARKER");
+      expect(resolveAgentRole(dir, "explore", true).systemPrompt).toContain("PROJECT_EXPLORE_MARKER");
 
       const child = await executeWithFakePi(dir, { task: "review", agent: "explore", description: "trust check" }, false);
 
@@ -104,19 +104,14 @@ describe("subagent security boundaries", () => {
   it("filters prompt-injecting role names while preserving existing name shapes", () => {
     const dir = mkdtempSync(join(tmpdir(), "subagent-role-names-"));
     try {
-      const settingsDir = join(dir, ".pi", "pi-pkg-cfg", "subagent");
-      mkdirSync(settingsDir, { recursive: true });
+      const agentsDir = join(dir, ".pi", "agents");
+      mkdirSync(agentsDir, { recursive: true });
       const injected = "project\nINJECT_INSTRUCTION";
       const oversized = "a".repeat(129);
-      writeFileSync(join(settingsDir, "settings.json"), JSON.stringify({
-        agents: {
-          [injected]: {},
-          [oversized]: {},
-          "db.sleuth": {},
-          "database explore": {},
-          "审查员": {},
-        },
-      }));
+      writeFileSync(join(agentsDir, `${oversized}.md`), "Oversized role");
+      writeFileSync(join(agentsDir, "db.sleuth.md"), "DB sleuth role");
+      writeFileSync(join(agentsDir, "database explore.md"), "Database explore role");
+      writeFileSync(join(agentsDir, "审查员.md"), "Reviewer role");
 
       const roster = buildAgentRosterText(dir, true);
       expect(roster).not.toContain(injected);
@@ -124,10 +119,10 @@ describe("subagent security boundaries", () => {
       expect(roster).toContain("- db.sleuth:");
       expect(roster).toContain("- database explore:");
       expect(roster).toContain("- 审查员:");
-      expect(() => resolveAgentRole(dir, injected, undefined, true)).toThrow(/Invalid agent role name/);
-      expect(resolveAgentRole(dir, "db.sleuth", undefined, true)).toEqual({});
-      expect(resolveAgentRole(dir, "database explore", undefined, true)).toEqual({});
-      expect(resolveAgentRole(dir, "审查员", undefined, true)).toEqual({});
+      expect(() => resolveAgentRole(dir, injected, true)).toThrow(/Invalid agent role name/);
+      expect(resolveAgentRole(dir, "db.sleuth", true).systemPrompt).toBe("DB sleuth role");
+      expect(resolveAgentRole(dir, "database explore", true).systemPrompt).toBe("Database explore role");
+      expect(resolveAgentRole(dir, "审查员", true).systemPrompt).toBe("Reviewer role");
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
@@ -147,10 +142,9 @@ describe("subagent security boundaries", () => {
 
       const roleOverride = resolveRunCfg(
         { agent: "explore" },
-        { tools: ["read", "bash"] },
+        { tools: [] },
         undefined,
         undefined,
-        { agents: { explore: { tools: [] } } },
         true,
       );
       expect(roleOverride.tools).toEqual([]);
@@ -163,7 +157,7 @@ describe("subagent security boundaries", () => {
 
 it("advertises project roles from the trusted session workspace and refreshes them each turn", async () => {
   const dir = mkdtempSync(join(tmpdir(), "subagent-roster-context-"));
-  const handlers = new Map<string, (event: unknown, ctx?: import("./index.js").PiExtensionContext) => unknown>();
+  const handlers = new Map<string, (event: unknown, ctx?: import("./subagent.js").PiExtensionContext) => unknown>();
   const registered = new Map<string, JsonObject>();
   const previousChild = process.env.PI_SUBAGENT_CHILD;
   const previousAgentDir = process.env.PI_CODING_AGENT_DIR;
