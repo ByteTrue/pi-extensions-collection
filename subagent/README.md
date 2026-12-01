@@ -14,7 +14,8 @@ Spawns focused child agents in isolated sessions for delegating tasks, code revi
 - **🔄 Pi-native Session Resumption**: paused or completed children can be resumed by their original parent session and workspace. A cross-process lock prevents concurrent writers through this extension.
 - **🚀 Always Non-blocking**: The tool call returns a task id immediately; the parent turn is never held. The complete output joins the next completion batch, which requests one model continuation.
 - **🎛️ Full Control Loop**: `subagent_status` checks a task (status, activity, recent tools, session log path); `subagent_stop` stops one — idempotent, session-scoped, mirroring the background-terminal run/status/kill trio.
-- **💬 Conversational Role Setup (`/subagent`)**: Run `/subagent` (or `/subagent <request>`) to have the agent help you create or configure role Markdown files in `~/.pi/agent/agents/` or `.pi/agents/`.
+- **📊 Live Status & Task Menu (`/subagent`)**: Footer shows running tasks (`sub:N · <role> <elapsed>`); run `/subagent` to browse running/recent subagents, view their status & output, or stop one (`/subagent stop <id>`).
+- **💬 Conversational Role Setup (`/subagent-config`)**: Run `/subagent-config` (or `/subagent-config <request>`) to configure built-in roles (`explore`, `general`) or create/edit custom role Markdown files in `~/.pi/agent/agents/` or `.pi/agents/`.
 
 ## Installation
 
@@ -36,7 +37,7 @@ Subagent roles are configured directly via Markdown files with YAML frontmatter:
 
 - **Global roles**: `~/.pi/agent/agents/<role>.md` (or `$PI_CODING_AGENT_DIR/agents/<role>.md`)
 - **Project roles** (loaded when project is trusted): `<project>/.pi/agents/<role>.md`
-- **Built-in roles**: `subagent/agents/explore.md` and `subagent/agents/general.md`
+- **Built-in roles**: `subagent/agents/explore.md` and `subagent/agents/general.md` (create a same-named `explore.md` or `general.md` in global/project `agents/` to override specific frontmatter fields like `model` or `thinking` while keeping built-in defaults for omitted fields)
 
 Supported frontmatter keys:
 

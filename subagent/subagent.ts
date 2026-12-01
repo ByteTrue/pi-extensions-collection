@@ -40,25 +40,138 @@ export function listBuiltinAgentNames(): string[] {
 }
 
 export const SUBAGENT_GUIDE_PROMPT = [
-  "User invoked /subagent to create or configure a subagent role.",
+  "User invoked /subagent-config to configure built-in or custom subagent roles.",
   "",
   "Subagent roles are Markdown files with YAML frontmatter:",
-  "- Project roles: .pi/agents/<role>.md (requires trusted project)",
   "- Global roles: ~/.pi/agent/agents/<role>.md",
+  "- Project roles: .pi/agents/<role>.md (requires trusted project; overrides global)",
   "- Built-in roles: explore (read-only codebase search), general (multi-step tasks)",
-  "- Supported frontmatter keys: description, model, thinking, tools (comma-separated), maxTurns, timeoutMs; body is the role system prompt.",
+  "- Modifying built-in roles (explore, general): create or edit ~/.pi/agent/agents/<role>.md (global) or .pi/agents/<role>.md (project) with the same role name. Partial frontmatter overrides are merged onto the built-in template — any omitted fields (description, tools, system prompt body) automatically keep their built-in defaults, so you can set just `model`, `thinking`, `maxTurns`, or `timeoutMs` without copying the built-in prompt.",
+  "- Supported frontmatter keys: description, model, thinking (off|minimal|low|medium|high|xhigh|max), tools (comma-separated), maxTurns, timeoutMs; Markdown body is the role system prompt.",
   "",
-  "Help the user inspect, create, or update the role Markdown file directly.",
+  "Help the user inspect or update the built-in role overrides (explore, general) or create/edit a custom role Markdown file directly.",
 ].join("\n");
 
-export async function runSubagentCommand(
+function describeActiveRolesForPrompt(cwd: string, projectTrusted: boolean): string {
+  const names = listDiscoveredAgentNames(cwd, projectTrusted);
+  if (names.length === 0) return "(none)";
+  const builtins = new Set(listBuiltinAgentNames());
+  return names
+    .map((name) => {
+      const { config, sourcePath } = findAgentDefinition(cwd, name, projectTrusted);
+      const parts = [
+        builtins.has(name) ? (sourcePath && !sourcePath.startsWith(BUILTIN_AGENTS_DIR) ? `built-in overridden by ${sourcePath}` : "built-in default") : (sourcePath ?? "custom"),
+        `model=${config.model ?? "inherit"}`,
+        `thinking=${config.thinking ?? "inherit"}`,
+        `tools=${config.tools ? config.tools.join(",") : "inherit"}`,
+        `maxTurns=${config.maxTurns ?? DEFAULT_MAX_TURNS}`,
+        `timeoutMs=${config.timeoutMs ?? DEFAULT_TIMEOUT_MS}`,
+      ];
+      return `- ${name} (${parts.join(", ")})`;
+    })
+    .join("\n");
+}
+
+export async function runSubagentConfigCommand(
   pi: Pick<ExtensionAPI, "sendUserMessage">,
   args = "",
+  ctx?: Pick<PiExtensionContext, "cwd" | "isProjectTrusted">,
 ): Promise<void> {
+  const cwd = ctx?.cwd ?? process.cwd();
+  const trusted = ctx?.isProjectTrusted?.() ?? true;
+  const activeSummary = `Current roles:\n${describeActiveRolesForPrompt(cwd, trusted)}`;
   const trimmed = args.trim();
-  pi.sendUserMessage(
-    trimmed ? `${SUBAGENT_GUIDE_PROMPT}\n\nUser request: ${trimmed}` : SUBAGENT_GUIDE_PROMPT,
-  );
+  const message = trimmed
+    ? `${SUBAGENT_GUIDE_PROMPT}\n\n${activeSummary}\n\nUser request: ${trimmed}`
+    : `${SUBAGENT_GUIDE_PROMPT}\n\n${activeSummary}`;
+  pi.sendUserMessage(message);
+}
+
+const BACK = "Back";
+const VIEW_STATUS = "View status & output";
+const STOP_TASK = "Stop task";
+
+export async function runSubagentCommand(
+  ctx: ExtensionCommandContext,
+  args = "",
+): Promise<void> {
+  const sessionId = ctx.sessionManager?.getSessionId?.() ?? "default";
+  const trimmed = args.trim();
+  if (trimmed) {
+    const stopMatch = /^(?:(?:stop|kill)\s+)?(\S+)$/i.exec(trimmed);
+    const targetId = stopMatch ? stopMatch[1]! : trimmed;
+    const task = subagentManager.get(targetId);
+    if (!task || task.parentSessionId !== sessionId) {
+      ctx.ui?.notify?.(`No subagent task found with id "${targetId}".`, "warning");
+      return;
+    }
+    if (task.status !== "running" || !subagentManager.stop(task.id)) {
+      ctx.ui?.notify?.(`[${task.id}] is already ${task.status}; nothing to stop.`, "info");
+      return;
+    }
+    ctx.ui?.notify?.(`Stopped ${task.id} (${task.agent ?? "subagent"}).`, "info");
+    return;
+  }
+
+  if (!ctx.hasUI) return;
+
+  while (true) {
+    const tasks = subagentManager.list(sessionId);
+    if (tasks.length === 0) {
+      ctx.ui.notify("No subagent tasks in current session. (Use /subagent-config to configure roles.)", "info");
+      return;
+    }
+
+    const running = tasks.filter((t) => t.status === "running").length;
+    const now = Date.now();
+    const options = tasks.map((t) => {
+      const elapsed = fmtDur(Math.max(0, (t.finishedAt ?? now) - t.startedAt));
+      return `[${t.status}] ${t.agent ?? "subagent"}: ${oneLine(t.description, 60)} (${elapsed}) — ${t.id}`;
+    });
+
+    const selected = await ctx.ui.select(
+      `Subagent tasks (${running} running, ${tasks.length} total)`,
+      [...options, BACK],
+    );
+    if (!selected || selected === BACK) return;
+
+    const picked = tasks[options.indexOf(selected)];
+    if (!picked) continue;
+
+    while (true) {
+      const current = subagentManager.get(picked.id) ?? picked;
+      const actions = [VIEW_STATUS];
+      if (current.status === "running") actions.push(STOP_TASK);
+      actions.push(BACK);
+
+      const action = await ctx.ui.select(
+        `[${current.id}] ${current.agent ?? "subagent"} · ${current.status} — ${oneLine(current.description, 60)}`,
+        actions,
+      );
+      if (!action || action === BACK) break;
+
+      if (action === VIEW_STATUS) {
+        const statusText = formatSubagentTaskStatus(current);
+        const body = current.output.trim()
+          ? `${statusText}\n\n--- Output ---\n${current.output}`
+          : statusText;
+        await ctx.ui.editor(`Subagent ${current.id} (${current.agent ?? "subagent"})`, body);
+        continue;
+      }
+
+      if (action === STOP_TASK) {
+        const confirmed = await ctx.ui.confirm(
+          "Stop this subagent task?",
+          `${current.id} (${current.agent ?? "subagent"}): ${current.description}`,
+        );
+        if (!confirmed) continue;
+        if (subagentManager.stop(current.id)) {
+          ctx.ui.notify(`Stopped ${current.id} (${current.agent ?? "subagent"}).`, "info");
+        }
+        break;
+      }
+    }
+  }
 }
 
 // ── Types ──────────────────────────────────────────────────────────────
@@ -586,7 +699,7 @@ export function findAgentDefinition(
   cwd: string,
   agentName?: string,
   projectTrusted = true,
-): { config: AgentConfig; found: boolean } {
+): { config: AgentConfig; found: boolean; sourcePath?: string } {
   if (!agentName || !isValidAgentName(agentName)) return { config: {}, found: false };
   const sanitized = agentName
     .replace(/[\\/]/g, "")
@@ -597,16 +710,30 @@ export function findAgentDefinition(
   const baseName = sanitized.endsWith(".md") ? sanitized : `${sanitized}.md`;
   const agentHome =
     process.env.PI_CODING_AGENT_DIR ?? join(homedir(), ".pi", "agent");
-  const candidates = [
+  const builtinPath = join(BUILTIN_AGENTS_DIR, baseName);
+  const baseConfig = exists(builtinPath) ? parseAgentFile(builtinPath) : undefined;
+  const userCandidates = [
     ...(projectTrusted ? [join(cwd, ".pi", "agents", baseName)] : []),
     join(agentHome, "agents", baseName),
     join(homedir(), ".pi", "agents", baseName),
-    join(BUILTIN_AGENTS_DIR, baseName),
   ];
-  for (const p of candidates) {
+  for (const p of userCandidates) {
     if (exists(p)) {
-      return { config: parseAgentFile(p), found: true };
+      const userConfig = parseAgentFile(p);
+      return {
+        config: baseConfig
+          ? {
+              ...baseConfig,
+              ...Object.fromEntries(Object.entries(userConfig).filter(([, v]) => v !== undefined)),
+            }
+          : userConfig,
+        found: true,
+        sourcePath: p,
+      };
     }
+  }
+  if (baseConfig) {
+    return { config: baseConfig, found: true, sourcePath: builtinPath };
   }
 
   return { config: {}, found: false };
@@ -2021,8 +2148,28 @@ export default function subagentExtension(pi: {
   pi.registerMessageRenderer?.("subagent-notify", renderExit);
 
   let currentSessionId: string | null = null;
-  let updateStatus: (() => void) | undefined;
+  let activeUi: PiExtensionContext["ui"] | undefined;
+  let statusTicker: ReturnType<typeof setInterval> | undefined;
   let agentBusy = false;
+
+  const updateStatus = () => {
+    if (!currentSessionId) return;
+    const text = formatSubagentStatus(subagentManager.list(currentSessionId));
+    activeUi?.setStatus?.("subagent", text);
+    if (text && !statusTicker) {
+      statusTicker = setInterval(() => updateStatus(), 1000);
+      statusTicker.unref?.();
+    } else if (!text && statusTicker) {
+      clearInterval(statusTicker);
+      statusTicker = undefined;
+    }
+  };
+
+  const syncContext = (ctx?: PiExtensionContext) => {
+    if (ctx?.ui) activeUi = ctx.ui;
+    const sid = ctx?.sessionManager?.getSessionId?.();
+    if (sid) currentSessionId = sid;
+  };
   const pendingKey = Symbol.for("@bytetrue/pi-subagent.pending-exits");
   const pendingStore = globalThis as unknown as Record<symbol, { tasks: BackgroundSubagentTask[]; legacyAdopted?: boolean } | undefined>;
   const pendingState = (pendingStore[pendingKey] ??= { tasks: [] });
@@ -2039,7 +2186,6 @@ export default function subagentExtension(pi: {
       console.warn(`Could not persist subagent completion ${task.id}: ${error}`);
     }
   };
-  let statusTicker: ReturnType<typeof setInterval> | undefined;
   let activeParentModel: string | undefined = undefined;
   let activeParentThinking: string | undefined = undefined;
 
@@ -2178,7 +2324,7 @@ export default function subagentExtension(pi: {
       if (!agentBusy) delivery.schedule();
     },
     (task) => {
-      updateStatus?.();
+      updateStatus();
       if (task) {
         publishAsyncRunStatus(task);
       }
@@ -2193,9 +2339,23 @@ export default function subagentExtension(pi: {
   }
 
   pi.registerCommand?.("subagent", {
-    description: "Create or configure subagent role Markdown files",
-    handler: async (args: string) => {
-      await runSubagentCommand(pi as unknown as Pick<ExtensionAPI, "sendUserMessage">, args);
+    description: "Browse running or recent subagent tasks, view their status/output, or stop one",
+    handler: async (args: string, ctx: ExtensionCommandContext) => {
+      syncContext(ctx as unknown as PiExtensionContext);
+      await runSubagentCommand(ctx, args);
+      updateStatus();
+    },
+  });
+
+  pi.registerCommand?.("subagent-config", {
+    description: "Configure built-in roles (explore, general) or create custom subagent role Markdown files",
+    handler: async (args: string, ctx: ExtensionCommandContext) => {
+      syncContext(ctx as unknown as PiExtensionContext);
+      await runSubagentConfigCommand(
+        pi as unknown as Pick<ExtensionAPI, "sendUserMessage">,
+        args,
+        ctx as unknown as PiExtensionContext,
+      );
     },
   });
 
@@ -2286,6 +2446,7 @@ export default function subagentExtension(pi: {
         : { ...cleanInput, id: childSessionId };
       const launchCwd = item.cwd ? resolve(cwd, item.cwd) : cwd;
 
+      syncContext(ctx);
       const taskId = `sub_${randomBytes(6).toString("hex")}`;
       const sessionId =
         ctx?.sessionManager?.getSessionId?.() ?? currentSessionId ?? "default";
@@ -2502,30 +2663,24 @@ export default function subagentExtension(pi: {
   pi.on?.("session_start", (_event, ctx) => {
     agentBusy = false;
     trackSessionModel(ctx?.model);
-    const sessionId = ctx?.sessionManager?.getSessionId?.() ?? "default";
+    syncContext(ctx);
+    const sessionId = currentSessionId ?? "default";
     currentSessionId = sessionId;
     for (const task of subagentManager.list(sessionId)) {
       if (task.notificationPending) enqueueExit(task);
     }
-    // Progress events are throttled and stop while the child thinks, so a 1s ticker
-    // keeps the elapsed time honest while anything runs; it is cleared when idle.
-    updateStatus = () => {
-      const text = formatSubagentStatus(subagentManager.list(sessionId));
-      ctx?.ui?.setStatus?.("subagent", text);
-      if (text && !statusTicker) {
-        statusTicker = setInterval(() => updateStatus?.(), 1000);
-        statusTicker.unref?.();
-      } else if (!text && statusTicker) {
-        clearInterval(statusTicker);
-        statusTicker = undefined;
-      }
-    };
     updateStatus();
     if (!agentBusy) delivery.schedule();
     return reapSubagentOrphans();
   });
 
+  pi.on?.("session_switch", (_event, ctx) => {
+    syncContext(ctx);
+    updateStatus();
+  });
+
   pi.on?.("before_agent_start", (event, ctx) => {
+    syncContext(ctx);
     trackSessionModel(ctx?.model);
     if (!isObj(event) || typeof event.systemPrompt !== "string") return;
     const activeRoster = buildAgentRosterText(ctx?.cwd ?? process.cwd(), ctx?.isProjectTrusted?.() ?? false);
@@ -2558,19 +2713,19 @@ export default function subagentExtension(pi: {
         clearInterval(statusTicker);
         statusTicker = undefined;
       }
-      updateStatus = undefined;
+      activeUi = undefined;
       currentSessionId = null;
       return;
     }
 
     const sessionId =
       ctx?.sessionManager?.getSessionId?.() ?? currentSessionId ?? "default";
-    ctx?.ui?.setStatus?.("subagent", undefined);
+    (ctx?.ui ?? activeUi)?.setStatus?.("subagent", undefined);
     if (statusTicker) {
       clearInterval(statusTicker);
       statusTicker = undefined;
     }
-    updateStatus = undefined;
+    activeUi = undefined;
     agentBusy = true;
     await subagentManager.clearSession(sessionId, () => flushPendingExits(false));
     if (currentSessionId === sessionId) currentSessionId = null;
