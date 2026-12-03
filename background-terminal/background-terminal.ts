@@ -162,7 +162,7 @@ export function createBackgroundBashOperations(
           child.removeListener("error", onChildError);
           child.removeListener("exit", onExit);
           for (const pipe of pipes) {
-            pipe.removeListener("readable", pump);
+            pipe.removeListener("readable", onReadable);
             pipe.removeListener("end", maybeFinish);
             pipe.removeListener("error", maybeFinish);
           }
@@ -267,8 +267,12 @@ export function createBackgroundBashOperations(
 
         child.on("error", onChildError);
         child.on("exit", onExit);
+        // Leave the native callback before reading again on libuv < 1.52;
+        // a microtask also preserves cancellation timing for already-pending writes.
+        // https://github.com/libuv/libuv/pull/4784
+        const onReadable = () => { queueMicrotask(pump); };
         for (const pipe of pipes) {
-          pipe.on("readable", pump);
+          pipe.on("readable", onReadable);
           pipe.on("end", maybeFinish);
           pipe.on("error", maybeFinish);
         }
