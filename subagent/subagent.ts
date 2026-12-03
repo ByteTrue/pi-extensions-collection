@@ -1687,6 +1687,10 @@ export function runPi(
       })
       .catch((error) => {
         if (settled || aborted) return;
+        // On Windows a closed pipe can win the race with buffered stdout and
+        // close. Let the close handler drain those events and preserve the
+        // terminal Pi error instead of replacing it with transport noise.
+        if ((error as NodeJS.ErrnoException).code === "EPIPE") return;
         streamError = error instanceof Error ? error.message : String(error);
         abort();
       });

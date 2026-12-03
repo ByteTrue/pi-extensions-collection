@@ -358,6 +358,39 @@ describe("runPi lifecycle boundaries", () => {
     }
   });
 
+  it("preserves the terminal Pi error when the initial prompt write gets EPIPE", async () => {
+    const child = mockChild();
+    Object.defineProperty(child.stdin, "write", {
+      value: (_chunk: unknown, _encoding: BufferEncoding, callback: (error?: Error | null) => void) => {
+        queueMicrotask(() => callback(Object.assign(new Error("write EPIPE"), { code: "EPIPE" })));
+        return true;
+      },
+    });
+    vi.spyOn(childProcess, "spawn").mockImplementation(() => child as unknown as childProcess.ChildProcess);
+    vi.spyOn(process, "kill").mockImplementation(() => true);
+    syncBuiltinESMExports();
+    try {
+      const run = state("prompt-epipe");
+      const resultPromise = runPi(process.cwd(), "test", {}, run, () => {});
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      child.stdout.write(JSON.stringify({
+        type: "message_end",
+        message: { role: "assistant", content: [], stopReason: "error", errorMessage: "AUTH_FAILED" },
+      }) + "\n");
+      child.stdout.write(JSON.stringify({ type: "agent_end" }) + "\n");
+      child.emit("close", 1);
+      const result = await resultPromise;
+      expect(result.failed).toBe(true);
+      expect(result.output).toContain("AUTH_FAILED");
+      expect(result.output).not.toContain("write EPIPE");
+      expect(run.status).toBe("failed");
+    } finally {
+      child.emit("close", 1);
+      vi.restoreAllMocks();
+      syncBuiltinESMExports();
+    }
+  });
+
   it("falls back to killing the child when Windows taskkill exits unsuccessfully", async () => {
     const platform = Object.getOwnPropertyDescriptor(process, "platform")!;
     Object.defineProperty(process, "platform", { value: "win32" });
