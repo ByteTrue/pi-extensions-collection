@@ -1,0 +1,29 @@
+#!/usr/bin/env node
+// Run BySpace's opt-in Pi integration tests against this checkout.
+import { spawnSync } from "node:child_process";
+import { existsSync } from "node:fs";
+import { dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+
+const root = fileURLToPath(new URL("..", import.meta.url));
+const byspace = resolve(root, "../byspace");
+const piEntry = fileURLToPath(import.meta.resolve("@earendil-works/pi-coding-agent"));
+const cli = process.env.BYSPACE_TEST_PI_CLI ?? join(dirname(piEntry), "bundle", "cli.js");
+const extension = process.env.BYSPACE_TEST_BACKGROUND_TERMINAL
+  ?? join(root, "background-terminal", "background-terminal.ts");
+
+for (const [label, path] of [["BySpace checkout", byspace], ["Pi CLI", cli], ["background-terminal extension", extension]]) {
+  if (!existsSync(path)) throw new Error(`${label} not found: ${path}`);
+}
+
+const result = spawnSync("go", ["test", "-count=1", "./internal/agent/pi"], {
+  cwd: byspace,
+  env: {
+    ...process.env,
+    BYSPACE_TEST_PI_CLI: cli,
+    BYSPACE_TEST_BACKGROUND_TERMINAL: extension,
+  },
+  stdio: "inherit",
+});
+if (result.error) throw result.error;
+process.exitCode = result.status ?? 1;
