@@ -63,7 +63,7 @@ process.stdin.on("data", (chunk) => {
       if (process.env.FAKE_PI_EXIT_ON_STEER === "1") process.exit(23);
       if (process.env.FAKE_PI_SETTLE_ON_STEER === "1") {
         write({ type: "agent_settled" });
-        write({ type: "response", id: command.id, command: "steer", success: true, data: { disposition: "queued" } });
+        setTimeout(() => write({ type: "response", id: command.id, command: "steer", success: true, data: { disposition: "queued" } }), 25);
         continue;
       }
       const disposition = process.env.FAKE_PI_HANDLE_STEER === "1" ? "handled" : "queued";

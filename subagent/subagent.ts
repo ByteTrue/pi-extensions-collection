@@ -1428,6 +1428,9 @@ export function runPi(
       const dispositionPromise = new Promise<SteerDisposition>((resolveSteer, rejectSteer) => {
         activeSteer = { wireMessage, accepted: false, delivered: false, finished: false, resolve: resolveSteer, reject: rejectSteer };
       });
+      // Settlement can reject this while sendCommand is still awaited. Mark the
+      // rejection as observed now; the caller still receives it after that await.
+      void dispositionPromise.catch(() => undefined);
       try {
         const response = await sendCommand({ id, type: "steer", message: wireMessage }, STEER_COMMAND_TIMEOUT_MS);
         const pending = activeSteer;

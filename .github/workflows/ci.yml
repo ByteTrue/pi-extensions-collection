@@ -44,10 +44,11 @@ jobs:
         run: node scripts/check-loaded-extensions.mjs
       # Type-check any workspace that defines a `typecheck` script.
       - run: npm run typecheck --workspaces --if-present
-      - name: "[DEBUG-ci-bg] Isolate Windows background-terminal exit"
+      - name: "[DEBUG-ci-bg] Isolate Windows background-terminal index"
         if: runner.os == 'Windows'
         timeout-minutes: 2
-        run: npm test --workspace background-terminal -- --reporter=verbose
+        working-directory: background-terminal
+        run: node ../node_modules/vitest/vitest.mjs run index.test.ts --reporter=verbose
       # Run every workspace's test suite (vitest).
       - timeout-minutes: 5
         run: npm test
