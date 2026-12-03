@@ -49,7 +49,7 @@ describe("/subagent and /subagent-config commands", () => {
       assert.deepEqual(config.tools, ["read", "bash", "grep", "find", "ls"]);
       assert.ok(config.description?.includes("Fast agent specialized for exploring codebases"));
       assert.ok(config.systemPrompt?.includes("You are a file search specialist"));
-      assert.ok(sourcePath?.endsWith(".pi/agents/explore.md"));
+      assert.equal(sourcePath, join(dir, ".pi", "agents", "explore.md"));
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

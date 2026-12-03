@@ -117,15 +117,17 @@ describe("background execution", () => {
     vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
     const h = controlled();
     const blocked = deferred();
+    const sinkStarted = deferred();
     const controller = new AbortController();
     const result = h.ops.exec("controlled", process.cwd(), {
-      onData: () => blocked.promise, signal: controller.signal, timeout: reason === "timeout" ? 0.05 : 30,
+      onData: () => { sinkStarted.resolve(); return blocked.promise; },
+      signal: controller.signal, timeout: reason === "timeout" ? 0.05 : 30,
     }).catch((error: Error) => error);
     const done = vi.fn();
     void result.then(done);
     await h.started;
     h.child.stdout.write("waiting");
-    await tick();
+    await sinkStarted.promise;
     if (reason === "abort") controller.abort();
     else await vi.advanceTimersByTimeAsync(50);
     expect(h.killTree).toHaveBeenCalledExactlyOnceWith(h.child.pid);
