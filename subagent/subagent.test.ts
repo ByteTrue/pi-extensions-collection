@@ -163,8 +163,9 @@ describe("subagent unit tests", () => {
 
     const args = buildPiArgs(cfg);
     expect(args).toContain("--mode");
-    expect(args).toContain("json");
-    expect(args).toContain("-p");
+    expect(args).toContain("rpc");
+    expect(args).not.toContain("json");
+    expect(args).not.toContain("-p");
     expect(args).toContain("--model");
     expect(args).toContain("openai/gpt-4o:high");
     expect(args).toContain("--tools");
@@ -893,8 +894,8 @@ You are an expert researcher. Read references carefully.
       if (prevChildEnv !== undefined) process.env.PI_SUBAGENT_CHILD = prevChildEnv;
     }
 
-    // All three tools registered; assertions below target the main subagent tool.
-    expect([...registered.keys()].sort()).toEqual(["subagent", "subagent_status", "subagent_stop"]);
+    // All four tools registered; assertions below target the main subagent tool.
+    expect([...registered.keys()].sort()).toEqual(["subagent", "subagent_status", "subagent_steer", "subagent_stop"]);
     const main = registered.get("subagent")!;
     const parameters = main.parameters as JsonObject;
     const props = parameters.properties as JsonObject;

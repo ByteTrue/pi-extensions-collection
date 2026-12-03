@@ -494,8 +494,8 @@ describe("runPi lifecycle boundaries", () => {
     expect(run.textTail).toBe("");
   });
 
-  it("preserves a fully delivered result when cleanup exits nonzero after an oversized agent_end", async () => {
-    const event = { type: "agent_end", messages: [], padding: "" };
+  it("preserves a fully delivered result when cleanup exits nonzero after an oversized agent_settled", async () => {
+    const event = { type: "agent_settled", messages: [], padding: "" };
     const line = JSON.stringify({ ...event, padding: "x".repeat(1024 * 1024 - JSON.stringify(event).length + 1) });
     const { result, run } = await runScript("cleanup-nonzero", [
       stoppedMessage("complete answer"),
@@ -544,12 +544,12 @@ describe("runPi lifecycle boundaries", () => {
     expect(run.status).toBe("failed");
   });
 
-  it("accepts a retried final stop with its own agent_end before nonzero cleanup", async () => {
+  it("accepts a retried final stop with its own agent_settled before nonzero cleanup", async () => {
     const { result, run } = await runScript("retry-with-agent-end", [
       'console.log(JSON.stringify({ type: "message_end", message: { role: "assistant", content: [], stopReason: "error", errorMessage: "TRANSIENT" } }));',
       'console.log(JSON.stringify({ type: "agent_end" }));',
       stoppedMessage("retry complete"),
-      'console.log(JSON.stringify({ type: "agent_end" }));',
+      'console.log(JSON.stringify({ type: "agent_settled" }));',
       'setTimeout(() => process.exit(1), 50);',
     ]);
 

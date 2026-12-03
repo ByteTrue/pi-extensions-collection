@@ -98,6 +98,27 @@ export async function runSubagentCommand(
   const sessionId = ctx.sessionManager?.getSessionId?.() ?? "default";
   const trimmed = args.trim();
   if (trimmed) {
+    const steerMatch = /^steer\s+(\S+)(?:\s+([\s\S]+))?$/i.exec(trimmed);
+    if (steerMatch) {
+      const targetId = steerMatch[1]!;
+      const message = steerMatch[2]?.trim() ?? "";
+      const task = subagentManager.get(targetId);
+      if (!task || task.parentSessionId !== sessionId) {
+        ctx.ui?.notify?.(`No subagent task found with id "${targetId}".`, "warning");
+        return;
+      }
+      if (!message) {
+        ctx.ui?.notify?.("Usage: /subagent steer <id> <message>", "warning");
+        return;
+      }
+      try {
+        const disposition = await subagentManager.steer(task.id, message);
+        ctx.ui?.notify?.(formatSteerReceipt(task.id, disposition), disposition === "queued" ? "warning" : "info");
+      } catch (error) {
+        ctx.ui?.notify?.(error instanceof Error ? error.message : String(error), "warning");
+      }
+      return;
+    }
     const stopMatch = /^(?:(?:stop|kill)\s+)?(\S+)$/i.exec(trimmed);
     const targetId = stopMatch ? stopMatch[1]! : trimmed;
     const task = subagentManager.get(targetId);
@@ -872,7 +893,7 @@ export function resolveRunCfg(
 }
 
 export function buildPiArgs(cfg: PiRunConfig): string[] {
-  const args = ["--mode", "json", "-p"];
+  const args = ["--mode", "rpc"];
   if (cfg.name) args.push("--name", cfg.name);
   // Defense in depth for the argv boundary (audit BYTE-4 #18): normalizeTask
   // already gates the tool input; this guards any other caller.
@@ -1193,6 +1214,21 @@ async function scanSubagentOrphans(orphanDir: string): Promise<void> {
 }
 
 // ── Subprocess runner ─────────────────────────────────────────────────
+export type SteerDisposition = "delivered" | "queued" | "handled";
+
+function formatSteerReceipt(taskId: string, disposition: SteerDisposition): string {
+  if (disposition === "delivered") return `Delivered steering to ${taskId}.`;
+  if (disposition === "handled") return `Steering handled by ${taskId}.`;
+  return `Steering queued for ${taskId}; delivery was not observed within 3 seconds. The model may not have consumed it yet.`;
+}
+
+export interface SubagentRunControl {
+  steer(message: string): Promise<SteerDisposition>;
+}
+
+const STEER_ACK_TIMEOUT_MS = 3_000;
+const STEER_COMMAND_TIMEOUT_MS = 3_000;
+
 export function runPi(
   cwd: string,
   prompt: string,
@@ -1200,6 +1236,7 @@ export function runPi(
   state: RunState,
   emit: (force?: boolean) => void,
   signal?: AbortSignal,
+  onControl?: (control: SubagentRunControl) => void,
 ): Promise<{ output: string; failed: boolean; paused?: boolean }> {
   return new Promise((resolve) => {
     if (signal?.aborted) {
@@ -1235,11 +1272,28 @@ export function runPi(
     let settled = false;
     let aborted = false;
     let streamError: string | undefined;
-    let agentEndSeen = false;
+    let agentSettledSeen = false;
     let finalStop = false;
     let assistantMessageSeen = false;
+    let stdinClosed = false;
+    let commandCounter = 0;
     let killTimer: ReturnType<typeof setTimeout> | null = null;
     let timeoutTimer: ReturnType<typeof setTimeout> | null = null;
+    const pendingCommands = new Map<string, {
+      resolve: (event: JsonObject) => void;
+      reject: (error: Error) => void;
+      timer?: ReturnType<typeof setTimeout>;
+    }>();
+    let activeSteer: {
+      wireMessage: string;
+      accepted: boolean;
+      delivered: boolean;
+      finished: boolean;
+      resolve: (disposition: SteerDisposition) => void;
+      reject: (error: Error) => void;
+      ackTimer?: ReturnType<typeof setTimeout>;
+    } | undefined;
+    let steerChain: Promise<void> = Promise.resolve();
 
     const timeoutMs = cfg.timeoutMs ?? DEFAULT_TIMEOUT_MS;
     const maxTurns = cfg.maxTurns ?? DEFAULT_MAX_TURNS;
@@ -1300,6 +1354,112 @@ export function runPi(
       killTimer?.unref?.();
     };
 
+    const finishSteer = (disposition: SteerDisposition) => {
+      const pending = activeSteer;
+      if (!pending || pending.finished) return;
+      pending.finished = true;
+      if (pending.ackTimer) clearTimeout(pending.ackTimer);
+      activeSteer = undefined;
+      pending.resolve(disposition);
+    };
+
+    const failSteer = (error: Error) => {
+      const pending = activeSteer;
+      if (!pending || pending.finished) return;
+      pending.finished = true;
+      if (pending.ackTimer) clearTimeout(pending.ackTimer);
+      activeSteer = undefined;
+      pending.reject(error);
+    };
+
+    const rejectPendingCommands = (error: Error) => {
+      for (const pending of pendingCommands.values()) {
+        if (pending.timer) clearTimeout(pending.timer);
+        pending.reject(error);
+      }
+      pendingCommands.clear();
+    };
+
+    const closeStdin = () => {
+      if (stdinClosed || aborted) return;
+      stdinClosed = true;
+      cli.stdin?.end();
+    };
+
+    const sendCommand = (command: JsonObject, timeoutMs?: number): Promise<JsonObject> => {
+      if (stdinClosed || aborted || childDead()) {
+        return Promise.reject(new Error("Subagent is no longer accepting RPC commands."));
+      }
+      const id = String(command.id ?? "");
+      return new Promise((resolveCommand, rejectCommand) => {
+        const timer = timeoutMs === undefined ? undefined : setTimeout(() => {
+          pendingCommands.delete(id);
+          rejectCommand(new Error(`Timed out waiting for Pi to accept ${String(command.type)} command.`));
+        }, timeoutMs);
+        timer?.unref?.();
+        pendingCommands.set(id, { resolve: resolveCommand, reject: rejectCommand, timer });
+        try {
+          cli.stdin?.write(`${JSON.stringify(command)}\n`, "utf8", (error) => {
+            if (!error) return;
+            const pending = pendingCommands.get(id);
+            if (!pending) return;
+            pendingCommands.delete(id);
+            if (pending.timer) clearTimeout(pending.timer);
+            pending.reject(error);
+          });
+          if (!cli.stdin) throw new Error("Pi stdin is unavailable.");
+        } catch (error) {
+          const pending = pendingCommands.get(id);
+          pendingCommands.delete(id);
+          if (pending?.timer) clearTimeout(pending.timer);
+          rejectCommand(error instanceof Error ? error : new Error(String(error)));
+        }
+      });
+    };
+
+    const steerNow = async (message: string): Promise<SteerDisposition> => {
+      if (agentSettledSeen || aborted || stdinClosed || childDead()) {
+        throw new Error("Subagent is no longer running; start or resume it instead of steering.");
+      }
+      const id = `steer-${++commandCounter}`;
+      // Pi's user message_end has no command id. A unique wire marker prevents a
+      // late delivery from acknowledging a later steer with identical text.
+      const wireMessage = `[subagent-steer:${id}]\n${message}`;
+      const dispositionPromise = new Promise<SteerDisposition>((resolveSteer, rejectSteer) => {
+        activeSteer = { wireMessage, accepted: false, delivered: false, finished: false, resolve: resolveSteer, reject: rejectSteer };
+      });
+      try {
+        const response = await sendCommand({ id, type: "steer", message: wireMessage }, STEER_COMMAND_TIMEOUT_MS);
+        const pending = activeSteer;
+        if (!pending || pending.finished || pending.wireMessage !== wireMessage) return dispositionPromise;
+        if (response.success !== true) {
+          failSteer(new Error(str(response.error) ?? "Pi rejected the steering message."));
+          return dispositionPromise;
+        }
+        const disposition = isObj(response.data) ? str(response.data.disposition) : undefined;
+        if (disposition === "handled") {
+          finishSteer("handled");
+          return dispositionPromise;
+        }
+        pending.accepted = true;
+        if (pending.delivered) {
+          finishSteer("delivered");
+          return dispositionPromise;
+        }
+        pending.ackTimer = setTimeout(() => finishSteer("queued"), STEER_ACK_TIMEOUT_MS);
+        pending.ackTimer.unref?.();
+      } catch (error) {
+        failSteer(error instanceof Error ? error : new Error(String(error)));
+      }
+      return dispositionPromise;
+    };
+
+    const steer = (message: string): Promise<SteerDisposition> => {
+      const result = steerChain.then(() => steerNow(message));
+      steerChain = result.then(() => undefined, () => undefined);
+      return result;
+    };
+
     const onAbort = () => abort();
     const done = (v: { output: string; failed: boolean; paused?: boolean }) => {
       if (settled) return;
@@ -1343,6 +1503,9 @@ export function runPi(
     const abort = (reason?: "timeout" | "max_turns") => {
       if (aborted) return;
       aborted = true;
+      const error = new Error(reason ? `Subagent ${reason === "max_turns" ? "reached max turns" : "timed out"}.` : "Subagent is stopping.");
+      failSteer(error);
+      rejectPendingCommands(error);
       if (reason) state.pauseReason = reason;
       killSequence();
     };
@@ -1361,20 +1524,38 @@ export function runPi(
     const processLine = (line: string) => {
       if (aborted) return;
       const evt = parseJsonEvent(line);
-      if (evt?.type === "agent_end") {
-        agentEndSeen = true;
-      } else if (evt && [
+      if (!evt) return;
+      if (evt.type === "response") {
+        const id = str(evt.id);
+        const pending = id ? pendingCommands.get(id) : undefined;
+        if (pending && id) {
+          pendingCommands.delete(id);
+          if (pending.timer) clearTimeout(pending.timer);
+          pending.resolve(evt);
+        }
+        return;
+      }
+      if (evt.type === "agent_settled") {
+        agentSettledSeen = true;
+        failSteer(new Error("Subagent settled before Pi acknowledged the steering message; resume it instead of steering."));
+        closeStdin();
+      } else if ([
         "agent_start", "turn_start", "message_update", "message_end",
         "tool_execution_start", "tool_execution_update", "tool_execution_end", "auto_retry_start",
       ].includes(String(evt.type))) {
-        agentEndSeen = false;
         finalStop = false;
       }
-      if (evt?.type === "message_end" && isObj(evt.message) && evt.message.role === "assistant") {
-        assistantMessageSeen = true;
-        finalStop = evt.message.stopReason === "stop";
+      if (evt.type === "message_end" && isObj(evt.message)) {
+        if (evt.message.role === "user" && activeSteer && extractText(evt.message.content) === activeSteer.wireMessage) {
+          activeSteer.delivered = true;
+          if (activeSteer.accepted) finishSteer("delivered");
+        }
+        if (evt.message.role === "assistant") {
+          assistantMessageSeen = true;
+          finalStop = evt.message.stopReason === "stop";
+        }
       }
-      if (evt && applyEvent(state, evt)) {
+      if (applyEvent(state, evt)) {
         emit(evt.type === "agent_start");
         if (evt.type === "turn_start" && state.usage.turns >= maxTurns && !aborted) {
           abort("max_turns");
@@ -1416,6 +1597,9 @@ export function runPi(
 
     cli.on("error", (e) => {
       if (settled) return;
+      const error = e instanceof Error ? e : new Error(String(e));
+      failSteer(error);
+      rejectPendingCommands(error);
       state.status = aborted ? "cancelled" : "failed";
       state.errorMessage = e instanceof Error ? e.message : String(e);
       state.finishedAt = Date.now();
@@ -1425,6 +1609,10 @@ export function runPi(
     cli.on("close", (code) => {
       if (aborted && !isWin) killTree("SIGKILL");
       if (killTimer) clearTimeout(killTimer);
+      stdinClosed = true;
+      const closeError = new Error(`Subagent Pi process exited before completing the RPC command (exit ${code ?? "?"}).`);
+      failSteer(closeError);
+      rejectPendingCommands(closeError);
       if (settled) return;
       processStdout(stdoutDecoder.end());
       if (buf.trim()) processLine(buf);
@@ -1454,7 +1642,7 @@ export function runPi(
         done({ output: finalizeError(state, state.errorMessage), failed: true });
         return;
       }
-      if (code === 0 || (agentEndSeen && finalStop)) {
+      if (code === 0 || (agentSettledSeen && finalStop)) {
         let output: string;
         try {
           output = deliverFinalResult(state, fallbackOutput());
@@ -1480,7 +1668,25 @@ export function runPi(
       done({ output: finalizeError(state, state.errorMessage), failed: true });
     });
 
-    cli.stdin?.end(prompt);
+    onControl?.({ steer });
+    void sendCommand({ id: `prompt-${++commandCounter}`, type: "prompt", message: prompt })
+      .then((response) => {
+        if (settled || aborted) return;
+        if (response.success !== true) {
+          streamError = str(response.error) ?? "Pi rejected the initial prompt.";
+          abort();
+          return;
+        }
+        if (isObj(response.data) && response.data.disposition === "handled") {
+          agentSettledSeen = true;
+          closeStdin();
+        }
+      })
+      .catch((error) => {
+        if (settled || aborted) return;
+        streamError = error instanceof Error ? error.message : String(error);
+        abort();
+      });
   });
 }
 
@@ -1635,6 +1841,7 @@ export interface SubagentTaskRecord {
   startedAt: number;
   finishedAt?: number;
   controller: AbortController;
+  control?: SubagentRunControl;
   notifyOnExit: boolean;
   done?: Promise<void>;
   pauseReason?: "timeout" | "max_turns";
@@ -1695,6 +1902,7 @@ export function toMessageDetails(
 ): Record<string, unknown> {
   const {
     controller: _controller,
+    control: _control,
     done: _done,
     notifyOnExit: _notifyOnExit,
     notificationPending: _notificationPending,
@@ -1858,6 +2066,24 @@ export class SubagentTaskManager {
     return this.tasks.get(id);
   }
 
+  async steer(id: string, message: string): Promise<SteerDisposition> {
+    const task = this.tasks.get(id);
+    if (!task || task.status !== "running") {
+      throw new Error(`Subagent task "${id}" is not running; start or resume it instead of steering.`);
+    }
+    const text = message.trim();
+    if (!text) throw new Error("Steering message must not be empty.");
+    if (!task.control) throw new Error(`Subagent task "${id}" has no active RPC control channel.`);
+    const wrapped = [
+      "Mid-run steering from the parent orchestrator:",
+      "",
+      text,
+      "",
+      "Incorporate this guidance at the next safe point. Do not restart the task unless explicitly requested.",
+    ].join("\n");
+    return task.control.steer(wrapped);
+  }
+
   stop(id: string): boolean {
     const t = this.tasks.get(id);
     if (!t || t.status !== "running") return false;
@@ -1895,6 +2121,7 @@ export class SubagentTaskManager {
           : "succeeded";
     t.output = output;
     t.finishedAt = Date.now();
+    delete t.control;
     if (t.asyncRun) t.asyncRun.settled = true;
     this.emitChange(t);
     if (t.notifyOnExit) {
@@ -2012,6 +2239,7 @@ export async function runSubagent(
   inheritCodemode?: boolean,
   projectTrusted: boolean = true,
   resumeSessionFile?: string,
+  onControl?: (control: SubagentRunControl) => void,
 ): Promise<{
   output: string;
   details: ProgressDetails;
@@ -2079,7 +2307,7 @@ export async function runSubagent(
     const prompt = item.resume
       ? buildSubagentPrompt(item.task, agentCfg)
       : ["You are a subagent spawned by another session.", buildSubagentPrompt(item.task, agentCfg)].join("\n\n");
-    const result = await runPi(cwd, prompt, runCfg, run, emit, signal);
+    const result = await runPi(cwd, prompt, runCfg, run, emit, signal, onControl);
     return finish(result.output, result.failed, Boolean(result.paused));
   } catch (e) {
     const message = e instanceof Error ? e.message : String(e);
@@ -2339,7 +2567,7 @@ export default function subagentExtension(pi: {
   }
 
   pi.registerCommand?.("subagent", {
-    description: "Browse running or recent subagent tasks, view their status/output, or stop one",
+    description: "Browse subagent tasks, steer one with /subagent steer <id> <message>, or stop one with /subagent stop <id>",
     handler: async (args: string, ctx: ExtensionCommandContext) => {
       syncContext(ctx as unknown as PiExtensionContext);
       await runSubagentCommand(ctx, args);
@@ -2365,7 +2593,7 @@ export default function subagentExtension(pi: {
   pi.registerTool?.({
     name: "subagent",
     label: "Subagent",
-    description: `Delegate ONE self-contained task to an isolated child agent session. 'agent' is required: pass the name of a role from the roster below, matching its trigger description to the job; roles from .pi/agents/ (project or user) are picked up automatically; project documents load only when the project is trusted. 'description' is a short 3-5 word label shown to the user.\n\n${roster}\n\nThe call returns at once with a task id and child sessionID; the full result arrives later as a new message that starts your next turn — until then, continue with other work or end your turn. Do not sleep, poll, or ask the child for status, and work on tasks that do not overlap with the child's files. To run several tasks at once, make multiple subagent calls in the same message; use subagent_status to check one and subagent_stop to stop one. Resume a previous child with its sub_ session id.`,
+    description: `Delegate ONE self-contained task to an isolated child agent session. 'agent' is required: pass the name of a role from the roster below, matching its trigger description to the job; roles from .pi/agents/ (project or user) are picked up automatically; project documents load only when the project is trusted. 'description' is a short 3-5 word label shown to the user.\n\n${roster}\n\nThe call returns at once with a task id and child sessionID; the full result arrives later as a new message that starts your next turn — until then, continue with other work or end your turn. Do not sleep, poll, or ask the child for status, and work on tasks that do not overlap with the child's files. To run several tasks at once, make multiple subagent calls in the same message; use subagent_status to check one, subagent_steer to add mid-run guidance, and subagent_stop to stop one. Resume a previous child with its sub_ session id.`,
     promptSnippet:
       "Delegate a self-contained job to a roster role in an isolated child session; the call returns at once and the result arrives later as a new message.",
     // Positive-first wording (decision 001): state the wait model instead of only forbidding polling.
@@ -2499,6 +2727,7 @@ export default function subagentExtension(pi: {
         isCodemodeActive(pi),
         projectTrusted,
         lease.sessionFile,
+        (control) => { record.control = control; },
       )
         .then((res) => {
           subagentManager.complete(
@@ -2559,6 +2788,38 @@ export default function subagentExtension(pi: {
       ctx?.sessionManager?.getSessionId?.() ?? currentSessionId ?? "default";
     return task && task.parentSessionId === sessionId ? task : undefined;
   };
+
+  pi.registerTool?.({
+    name: "subagent_steer",
+    label: "Steer Subagent",
+    description:
+      "Send mid-run guidance to one running subagent task by id. Pi incorporates it at the next safe point without interrupting the current tool or restarting the task. A queued receipt means Pi accepted the message, not that the model has consumed it; completed tasks must be resumed instead.",
+    promptSnippet: "Steer one running subagent task with additional guidance.",
+    parameters: {
+      type: "object",
+      properties: {
+        id: { type: "string", description: "Task id from the subagent call." },
+        message: { type: "string", minLength: 1, description: "Guidance to incorporate at the next safe point." },
+      },
+      required: ["id", "message"],
+    },
+    execute: async (
+      _id: string,
+      input: { id?: string; message?: string },
+      _signal?: AbortSignal,
+      _onUpdate?: (r: PiToolResult) => void,
+      ctx?: PiExtensionContext,
+    ) => {
+      const task = findSessionTask(String(input?.id ?? "").trim(), ctx);
+      if (!task)
+        throw new Error(`No subagent task found with id "${input?.id}".`);
+      const disposition = await subagentManager.steer(task.id, String(input?.message ?? ""));
+      return {
+        content: [{ type: "text", text: formatSteerReceipt(task.id, disposition) }],
+        details: { ...toMessageDetails(task), steerDisposition: disposition },
+      };
+    },
+  });
 
   pi.registerTool?.({
     name: "subagent_status",
@@ -2739,7 +3000,7 @@ export function formatSubagentExitMessage(task: BackgroundSubagentTask): string 
   ];
 
   // opencode appends the child's still-running background work to the completion
-  // notice. In this repository the child is a `pi -p` process, so its own
+  // notice. In this repository the child is an isolated Pi process, so its own
   // background tasks stop when it exits; what the parent can still act on is the
   // work running in the parent session, read from the shared registry.
   const work = runningBackgroundWork(task.parentSessionId);

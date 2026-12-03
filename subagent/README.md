@@ -6,15 +6,15 @@ Spawns focused child agents in isolated sessions for delegating tasks, code revi
 
 ## Features
 
-- **⚡️ Zero Bloat & Minimal Context**: Three lightweight tool schemas (~200 tokens) replace heavy multi-thousand-token multi-agent frameworks.
+- **⚡️ Zero Bloat & Minimal Context**: Four small tool schemas replace heavy multi-thousand-token multi-agent frameworks.
 - **🎭 opencode's Subagent Roles, Built In**: `general` (multi-step work with the child's default toolset) and `explore` (read-only search specialist; `read, bash, grep, find, ls`) with opencode's own trigger sentences and prompts. They ship as ordinary agent documents in `agents/` — copy one into `.pi/agents/` or `~/.pi/agent/agents/` to customise it.
 - **🎯 Explicit Role Required**: every call names a role from the roster, so the child's prompt, model, thinking level and tool selection come from a Markdown document you can read and edit. A missing or unknown role is rejected with the list of available roles.
 - **📋 Workspace-aware Role Roster**: the tool description lists built-in and global roles. Before each agent run, the system prompt receives the current workspace roster, including project descriptions only when that project is trusted.
 - **🛡️ Runaway Guardrails**: Package default 40-minute timeout and 100-turn limit prevent infinite loops or burning quota. Both are configurable per role in Markdown frontmatter or per call; 0 and negative values fall back to the default.
 - **🔄 Pi-native Session Resumption**: paused or completed children can be resumed by their original parent session and workspace. A cross-process lock prevents concurrent writers through this extension.
 - **🚀 Always Non-blocking**: The tool call returns a task id immediately; the parent turn is never held. The complete output joins the next completion batch, which requests one model continuation.
-- **🎛️ Full Control Loop**: `subagent_status` checks a task (status, activity, recent tools, session log path); `subagent_stop` stops one — idempotent, session-scoped, mirroring the background-terminal run/status/kill trio.
-- **📊 Live Status & Task Menu (`/subagent`)**: Footer shows running tasks (`sub:N · <role> <elapsed>`); run `/subagent` to browse running/recent subagents, view their status & output, or stop one (`/subagent stop <id>`).
+- **🎛️ Full Control Loop**: `subagent_status` checks a task (status, activity, recent tools, session log path); `subagent_steer` adds mid-run guidance without interrupting the current tool; `subagent_stop` stops one. All are session-scoped.
+- **📊 Live Status & Task Menu (`/subagent`)**: Footer shows running tasks (`sub:N · <role> <elapsed>`); run `/subagent` to browse tasks, `/subagent steer <id> <message>` to guide one, or `/subagent stop <id>` to stop one.
 - **💬 Conversational Role Setup (`/subagent-config`)**: Run `/subagent-config` (or `/subagent-config <request>`) to configure built-in roles (`explore`, `general`) or create/edit custom role Markdown files in `~/.pi/agent/agents/` or `.pi/agents/`.
 
 ## Installation
@@ -78,6 +78,19 @@ Delegate ONE task to an isolated child agent session. The call always returns at
 ### `subagent_status`
 
 Check one subagent task by id: status, elapsed time, current activity (running tool, turns, token/cost, model), recent tool calls, and the child session log path.
+
+### `subagent_steer`
+
+Send one running task additional guidance by task id. The parent-facing message is wrapped as mid-run orchestrator guidance and sent through Pi's native RPC `steer` command. Pi applies it at the next safe point: steering does **not** abort the current assistant turn or tool, restart the child, or extend its timeout/turn budget.
+
+| Parameter | Type | Required | Description |
+|---|---|---|---|
+| `id` | `string` | **Yes** | Task id returned by `subagent` (not the child session id). |
+| `message` | `string` | **Yes** | Non-empty guidance for the running child. |
+
+The interactive equivalent is `/subagent steer <id> <message>`. Steering is scoped to the parent session and is rejected after the child settles, stops, or completes; resume a completed child instead. Messages to one child are sent serially.
+
+Each wire message includes an internal steering reference so receipts remain separate even when two messages have identical guidance. Receipts distinguish **delivered** (the child emitted the corresponding user `message_end` within 3 seconds), **handled** (an input handler consumed it), and **queued** (Pi accepted the RPC command but delivery was not observed within 3 seconds). `queued` does not claim the model read or followed the guidance. The extension does not automatically retry, restart, or recover a task after a steering failure.
 
 ### `subagent_stop`
 

@@ -17,13 +17,19 @@ async function executeWithFakePi(cwd: string, input: JsonObject, projectTrusted 
   writeFileSync(fake, [
     'const fs = require("node:fs");',
     'let input = "";',
-    'process.stdin.on("data", (chunk) => { input += chunk; });',
-    'process.stdin.on("end", () => {',
-    '  fs.writeFileSync(' + JSON.stringify(log) + ', JSON.stringify({ argv: process.argv, input, cwd: process.cwd() }));',
-    '  process.stdout.write(JSON.stringify({ type: "agent_start" }) + "\\n");',
-    '  process.stdout.write(JSON.stringify({ type: "message_end", message: { role: "assistant", content: [{ type: "text", text: "done" }], usage: { input: 1, output: 1, cost: { total: 0 }, totalTokens: 2 } } }) + "\\n");',
-    '  process.exit(0);',
+    'process.stdin.on("data", (chunk) => {',
+    '  input += chunk;',
+    '  for (const line of input.split("\\n").slice(0, -1)) {',
+    '    const command = JSON.parse(line);',
+    '    if (command.type !== "prompt") continue;',
+    '    fs.writeFileSync(' + JSON.stringify(log) + ', JSON.stringify({ argv: process.argv, input: command.message, cwd: process.cwd() }));',
+    '    process.stdout.write(JSON.stringify({ type: "response", id: command.id, command: "prompt", success: true, data: { disposition: "started" } }) + "\\n");',
+    '    process.stdout.write(JSON.stringify({ type: "agent_start" }) + "\\n");',
+    '    process.stdout.write(JSON.stringify({ type: "message_end", message: { role: "assistant", content: [{ type: "text", text: "done" }], usage: { input: 1, output: 1, cost: { total: 0 }, totalTokens: 2 } } }) + "\\n");',
+    '    process.stdout.write(JSON.stringify({ type: "agent_settled" }) + "\\n");',
+    '  }',
     '});',
+    'process.stdin.on("end", () => process.exit(0));',
   ].join("\n"));
   const previousCli = process.env.PI_CLI_JS;
   const previousChild = process.env.PI_SUBAGENT_CHILD;

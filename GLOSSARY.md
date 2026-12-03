@@ -20,6 +20,10 @@ _Avoid_: Paseo run, Paseo task, custom host bridge
 An isolated child agent session delegated by a parent session to complete one self-contained unit of work and report back via a completion notification.
 _Avoid_: Background process, worker thread
 
+**Steer Message**:
+An instruction sent by a parent session to a running **Subagent Task** that redirects its subsequent behavior without ending or restarting the task.
+_Avoid_: Follow-up message, restart instruction
+
 **Background Task**:
 A detached shell command managed by the `background-terminal` extension within a parent session, observable through RPC status snapshots and controllable via `/background`.
 _Avoid_: Daemon job, BySpace terminal

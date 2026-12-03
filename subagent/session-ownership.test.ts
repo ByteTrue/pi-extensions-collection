@@ -81,6 +81,7 @@ describe("child session ownership", () => {
       ' fs.mkdirSync(folder, {recursive:true}); fs.writeFileSync(path.join(folder, "test_" + id + ".jsonl"), "{}\\n");',
       '}',
       'fs.writeFileSync(' + JSON.stringify(log) + ', JSON.stringify(args));',
+      'process.stdin.on("data", () => console.log(JSON.stringify({type:"agent_settled"})));',
       'process.stdin.resume(); process.stdin.on("end", () => {',
       ' const journalDir = ' + JSON.stringify(SUBAGENT_ORPHAN_DIR) + ';',
       ' const record = fs.readdirSync(journalDir).filter(name => name.endsWith(".journal.json")).flatMap(name => { try { return [JSON.parse(fs.readFileSync(path.join(journalDir, name), "utf8"))]; } catch { return []; } }).find(record => record.childPid === process.pid);',
