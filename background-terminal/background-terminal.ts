@@ -267,10 +267,8 @@ export function createBackgroundBashOperations(
 
         child.on("error", onChildError);
         child.on("exit", onExit);
-        // Leave the native callback before reading again on libuv < 1.52;
-        // a microtask also preserves cancellation timing for already-pending writes.
-        // https://github.com/libuv/libuv/pull/4784
-        const onReadable = () => { queueMicrotask(pump); };
+        // Avoid reentrant Windows pipe reads on libuv < 1.52: https://github.com/libuv/libuv/pull/4784
+        const onReadable = () => { setImmediate(pump); };
         for (const pipe of pipes) {
           pipe.on("readable", onReadable);
           pipe.on("end", maybeFinish);

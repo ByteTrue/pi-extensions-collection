@@ -79,6 +79,7 @@ process.stdin.on("data", (chunk) => {
   }
 });
 process.stdin.on("end", () => {
+  log({ type: "stdin_end" });
   if (process.env.FAKE_PI_HOLD_EXIT === "1") setTimeout(() => process.exit(0), 250);
   else process.exit(0);
 });
@@ -338,7 +339,8 @@ describe("subagent steering", () => {
     process.env.FAKE_PI_SETTLE_AFTER_PROMPT = "1";
     process.env.FAKE_PI_HOLD_EXIT = "1";
     const { tools, ctx, logFile, taskId } = await launchFake("settled", "steer-settled-parent");
-    await waitFor(() => loggedEntries(logFile).some((entry) => entry.type === "child_settled"));
+    // stdin closes only after the parent has processed agent_settled.
+    await waitFor(() => loggedEntries(logFile).some((entry) => entry.type === "stdin_end"));
 
     await expect(tools.get("subagent_steer")!.execute(
       "steer-after-settled", { id: taskId, message: "too late" }, undefined, undefined, ctx,
