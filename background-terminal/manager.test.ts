@@ -297,7 +297,8 @@ describe("BackgroundManager", () => {
       } },
     });
 
-    await vi.waitFor(() => expect(onExit).toHaveBeenCalledOnce());
+    // Flushing a 50 MiB stream can exceed waitFor's 1s default on loaded Windows runners.
+    await vi.waitFor(() => expect(onExit).toHaveBeenCalledOnce(), { timeout: 8000 });
     const content = readFileSync(task.outputPath);
     expect(content.subarray(OUTPUT_FILE_CAP_BYTES - 3, OUTPUT_FILE_CAP_BYTES).toString()).toBe("abc");
     expect(content.indexOf("\n[output truncated")).toBe(OUTPUT_FILE_CAP_BYTES);
