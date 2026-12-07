@@ -4,14 +4,10 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, describe, expect, it, vi } from "vitest";
 import { manager, reapOrphans } from "./background-terminal.js";
+import { removeIsolatedTmpdir } from "./test-helpers.js";
 
-vi.mock("node:os", async (importOriginal) => {
-  const actual = await importOriginal<typeof import("node:os")>();
-  const { mkdtempSync } = await import("node:fs");
-  const { join } = await import("node:path");
-  const isolated = mkdtempSync(join(actual.tmpdir(), "pi-bg-reap-"));
-  return { ...actual, tmpdir: () => isolated };
-});
+vi.mock("node:os", async (importOriginal) => (await import("./test-helpers.js")).isolatedTmpdir(importOriginal));
+afterAll(removeIsolatedTmpdir);
 vi.mock("node:child_process", async (importOriginal) => {
   const actual = await importOriginal<typeof import("node:child_process")>();
   return { ...actual, execFile: vi.fn(actual.execFile) };
@@ -19,8 +15,6 @@ vi.mock("node:child_process", async (importOriginal) => {
 
 const SESSION = "reap-test-session";
 const DIR = join(tmpdir(), "background-terminal");
-
-afterAll(() => rmSync(tmpdir(), { recursive: true, force: true }));
 
 function alive(pid: number): boolean {
   try {

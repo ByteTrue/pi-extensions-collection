@@ -1,13 +1,16 @@
 import { mkdirSync, rmSync, utimesSync, writeFileSync, existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterAll, afterEach, describe, expect, it, vi } from "vitest";
 import { manager, sweepOrphanLogs } from "./background-terminal.js";
+import { removeIsolatedTmpdir } from "./test-helpers.js";
 
-// The sweep runs against the real production dir; the files it deletes there ARE the
-// orphans this feature exists to clean, so exercising the real path is the point.
-// Other test files run in parallel and create real tasks there, so cleanup must only
-// touch files this suite created — never a blanket wipe.
+vi.mock("node:os", async (importOriginal) => (await import("./test-helpers.js")).isolatedTmpdir(importOriginal));
+afterAll(removeIsolatedTmpdir);
+
+// The sweep runs against a real directory on disk; the files it deletes there ARE the orphans this
+// feature exists to clean, so exercising the real path is the point. That directory is this file's own
+// (isolatedTmpdir), so a parallel test file can never delete these fixtures.
 const DIR = join(tmpdir(), "background-terminal");
 const created: string[] = [];
 

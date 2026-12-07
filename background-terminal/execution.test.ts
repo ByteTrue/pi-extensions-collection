@@ -6,6 +6,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { getAgentDir, getShellConfig } from "@earendil-works/pi-coding-agent";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createBackgroundBashOperations } from "./background-terminal.js";
+import { ENV_RUNNER, shellConfig } from "./test-helpers.js";
 
 vi.mock("node:child_process", async (original) => {
   const actual = await original<typeof import("node:child_process")>();
@@ -223,24 +224,25 @@ describe("background execution", () => {
   it("preserves cwd errors and rejects unsupported WSL stdin transport", async () => {
     const ops = createBackgroundBashOperations(vi.fn());
     await expect(ops.exec("x", join(process.cwd(), "missing-execution-test-dir"), { onData: () => {} })).rejects.toThrow("Working directory does not exist:");
-    vi.mocked(getShellConfig).mockReturnValueOnce({ shell: "wsl-bash", args: ["-s"], commandTransport: "stdin" });
+    vi.mocked(getShellConfig).mockReturnValueOnce(shellConfig("stdin", "wsl-bash"));
     await expect(ops.exec("x", process.cwd(), { onData: () => {} })).rejects.toThrow("WSL-backed shells");
     expect(spawn).not.toHaveBeenCalled();
   });
 
-  it("preserves explicit env and shell options, adds default agent bin only once, and reports signal exits", async () => {
+  it.each(["argv", "env"] as const)("preserves explicit env and shell options, adds default agent bin only once, and reports signal exits (%s transport)", async (transport) => {
     const bin = join(getAgentDir(), "bin");
     const key = Object.keys(process.env).find((key) => key.toLowerCase() === "path") ?? "PATH";
     const basePath = (process.env[key] ?? "").split(delimiter).filter((entry) => entry !== bin).join(delimiter);
     vi.stubEnv(key, basePath);
+    const shell = "bash";
+    const config = shellConfig(transport, shell);
+    vi.mocked(getShellConfig).mockReturnValue(config);
     for (const env of [{ MARKER: "unchanged" }, undefined, undefined]) {
       const h = controlled();
-      const result = createBackgroundBashOperations(h.killTree, realShellConfig().shell).exec("x", process.cwd(), { env, onData: () => {}, timeout: 2_147_483 });
+      const result = createBackgroundBashOperations(h.killTree, shell).exec("x", process.cwd(), { env, onData: () => {}, timeout: 2_147_483 });
       await h.started;
       const [, argv, options] = vi.mocked(spawn).mock.calls.at(-1)!;
-      const config = realShellConfig();
-      // Pi >= 1.8.0 on Windows takes the command from PI_BASH_COMMAND instead of argv.
-      if ((config as { commandTransport?: string }).commandTransport === "env") {
+      if (transport === "env") {
         expect(argv).toEqual(config.args);
         expect(options?.env?.PI_BASH_COMMAND).toEqual(expect.stringContaining("x"));
         if (env) expect(options?.env).toMatchObject(env);
@@ -250,7 +252,7 @@ describe("background execution", () => {
       }
       if (!env) expect(options?.env?.[key]?.split(delimiter).filter((entry) => entry === bin)).toHaveLength(1);
       expect(options).toMatchObject({ detached: process.platform !== "win32", windowsHide: true, stdio: ["ignore", "pipe", "pipe"] });
-      expect(getShellConfig).toHaveBeenLastCalledWith(realShellConfig().shell);
+      expect(getShellConfig).toHaveBeenLastCalledWith(shell);
       h.exit(null, true, "SIGTERM");
       await expect(result).resolves.toEqual({ exitCode: 143 });
       if (!env) vi.stubEnv(key, bin + delimiter + basePath);
@@ -354,15 +356,8 @@ describe("real local shell", () => {
 });
 
 describe("environment command transport", () => {
-  // Copied from Pi 1.8.0's WINDOWS_ENV_COMMAND_RUNNER (dist/utils/shell.js, not exported): on Windows Pi starts
-  // Bash with this runner instead of the command in argv, because Cygwin command lines truncate at ~8 KB. The command
-  // must arrive in PI_BASH_COMMAND or the runner exits 127.
-  const ENV_RUNNER = ': "${PI_BASH_COMMAND?pi: the command was not passed in PI_BASH_COMMAND}"; eval -- "unset PI_BASH_COMMAND; $PI_BASH_COMMAND"';
-  // The "env" transport is newer than the Pi release whose type declarations this workspace is checked against.
-  const envShell = (shell: string) => ({ shell, args: ["-c", ENV_RUNNER], commandTransport: "env" }) as unknown as ReturnType<typeof getShellConfig>;
-
   it("runs a Background Task when the shell takes its command from the environment", async () => {
-    vi.mocked(getShellConfig).mockReturnValueOnce(envShell(realShellConfig().shell));
+    vi.mocked(getShellConfig).mockReturnValueOnce(shellConfig("env", realShellConfig().shell));
     const chunks: Buffer[] = [];
     const result = await createBackgroundBashOperations(killRealTree).exec("printf hello-from-bg; exit 0", process.cwd(), {
       timeout: 5, onData: (chunk) => { chunks.push(chunk); },
@@ -373,8 +368,8 @@ describe("environment command transport", () => {
 
   it("passes a Background Task's command only through the environment and keeps the caller's environment", async () => {
     const h = controlled();
-    const shell = realShellConfig().shell;
-    vi.mocked(getShellConfig).mockReturnValueOnce(envShell(shell));
+    const shell = "bash";
+    vi.mocked(getShellConfig).mockReturnValueOnce(shellConfig("env", shell));
     const result = h.ops.exec("printf hello-from-bg", process.cwd(), { env: { MARKER: "kept" }, onData: () => {} });
     await h.started;
     const [command, argv, options] = vi.mocked(spawn).mock.calls.at(-1)!;

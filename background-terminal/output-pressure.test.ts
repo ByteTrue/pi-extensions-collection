@@ -2,8 +2,12 @@ import fs from "node:fs";
 import { spawn, type ChildProcess } from "node:child_process";
 import { EventEmitter } from "node:events";
 import { PassThrough } from "node:stream";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterAll, afterEach, describe, expect, it, vi } from "vitest";
 import { BackgroundManager, createBackgroundBashOperations, type BackgroundTask } from "./background-terminal.js";
+import { removeIsolatedTmpdir } from "./test-helpers.js";
+
+vi.mock("node:os", async (importOriginal) => (await import("./test-helpers.js")).isolatedTmpdir(importOriginal));
+afterAll(removeIsolatedTmpdir);
 
 vi.mock("node:child_process", async (importOriginal) => {
   const actual = await importOriginal<typeof import("node:child_process")>();

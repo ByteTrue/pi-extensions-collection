@@ -1,8 +1,12 @@
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterAll, afterEach, describe, expect, it, vi } from "vitest";
 import { reapOrphans } from "./background-terminal.js";
+import { removeIsolatedTmpdir } from "./test-helpers.js";
+
+vi.mock("node:os", async (importOriginal) => (await import("./test-helpers.js")).isolatedTmpdir(importOriginal));
+afterAll(removeIsolatedTmpdir);
 
 const DIR = join(tmpdir(), "background-terminal");
 const created: string[] = [];

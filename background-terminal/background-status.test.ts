@@ -1,6 +1,9 @@
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterAll, afterEach, describe, expect, it, vi } from "vitest";
 import { manager, registerBackgroundStatusTool } from "./background-terminal.js";
-import { call, registerOne } from "./test-helpers.js";
+import { call, registerOne, removeIsolatedTmpdir } from "./test-helpers.js";
+
+vi.mock("node:os", async (importOriginal) => (await import("./test-helpers.js")).isolatedTmpdir(importOriginal));
+afterAll(removeIsolatedTmpdir);
 
 const SESSION_ID = "background-status-test-session";
 

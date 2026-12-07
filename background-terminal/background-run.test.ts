@@ -1,8 +1,11 @@
 import { delimiter, join } from "node:path";
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
-import { describe, expect, it, vi } from "vitest";
+import { afterAll, describe, expect, it, vi } from "vitest";
 import { manager, registerBackgroundRunTool, runningBackgroundWork } from "./background-terminal.js";
-import { call, registerOne } from "./test-helpers.js";
+import { call, registerOne, removeIsolatedTmpdir } from "./test-helpers.js";
+
+vi.mock("node:os", async (importOriginal) => (await import("./test-helpers.js")).isolatedTmpdir(importOriginal));
+afterAll(removeIsolatedTmpdir);
 
 const SESSION = "background-run-session";
 

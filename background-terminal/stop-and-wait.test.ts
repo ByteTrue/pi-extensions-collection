@@ -1,5 +1,9 @@
-import { expect, it, vi } from "vitest";
+import { afterAll, expect, it, vi } from "vitest";
 import { BackgroundManager } from "./background-terminal.js";
+import { removeIsolatedTmpdir } from "./test-helpers.js";
+
+vi.mock("node:os", async (importOriginal) => (await import("./test-helpers.js")).isolatedTmpdir(importOriginal));
+afterAll(removeIsolatedTmpdir);
 
 it("rejects an unconfirmed stop at the deadline without losing track of the task", async () => {
   const manager = new BackgroundManager();

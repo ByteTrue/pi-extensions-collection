@@ -1,8 +1,12 @@
 import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterAll, afterEach, describe, expect, it, vi } from "vitest";
 import { BackgroundManager, manager as globalManager, OUTPUT_FILE_CAP_BYTES, type BackgroundTask } from "./background-terminal.js";
+import { removeIsolatedTmpdir } from "./test-helpers.js";
+
+vi.mock("node:os", async (importOriginal) => (await import("./test-helpers.js")).isolatedTmpdir(importOriginal));
+afterAll(removeIsolatedTmpdir);
 
 // Passes through to the real implementation; only makes createWriteStream observable so the
 // output-stream error listener can be exercised. Transparent to every other test here.
