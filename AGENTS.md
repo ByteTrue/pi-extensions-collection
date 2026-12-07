@@ -7,6 +7,7 @@ pi-extensions-collection: Pi coding-agent extensions installed as one git packag
 - `npm test` — root gates (`scripts/*.test.mjs` and the package-load check), `typecheck`, plus every workspace's tests
 - `npm run typecheck` — TypeScript across all workspaces
 - Cross-repo RPC contract test (when modifying `background-terminal` or `subagent` host-facing events/commands): run `npm run test:byspace` (requires the sibling `../byspace` checkout; environment overrides are supported)
+- `node scripts/with-pi.mjs <version> -- <command>` — run a command against another Pi release, then restore the locked install. Reading Pi's source or checking behaviour that differs between Pi releases: see `docs/agents/host-api.md`.
 
 ## Agent skills
 
