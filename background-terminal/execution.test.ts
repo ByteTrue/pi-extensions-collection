@@ -238,9 +238,17 @@ describe("background execution", () => {
       const result = createBackgroundBashOperations(h.killTree, realShellConfig().shell).exec("x", process.cwd(), { env, onData: () => {}, timeout: 2_147_483 });
       await h.started;
       const [, argv, options] = vi.mocked(spawn).mock.calls.at(-1)!;
-      expect(argv).toEqual([...realShellConfig().args, "x"]);
-      if (env) expect(options?.env).toBe(env);
-      else expect(options?.env?.[key]?.split(delimiter).filter((entry) => entry === bin)).toHaveLength(1);
+      const config = realShellConfig();
+      // Pi >= 1.8.0 on Windows takes the command from PI_BASH_COMMAND instead of argv.
+      if ((config as { commandTransport?: string }).commandTransport === "env") {
+        expect(argv).toEqual(config.args);
+        expect(options?.env?.PI_BASH_COMMAND).toEqual(expect.stringContaining("x"));
+        if (env) expect(options?.env).toMatchObject(env);
+      } else {
+        expect(argv).toEqual([...config.args, "x"]);
+        if (env) expect(options?.env).toBe(env);
+      }
+      if (!env) expect(options?.env?.[key]?.split(delimiter).filter((entry) => entry === bin)).toHaveLength(1);
       expect(options).toMatchObject({ detached: process.platform !== "win32", windowsHide: true, stdio: ["ignore", "pipe", "pipe"] });
       expect(getShellConfig).toHaveBeenLastCalledWith(realShellConfig().shell);
       h.exit(null, true, "SIGTERM");
