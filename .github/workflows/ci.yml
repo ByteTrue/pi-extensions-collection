@@ -4,6 +4,9 @@ on:
   push:
     branches: [main]
   pull_request:
+  # Weekly canary: a Pi release that no push or PR has exercised yet still gets a run.
+  schedule:
+    - cron: "0 6 * * 1"
 
 # Superseded runs on the same branch/PR are cancelled automatically.
 concurrency:
@@ -19,7 +22,8 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, windows-latest]
-        pi: [locked, "1.5.0", "1.7.0", "1.8.0"]
+        # `latest` is the canary: it goes red as soon as a Pi release breaks an extension.
+        pi: [locked, "1.5.0", "1.7.0", "1.8.0", latest]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v5
