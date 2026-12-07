@@ -237,7 +237,8 @@ describe("background execution", () => {
       const h = controlled();
       const result = createBackgroundBashOperations(h.killTree, realShellConfig().shell).exec("x", process.cwd(), { env, onData: () => {}, timeout: 2_147_483 });
       await h.started;
-      const options = vi.mocked(spawn).mock.calls.at(-1)?.[2];
+      const [, argv, options] = vi.mocked(spawn).mock.calls.at(-1)!;
+      expect(argv).toEqual([...realShellConfig().args, "x"]);
       if (env) expect(options?.env).toBe(env);
       else expect(options?.env?.[key]?.split(delimiter).filter((entry) => entry === bin)).toHaveLength(1);
       expect(options).toMatchObject({ detached: process.platform !== "win32", windowsHide: true, stdio: ["ignore", "pipe", "pipe"] });
@@ -341,5 +342,38 @@ describe("real local shell", () => {
     expect(writing).toBe(0);
     expect(totalA).toBe(1_048_576);
     expect(totalB).toBe(1_048_576);
+  });
+});
+
+describe("environment command transport", () => {
+  // Copied from Pi 1.8.0's WINDOWS_ENV_COMMAND_RUNNER (dist/utils/shell.js, not exported): on Windows Pi starts
+  // Bash with this runner instead of the command in argv, because Cygwin command lines truncate at ~8 KB. The command
+  // must arrive in PI_BASH_COMMAND or the runner exits 127.
+  const ENV_RUNNER = ': "${PI_BASH_COMMAND?pi: the command was not passed in PI_BASH_COMMAND}"; eval -- "unset PI_BASH_COMMAND; $PI_BASH_COMMAND"';
+  // The "env" transport is newer than the Pi release whose type declarations this workspace is checked against.
+  const envShell = (shell: string) => ({ shell, args: ["-c", ENV_RUNNER], commandTransport: "env" }) as unknown as ReturnType<typeof getShellConfig>;
+
+  it("runs a Background Task when the shell takes its command from the environment", async () => {
+    vi.mocked(getShellConfig).mockReturnValueOnce(envShell(realShellConfig().shell));
+    const chunks: Buffer[] = [];
+    const result = await createBackgroundBashOperations(killRealTree).exec("printf hello-from-bg; exit 0", process.cwd(), {
+      timeout: 5, onData: (chunk) => { chunks.push(chunk); },
+    });
+    expect(result).toEqual({ exitCode: 0 });
+    expect(Buffer.concat(chunks).toString()).toBe("hello-from-bg");
+  });
+
+  it("passes a Background Task's command only through the environment and keeps the caller's environment", async () => {
+    const h = controlled();
+    const shell = realShellConfig().shell;
+    vi.mocked(getShellConfig).mockReturnValueOnce(envShell(shell));
+    const result = h.ops.exec("printf hello-from-bg", process.cwd(), { env: { MARKER: "kept" }, onData: () => {} });
+    await h.started;
+    const [command, argv, options] = vi.mocked(spawn).mock.calls.at(-1)!;
+    expect(command).toBe(shell);
+    expect(argv).toEqual(["-c", ENV_RUNNER]);
+    expect(options?.env).toEqual({ MARKER: "kept", PI_BASH_COMMAND: expect.stringContaining("printf hello-from-bg") });
+    h.exit(0);
+    await expect(result).resolves.toEqual({ exitCode: 0 });
   });
 });

@@ -69,6 +69,11 @@ function readAvailable(pipe: Readable | null): Buffer | null {
   return chunks.length === 0 ? null : chunks.length === 1 ? chunks[0]! : Buffer.concat(chunks);
 }
 
+// Pi >= 1.8.0 on Windows starts Bash with a runner that evaluates the command from this environment variable
+// instead of argv, because Cygwin command lines truncate at ~8 KB. It mirrors Pi's SHELL_COMMAND_ENV_VAR, which the
+// older Pi releases this extension supports don't export.
+const SHELL_COMMAND_ENV_VAR = "PI_BASH_COMMAND";
+
 export function createBackgroundBashOperations(
   killProcessTree: (pid: number) => Promise<boolean>,
   shellPath?: string,
@@ -86,7 +91,9 @@ export function createBackgroundBashOperations(
       if (signal?.aborted) throw new Error("aborted");
 
       const { shell, args, commandTransport } = getShellConfig(shellPath);
-      if (commandTransport === "stdin") {
+      // Pi releases before 1.8.0 don't declare the "env" transport yet.
+      const transport = commandTransport as string | undefined;
+      if (transport === "stdin") {
         throw new Error("WSL-backed shells with stdin command transport are not supported");
       }
 
@@ -101,13 +108,15 @@ export function createBackgroundBashOperations(
           : { ...process.env, [pathKey]: currentPath ? `${binDir}${delimiter}${currentPath}` : binDir };
       }
 
+      // With the "env" transport the command travels in the environment and argv already ends in Pi's runner.
+      const viaEnvironment = transport === "env";
       return new Promise<{ exitCode: number | null }>((resolve, reject) => {
         let child: ChildProcess;
         try {
-          child = spawn(shell, [...args, command], {
+          child = spawn(shell, viaEnvironment ? args : [...args, command], {
             cwd,
             detached: process.platform !== "win32",
-            env: spawnEnv,
+            env: viaEnvironment ? { ...spawnEnv, [SHELL_COMMAND_ENV_VAR]: command } : spawnEnv,
             stdio: ["ignore", "pipe", "pipe"],
             windowsHide: true,
           });
