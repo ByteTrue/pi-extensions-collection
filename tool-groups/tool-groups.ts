@@ -28,7 +28,8 @@ export default function toolGroups(pi: ExtensionAPI) {
   let assistantIndex = -1;
 
   function syncGlobal() {
-    const expanded = sessionContext?.ui.getToolsExpanded() ?? false;
+    if (!sessionContext) return;
+    const expanded = sessionContext.ui.getToolsExpanded();
     if (expanded === globalExpanded) return;
     globalExpanded = expanded;
     for (const group of groups) group.open = expanded;
@@ -119,6 +120,12 @@ export default function toolGroups(pi: ExtensionAPI) {
     });
     ctx.ui.setWidget("tool-groups:acquire", undefined);
   });
+  // Tool rows can still render while the host replaces or tears down this runtime.
+  pi.on("session_shutdown", () => {
+    sessionContext = undefined;
+    tui = undefined;
+  });
+
   function recordToolResult(message: Extract<MessageStartEvent["message"], { role: "toolResult" }>) {
     outcomes.set(message.toolCallId, message.isError ? "failed" : "succeeded");
     const parent = membership.get(message.toolCallId)?.calls.find(call => call.id === message.toolCallId);
@@ -257,13 +264,14 @@ export default function toolGroups(pi: ExtensionAPI) {
     const original = next();
     if (!tui) return original;
     const ui = tui;
+    const imageWidthCells = pi.getSettings().terminal?.imageWidthCells;
     const rows = new WeakMap<object, { inner: ToolExecutionComponent; body: Component; context: ToolRenderContext }>();
     function row(context: ToolRenderContext) {
       syncGlobal();
       let row = rows.get(context.state);
       if (!row) {
         const inner = new ToolExecutionComponent(name, context.toolCallId, context.args,
-          { outputPad: context.outputPad, showImages: context.showImages, imageWidthCells: pi.getSettings().terminal?.imageWidthCells }, original, ui, context.cwd);
+          { outputPad: context.outputPad, showImages: context.showImages, imageWidthCells }, original, ui, context.cwd);
         let nativeHeight = 0;
         const body: Component = {
           render(width) {

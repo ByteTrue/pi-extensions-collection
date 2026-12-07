@@ -26,7 +26,8 @@ function harness(fullscreen = false, mode: "tui" | "rpc" = "tui") {
   const downstream: ToolRendererResolver = (name, next) => name === "downstream-only" ? { renderCall: () => new Text("downstream", 0, 0) } : next();
   let expanded = false;
   const widgets = new Map<string, unknown>();
-  const ctx = {
+  let stale = false;
+  const ctx = new Proxy({
     mode, hasUI: mode === "tui", cwd: process.cwd(),
     sessionManager: { buildContextEntries: () => session.buildContextEntries() },
     ui: {
@@ -46,20 +47,33 @@ function harness(fullscreen = false, mode: "tui" | "rpc" = "tui") {
         else widgets.delete(key);
       },
     },
-  } as unknown as ExtensionContext;
+  } as unknown as ExtensionContext, {
+    get(target, key, receiver) {
+      if (stale) throw new Error("This extension ctx is stale after session replacement or reload.");
+      return Reflect.get(target, key, receiver);
+    },
+  });
   toolGroups({
     on: (name: string, handler: (event: ExtensionEvent, ctx: ExtensionContext) => unknown) => handlers.set(name, handler),
     registerToolRenderer: (value: ToolRendererResolver) => { resolvers.push(value); },
     registerCommand: (name: string, value: { handler: (args: string, ctx: ExtensionContext) => Promise<void> }) => commands.set(name, value),
     registerShortcut: (key: string, value: { handler: (ctx: ExtensionContext) => unknown }) => shortcuts.set(key, value),
-    getSettings: () => ({ terminal: { imageWidthCells: 60 } }),
+    getSettings: () => {
+      if (stale) throw new Error("This extension pi is stale after session replacement or reload.");
+      return { terminal: { imageWidthCells: 60 } };
+    },
   } as unknown as ExtensionAPI);
   resolvers.push(downstream);
   const resolve = (name: string, base: () => ToolRenderers | undefined, index = 0): ToolRenderers | undefined =>
     index < resolvers.length ? resolvers[index]!(name, () => resolve(name, base, index + 1)) : base();
-  const emit = async (event: ExtensionEvent) => { await handlers.get(event.type)?.(event, ctx); };
+  const emit = async (event: ExtensionEvent) => {
+    await handlers.get(event.type)?.(event, ctx);
+    // Pi awaits shutdown cleanup before invalidating the old runtime.
+    if (event.type === "session_shutdown") stale = true;
+  };
   return {
     tui, ctx, emit, widgets, notices,
+    renderers: (name: string) => resolve(name, () => undefined),
     get session() { return session; },
     replaceSession: () => { session = SessionManager.inMemory(); },
     choose: (value: typeof selection) => { selection = value; },
@@ -83,6 +97,42 @@ function assistant(content: unknown[]) {
 const plain = (lines: readonly string[]) => lines.map(line => line.replace(/\x1b\[[0-9;]*m/g, "").trimEnd());
 
 describe("tool groups through the extension entry", () => {
+  it.each((["reload", "new", "resume", "fork", "quit"] as const).flatMap(reason =>
+    [false, true].map(expanded => ({ reason, expanded })),
+  ))("renders retained tool rows after $reason shutdown with expanded=$expanded", async ({ reason, expanded }) => {
+    const h = harness();
+    await h.start();
+    await h.emit({ type: "message_start", message: assistant([call("retained")]) });
+    const row = h.row("read", "retained");
+    expect(plain(row.render(100))).toEqual(["", "▸ read: 1 running"]);
+    h.ctx.ui.setToolsExpanded(expanded);
+    const beforeShutdown = plain(row.render(100));
+    expect(beforeShutdown[1]).toBe((expanded ? "▾" : "▸") + " read: 1 running");
+    await h.emit({ type: "session_shutdown", reason });
+    expect(() => h.ctx.ui).toThrow("This extension ctx is stale after session replacement or reload.");
+    expect(() => h.ctx.sessionManager).toThrow("This extension ctx is stale after session replacement or reload.");
+    expect(plain(row.render(100))).toEqual(beforeShutdown);
+    row.invalidate();
+    row.updateArgs({ path: "retained.ts" });
+    row.updateResult({ content: [{ type: "text", text: "retained output" }], isError: false });
+    const updated = plain(row.render(100)).join("\n");
+    if (expanded) expect(updated).toContain("retained output");
+    else expect(updated).toBe("\n▸ read: 1 running");
+    // A second cleanup must also be harmless.
+    await h.emit({ type: "session_shutdown", reason });
+    expect(() => row.render(100)).not.toThrow();
+  });
+
+  it("creates rows from retained renderers without calling a stale pi API", async () => {
+    const h = harness();
+    await h.start();
+    await h.emit({ type: "message_start", message: assistant([call("retained")]) });
+    const renderer = h.renderers("read");
+    await h.emit({ type: "session_shutdown", reason: "reload" });
+    const row = new ToolExecutionComponent("read", "retained", {}, {}, renderer, h.tui, process.cwd());
+    expect(plain(row.render(100))).toEqual(["", "▸ read: 1 running"]);
+  });
+
   it("replays only displayed compaction-aware history on resume", async () => {
     const h = harness();
     h.session.appendMessage(assistant([call("hidden", "bash")]));

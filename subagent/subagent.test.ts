@@ -727,16 +727,29 @@ You are an expert researcher. Read references carefully.
       }
     });
 
-    it("resolves pi cli when process.argv[1] is a .bin/pi symlink or rpc-entry.js", () => {
-      const { pkgRoot, cliPath } = makePiPackage(["release", "node_modules", "@earendil-works", "pi-coding-agent"]);
+    it("resolves pi cli when process.argv[1] is a .bin/pi symlink", (context) => {
+      const { cliPath } = makePiPackage(["release", "node_modules", "@earendil-works", "pi-coding-agent"]);
       const binDir = join(dir, "release", "node_modules", ".bin");
       mkdirSync(binDir, { recursive: true });
       const binLink = join(binDir, "pi");
-      symlinkSync(cliPath, binLink);
+      try {
+        symlinkSync(cliPath, binLink);
+      } catch (error) {
+        const code = (error as NodeJS.ErrnoException).code;
+        if (process.platform === "win32" && ["EPERM", "EACCES", "ENOSYS", "ENOTSUP"].includes(code ?? "")) {
+          context.skip(`Windows cannot create file symlinks (${code}); enable Developer Mode or grant symlink privileges`);
+          return;
+        }
+        throw error;
+      }
 
       process.argv[1] = binLink;
       expect(resolvePiCli()).toEqual({ command: process.execPath, args: [cliPath] });
 
+    });
+
+    it("resolves pi cli when process.argv[1] is rpc-entry.js", () => {
+      const { pkgRoot, cliPath } = makePiPackage(["release", "node_modules", "@earendil-works", "pi-coding-agent"]);
       const rpcEntry = join(pkgRoot, "dist", "bundle", "rpc-entry.js");
       writeFileSync(rpcEntry, "");
       process.argv[1] = rpcEntry;
