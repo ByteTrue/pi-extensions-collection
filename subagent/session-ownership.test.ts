@@ -67,7 +67,7 @@ describe("child session ownership", () => {
     }
   });
 
-  it("the tool resumes its own child by the verified path and rejects a different parent", async () => {
+  it("a continuation resumes its own child by the verified path and rejects a different parent", async () => {
     const { dir, agentDir } = fixture();
     const fake = join(dir, "fake.cjs");
     const log = join(dir, "argv.json");
@@ -101,7 +101,7 @@ describe("child session ownership", () => {
       const input = { agent: "explore", description: "Ownership fixture", task: "Read" };
       const initial = await execute("new", input, undefined, undefined, ctx);
       await subagentManager.get(initial.details.id)?.done;
-      const resume = { ...input, resume: initial.details.sessionId };
+      const resume = { ...input, continueSession: initial.details.sessionId };
       await expect(execute("foreign", resume, undefined, undefined, { ...ctx, sessionManager: { getSessionId: () => "foreign" } })).rejects.toThrow(/another parent/);
       const resumed = await execute("resume", resume, undefined, undefined, ctx);
       await subagentManager.get(resumed.details.id)?.done;

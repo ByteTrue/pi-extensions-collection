@@ -71,7 +71,7 @@ Delegate ONE task to an isolated child agent session. The call always returns at
 | `description` | `string` | **Yes** | Short 3-5 word label. Titles the child session and the completion notice. |
 | `tools` | `string[]` | No | Optional active tool selection. `[]` starts the child with `--no-tools`; omit to use role/default tools. |
 | `cwd` | `string` | No | Optional working directory, resolved relative to the parent session workspace. |
-| `resume` | `string` | No | Deprecated: send a Continuation Message with `subagent_steer` instead. Resume a previous stopped child by its `sub_` session id, from the original parent session and child `cwd`. |
+
 | `timeoutMs` | `number` | No | Optional wall-clock budget in ms (no default; role document or this call). |
 | `maxTurns` | `number` | No | Optional turn budget (no default; role document or this call). |
 | `stallTimeoutMs` | `number` | No | Stall watchdog window in ms (default 600000 = 10 minutes of silence; `0` disables it). |

@@ -308,7 +308,7 @@ describe("subagent unit tests", () => {
     const normal = resolveRunCfg({ timeoutMs: 1234 }, explore);
     expect(normal.timeoutMs).toBe(1234);
   });
-  it("names only new child sessions, not resumed ones", () => {
+  it("names only new child sessions, not continued ones", () => {
     const explore = resolveAgentRole(process.cwd(), "explore");
     const fresh = resolveRunCfg(
       { agent: "explore", description: "fresh child" },
@@ -316,7 +316,7 @@ describe("subagent unit tests", () => {
     );
     expect(fresh.name).toBe("fresh child");
     const resumed = resolveRunCfg(
-      { agent: "explore", description: "resumed child", resume: "sub_123" },
+      { agent: "explore", description: "continued child", continueSession: "sub_123" },
       explore,
     );
     expect(resumed.name).toBeUndefined();
@@ -1381,7 +1381,7 @@ describe("subagent launch details session pointer (issue 115, fake pi cli)", () 
     }
   });
 
-  it("keeps the resume session id untouched in the launch details", async () => {
+  it("keeps the continued session id untouched in the launch details", async () => {
     const dir = mkdtempSync(join(tmpdir(), "subagent-launch-resume-"));
     const fake = join(dir, "fake-pi.cjs");
     writeFileSync(
@@ -1411,12 +1411,12 @@ describe("subagent launch details session pointer (issue 115, fake pi cli)", () 
       writeFileSync(join(sessionDir, "test_sub_resume_1.jsonl"), "{}\n");
       const result = await execute(
         "call_ptr2",
-        { task: "resume check", agent: "explore", description: "resume check", resume: "sub_resume_1", cwd: dir },
+        { task: "resume check", agent: "explore", description: "resume check", continueSession: "sub_resume_1", cwd: dir },
         undefined,
         undefined,
         { sessionManager: { getSessionId: () => "sess-ptr" } },
       );
-      // resume wins: no injected id, and the advertised sessionId IS the resume value.
+      // the continued session wins: no injected id, and the advertised sessionId IS the continued value.
       expect(result.details?.sessionId).toBe("sub_resume_1");
       await subagentManager.get(String(result.details?.id))?.done;
     } finally {
@@ -1677,13 +1677,13 @@ describe("completion notice shape (D3/D10/D13)", () => {
   });
 });
 
-it("normalizeTask rejects resume + id together (issue 115 follow-up)", () => {
+it("normalizeTask rejects continueSession + id together (issue 115 follow-up)", () => {
   expect(() =>
-    normalizeTask({ task: "x", agent: "explore", description: "x", resume: "sub_1", id: "sub_2" }),
-  ).toThrow(/either 'resume' or 'id', not both/);
+    normalizeTask({ task: "x", agent: "explore", description: "x", continueSession: "sub_1", id: "sub_2" }),
+  ).toThrow(/either 'continueSession' or 'id', not both/);
   // Each alone stays fine.
   expect(
-    normalizeTask({ task: "x", agent: "explore", description: "x", resume: "sub_1" }).resume,
+    normalizeTask({ task: "x", agent: "explore", description: "x", continueSession: "sub_1" }).continueSession,
   ).toBe("sub_1");
   expect(
     normalizeTask({ task: "x", agent: "explore", description: "x", id: "sub_2" }).id,

@@ -8,6 +8,7 @@ import {
   buildPiArgs,
   normalizeTask,
   SubagentTaskManager,
+  type SubagentInput,
   type SubagentTaskRecord,
 } from "./subagent.js";
 
@@ -161,11 +162,18 @@ describe("session shutdown reporting", () => {
   });
 });
 
-describe("resume/id validation (BYTE-6 #18)", () => {
-  it("rejects resume values that are not session-id shaped", () => {
-    expect(() => normalizeTask({ task: "x", agent: "explore", description: "x", resume: "bad id with spaces" })).toThrow(/resume/i);
-    expect(() => normalizeTask({ task: "x", agent: "explore", description: "x", resume: "a".repeat(200) })).toThrow(/resume/i);
-    expect(() => normalizeTask({ task: "x", agent: "explore", description: "x", resume: "../../etc/passwd" })).toThrow(/resume/i);
+describe("continuation session validation (BYTE-6 #18)", () => {
+  it("rejects a model-supplied resume argument: continuing is a Continuation Message", () => {
+    const modelInput = { task: "x", agent: "explore", description: "x", resume: "sub_abc12345" } as unknown as SubagentInput;
+    expect(() => normalizeTask(modelInput)).toThrow(
+      /"resume" is not a parameter.*subagent_steer/,
+    );
+  });
+
+  it("rejects continuation sessions that are not session-id shaped", () => {
+    expect(() => normalizeTask({ task: "x", agent: "explore", description: "x", continueSession: "bad id with spaces" })).toThrow(/continueSession/i);
+    expect(() => normalizeTask({ task: "x", agent: "explore", description: "x", continueSession: "a".repeat(200) })).toThrow(/continueSession/i);
+    expect(() => normalizeTask({ task: "x", agent: "explore", description: "x", continueSession: "../../etc/passwd" })).toThrow(/continueSession/i);
   });
 
   it("rejects id values that are not session-id shaped", () => {
@@ -173,16 +181,16 @@ describe("resume/id validation (BYTE-6 #18)", () => {
     expect(() => normalizeTask({ task: "x", agent: "explore", description: "x", id: "x".repeat(200) })).toThrow(/\bid\b/i);
   });
 
-  it("keeps accepting well-formed ids and resumes", () => {
+  it("keeps accepting well-formed ids and continuation sessions", () => {
     expect(
       normalizeTask({ task: "x", agent: "explore", description: "x", id: "abc12345-6789-4abc-9def-0123456789ab" }).id,
     ).toBe("abc12345-6789-4abc-9def-0123456789ab");
-    expect(normalizeTask({ task: "x", agent: "explore", description: "x", resume: "sub_abc12345" }).resume).toBe(
+    expect(normalizeTask({ task: "x", agent: "explore", description: "x", continueSession: "sub_abc12345" }).continueSession).toBe(
       "sub_abc12345",
     );
-    // D11: only sessions this extension created may be resumed.
+    // D11: only sessions this extension created may be continued.
     expect(() =>
-      normalizeTask({ task: "x", agent: "explore", description: "x", resume: "abc12345" }),
+      normalizeTask({ task: "x", agent: "explore", description: "x", continueSession: "abc12345" }),
     ).toThrow(/only subagent sessions/);
   });
 

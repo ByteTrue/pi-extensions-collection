@@ -246,7 +246,8 @@ export interface SubagentInput {
   agent?: string;
   tools?: string[];
   cwd?: string;
-  resume?: string;
+  /** Internal: the settled child session a Continuation Message continues. Not a tool parameter. */
+  continueSession?: string;
   id?: string;
   timeoutMs?: number;
   maxTurns?: number;
@@ -261,7 +262,8 @@ export interface SubagentTaskItem {
   agent: string;
   tools?: string[];
   cwd?: string;
-  resume?: string;
+  /** Internal: the settled child session a Continuation Message continues. Not a tool parameter. */
+  continueSession?: string;
   id?: string;
   timeoutMs?: number;
   maxTurns?: number;
@@ -947,7 +949,7 @@ export function resolveRunCfg(
       ? ["codemode", ...rawTools]
       : rawTools;
   const cwd = item.cwd ? resolve(item.cwd) : undefined;
-  const resumeSession = str(item.resume);
+  const resumeSession = str(item.continueSession);
   const sessionId = item.id ? str(item.id) : undefined;
   const maxTurns = parsePositiveInt(item.maxTurns) ?? parsePositiveInt(agentCfg.maxTurns);
   const rawTimeoutMs = parsePositiveInt(item.timeoutMs) ?? parsePositiveInt(agentCfg.timeoutMs);
@@ -961,7 +963,7 @@ export function resolveRunCfg(
     thinking,
     tools,
     cwd,
-    name: item.resume ? undefined : item.description,
+    name: item.continueSession ? undefined : item.description,
     sessionId: sessionId || undefined,
     resumeSession: resumeSession || undefined,
     timeoutMs,
@@ -1917,7 +1919,7 @@ export function acquireSubagentSession(
   parentSessionId: string,
   resume: boolean,
 ): { release: () => void; sessionFile?: string } {
-  assertSessionIdShape(sessionId, resume ? "resume" : "id");
+  assertSessionIdShape(sessionId, resume ? "continueSession" : "id");
   const dir = join(agentDir, "subagent-sessions");
   if (!ensureSubagentOrphanDir(dir)) throw new Error("Cannot create private subagent session state: " + dir);
   const ownerPath = join(dir, sessionId + ".json");
@@ -1964,14 +1966,14 @@ export function acquireSubagentSession(
 // ── Normalization Helper ──────────────────────────────────────────────
 // Session ids reach the child's argv (--session/--session-id), so anything
 // beyond letters/digits/-/_ would be argv injection or a silently broken
-// resume (audit BYTE-4 #18). Agents get a sanitizer; resume/id get this gate.
+// continuation (audit BYTE-4 #18). Agents get a sanitizer; continueSession/id get this gate.
 const SESSION_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/;
 
-function assertSessionIdShape(value: string, field: "resume" | "id"): void {
+function assertSessionIdShape(value: string, field: "continueSession" | "id"): void {
   if (!SESSION_ID_PATTERN.test(value)) {
     throw new Error(
-      field === "resume"
-        ? 'Invalid "resume": expected a session id or partial UUID (letters, digits, - or _; max 128 chars).'
+      field === "continueSession"
+        ? 'Invalid "continueSession": expected a session id or partial UUID (letters, digits, - or _; max 128 chars).'
         : 'Invalid "id": expected letters, digits, - or _ (max 128 chars).',
     );
   }
@@ -1994,21 +1996,26 @@ export function normalizeTask(input: SubagentInput): SubagentTaskItem {
     throw new Error(
       "'description' is required: pass a short 3-5 word label for the task.",
     );
-  const resume = input.resume !== undefined ? (str(input.resume) ?? "") : "";
-  if (resume) {
-    assertSessionIdShape(resume, "resume");
+  if ("resume" in input) {
+    throw new Error(
+      '"resume" is not a parameter of this tool: to continue a settled task, send a Continuation Message with subagent_steer({ id, message }).',
+    );
+  }
+  const continueSession = input.continueSession !== undefined ? (str(input.continueSession) ?? "") : "";
+  if (continueSession) {
+    assertSessionIdShape(continueSession, "continueSession");
     // The entry also verifies parent ownership and holds a cross-process lock.
-    if (!resume.startsWith("sub_"))
+    if (!continueSession.startsWith("sub_"))
       throw new Error(
-        'Invalid "resume": only subagent sessions (id starting with "sub_") can be resumed.',
+        'Invalid "continueSession": only subagent sessions (id starting with "sub_") can be continued.',
       );
   }
   const id = input.id !== undefined ? (str(input.id) ?? "") : "";
   if (id) assertSessionIdShape(id, "id");
   // Both name the child session; with different values the resolved session would
   // depend on an invisible precedence rule, so make the caller pick one.
-  if (resume && id) {
-    throw new Error("Pass either 'resume' or 'id', not both.");
+  if (continueSession && id) {
+    throw new Error("Pass either 'continueSession' or 'id', not both.");
   }
   return {
     task,
@@ -2016,7 +2023,7 @@ export function normalizeTask(input: SubagentInput): SubagentTaskItem {
     agent,
     tools: input.tools,
     cwd: input.cwd,
-    resume: resume || undefined,
+    continueSession: continueSession || undefined,
     id: id || undefined,
     timeoutMs:
       typeof input.timeoutMs === "number" && input.timeoutMs > 0
@@ -2531,7 +2538,7 @@ export async function runSubagent(
   try {
     const role = item.agent ?? "subagent";
     const sessionId =
-      item.resume || item.id || `sub_${randomBytes(6).toString("hex")}`;
+      item.continueSession || item.id || `sub_${randomBytes(6).toString("hex")}`;
     const agentCfg = resolveAgentRole(cwd, item.agent, projectTrusted);
     const runCfg = resolveRunCfg(
       { ...item, id: sessionId },
@@ -2550,7 +2557,7 @@ export async function runSubagent(
 
     // opencode marks a fresh child as spawned by another session; a resumed
     // session already knows the relationship from its own history.
-    const prompt = item.resume
+    const prompt = item.continueSession
       ? buildSubagentPrompt(item.task, agentCfg)
       : ["You are a subagent spawned by another session.", buildSubagentPrompt(item.task, agentCfg)].join("\n\n");
     const result = await runPi(cwd, prompt, runCfg, run, emit, signal, onControl);
@@ -2882,11 +2889,7 @@ export default function subagentExtension(pi: {
           type: "string",
           description: "Optional working directory, resolved relative to the parent session workspace.",
         },
-        resume: {
-          type: "string",
-          description:
-            "Deprecated: to continue a stopped child, send a Continuation Message with subagent_steer instead (it resumes the same child session in a new run). Optional session id (starts with 'sub_') of a stopped child created by this parent session. Ownership and the original cwd are checked; concurrent use is rejected.",
-        },
+
         timeoutMs: {
           type: "number",
           description:
@@ -2932,8 +2935,8 @@ export default function subagentExtension(pi: {
       const item = normalizeTask(cleanInput);
       resolveAgentRole(cwd, item.agent, projectTrusted);
 
-      const childSessionId = item.resume || item.id || `sub_${randomBytes(6).toString("hex")}`;
-      const runInput: SubagentInput = item.resume
+      const childSessionId = item.continueSession || item.id || `sub_${randomBytes(6).toString("hex")}`;
+      const runInput: SubagentInput = item.continueSession
         ? cleanInput
         : { ...cleanInput, id: childSessionId };
       const launchCwd = item.cwd ? resolve(cwd, item.cwd) : cwd;
@@ -2942,10 +2945,10 @@ export default function subagentExtension(pi: {
       const taskId = `sub_${randomBytes(6).toString("hex")}`;
       const sessionId =
         ctx?.sessionManager?.getSessionId?.() ?? currentSessionId ?? "default";
-      if (item.resume && !ctx?.sessionManager?.getSessionId?.() && !currentSessionId) {
+      if (item.continueSession && !ctx?.sessionManager?.getSessionId?.() && !currentSessionId) {
         throw new Error("Cannot verify resume ownership without a parent session id.");
       }
-      const lease = acquireSubagentSession(launchCwd, resolveChildAgentDir(launchCwd), childSessionId, sessionId, Boolean(item.resume));
+      const lease = acquireSubagentSession(launchCwd, resolveChildAgentDir(launchCwd), childSessionId, sessionId, Boolean(item.continueSession));
       const controller = new AbortController();
 
       const record: SubagentTaskRecord = {
@@ -3061,7 +3064,7 @@ export default function subagentExtension(pi: {
         task: message,
         description: `Continue ${task.description}`,
         cwd: task.cwd,
-        resume: task.sessionId,
+        continueSession: task.sessionId,
         maxTurns: task.budget?.maxTurns,
         timeoutMs: task.budget?.timeoutMs,
         stallTimeoutMs: task.budget?.stallTimeoutMs,

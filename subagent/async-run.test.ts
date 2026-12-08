@@ -5,10 +5,9 @@ import { basename, join, resolve } from "node:path";
 import { expect, it, vi } from "vitest";
 import register, { acquireSubagentSession, subagentManager } from "./subagent.js";
 
-it.each(["normal", "shutdown", "stop-on-shutdown", "resume"])("publishes a live pointer and replayable completion (%s)", async (mode) => {
+it.each(["normal", "shutdown", "stop-on-shutdown"])("publishes a live pointer and replayable completion (%s)", async (mode) => {
   const stopping = mode === "stop-on-shutdown";
   const shutdown = mode === "shutdown" || stopping;
-  const resume = mode === "resume" ? "sub_resume_fixture" : undefined;
   const dir = mkdtempSync(join(tmpdir(), "subagent-async-run-"));
   const released = join(dir, "release");
   const sessionDir = join(dir, "sessions", "--" + resolve(dir).replace(/^[/\\]/, "").replace(/[/\\:]/g, "-") + "--");
@@ -30,10 +29,6 @@ it.each(["normal", "shutdown", "stop-on-shutdown", "resume"])("publishes a live 
   const ctx = { sessionManager: { getSessionId: () => session } };
   let asyncDir: string | undefined;
   try {
-    if (resume) {
-      acquireSubagentSession(dir, dir, resume, session, false).release();
-      writeFileSync(join(sessionDir, `test_${resume}.jsonl`), "{}\n");
-    }
     register({
       registerTool: (tool) => tools.set(String(tool.name), tool),
       on: (event, handler) => handlers.set(event, handler as never),
@@ -41,7 +36,7 @@ it.each(["normal", "shutdown", "stop-on-shutdown", "resume"])("publishes a live 
     });
     await handlers.get("session_start")?.({}, ctx);
     const { execute } = tools.get("subagent") as { execute: (...args: unknown[]) => Promise<{ details: { id: string; sessionId: string; asyncDir: string } }> };
-    const { details } = await execute("call-async-run", { agent: "explore", task: "Read", description: "Read the fixture", cwd: dir, resume }, undefined, undefined, ctx);
+    const { details } = await execute("call-async-run", { agent: "explore", task: "Read", description: "Read the fixture", cwd: dir }, undefined, undefined, ctx);
     asyncDir = details.asyncDir;
     expect(details).toMatchObject({ mode: "single", status: "running", asyncId: details.id, results: [] });
     expect(basename(asyncDir)).toMatch(/^run-\d+-[A-Za-z0-9]{6}$/);
@@ -54,7 +49,6 @@ it.each(["normal", "shutdown", "stop-on-shutdown", "resume"])("publishes a live 
       pointer = snapshot.steps[0].sessionFile;
       expect(readFileSync(pointer, "utf8")).toBe("{}\n");
     }, { timeout: 3000 });
-    if (resume) expect(details.sessionId).toBe(resume);
     expect(pointer).toBe(file);
     if (shutdown) await handlers.get("agent_start")?.({}, ctx);
     if (!stopping) {
