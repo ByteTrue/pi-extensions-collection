@@ -11,6 +11,16 @@ Installed releases live at `~/.pi/agent/install/releases/<version>/node_modules/
 
 List matching files before reading them: `grep -rl <pattern> <dist>`. A `grep -rn <pattern> <dist> | head` returns whole bundle lines, because `dist/bundle/chunks/*.js` hold hundreds of kilobytes on one line. Add `--exclude-dir=bundle --exclude-dir=bun` when you need the matching lines.
 
+## Fetch a host-ecosystem repo at a ref
+
+Reach for this when a change touches what an RPC host reads — a run directory's `status.json`, the `subagent-notify` custom message, or their notice header lines — and the contract must be checked against pi-subagents, PASEO or BySpace as they are at a release. Their installed CLIs are compiled binaries, so read source at the ref on GitHub:
+
+- File at a tag or commit: `https://raw.githubusercontent.com/<org>/<repo>/refs/tags/<tag>/<path>`; a branch needs `refs/heads/<branch>` (a bare branch name after the last `/` returns 404).
+- Directory listing: `curl -s 'https://api.github.com/repos/<org>/<repo>/contents/<path>?ref=<tag>'`; add `-H 'Accept: application/vnd.github.raw'` to get the file body instead of JSON.
+- Quote the ref (tag or commit SHA) in notes and reviews; these repos move within days.
+
+On Windows, Git Bash's `/tmp` and Node's `C:\tmp` are different directories: pipe `curl` into `node` instead of writing a file from one and reading it from the other.
+
 ## Session replacement and retained renderers
 
 Pi 1.8.0 awaits `session_shutdown` before invalidating the old extension runtime on reload, new session, resume, fork, and quit. Replacement loads a new extension instance. Captured old `ctx` and session-bound `pi` APIs then throw when accessed; optional chaining only checks whether an object exists.
