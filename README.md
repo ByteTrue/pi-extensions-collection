@@ -20,8 +20,9 @@ the dev dependencies CI uses. Nothing is published to npm.
 
 ## Install
 
-Requires Pi **1.5.0 or newer**. CI checks the locked host plus Pi 1.5.0, 1.7.0, and 1.8.0 on
-Windows and Ubuntu, including real extension loading before types and tests.
+Tracks the current Pi release. CI installs `@earendil-works/pi-coding-agent@latest` and
+`@earendil-works/pi-tui@latest` on Windows and Ubuntu, including real extension loading
+before types and tests.
 
 ```bash
 pi install git:github.com/ByteTrue/pi-extensions-collection
