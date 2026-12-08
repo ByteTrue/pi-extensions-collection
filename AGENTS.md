@@ -1,6 +1,6 @@
 # AGENTS.md
 
-pi-extensions-collection: Pi coding-agent extensions installed as one git package. Each extension is an npm workspace (`ask-user`, `background-terminal`, `bash-timeout`, `goal`, `subagent`, `tool-groups`) with shared code in `shared/`. No build step, no npm publishing.
+pi-extensions-collection: Pi coding-agent extensions installed as one git package. Each extension is an npm workspace (`ask-user`, `background-terminal`, `bash-timeout`, `goal`, `subagent`) with shared code in `shared/`. No build step, no npm publishing.
 
 ## Commands
 
@@ -8,7 +8,7 @@ pi-extensions-collection: Pi coding-agent extensions installed as one git packag
 - `npm run typecheck` — TypeScript across all workspaces
 - `npm run hooks` — once per clone: commits then run `.githooks/pre-commit` (root node tests + typecheck); CI runs the full matrix
 - Cross-repo RPC contract test (when modifying `background-terminal` or `subagent` host-facing events/commands): run `npm run test:byspace` (requires the sibling `../byspace` checkout; environment overrides are supported)
-- `node scripts/with-pi.mjs <version> -- <command>` — run a command against another Pi release, then restore the locked install. Reading Pi's source, checking behaviour that differs between Pi releases, or fetching an RPC host's repo (pi-subagents, PASEO, BySpace) at a release ref: see `docs/agents/host-api.md`.
+- Pi host API — reading its source, checking its behaviour, writing a `ctx.ui.custom` dialog, or fetching an RPC host's repo (pi-subagents, PASEO, BySpace) at a release ref: see `docs/agents/host-api.md`.
 
 ## Agent skills
 

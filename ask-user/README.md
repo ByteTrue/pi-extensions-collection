@@ -27,12 +27,15 @@ Registers one tool:
   - **Single-select (`options` without `multiple: true`)**: rendered through
     Pi's built-in `ctx.ui.select` dialog with an always-appended
     **"Other (type your answer)"** row.
-  - **Multi-select (`multiple: true`)**: a loop of `ctx.ui.select` dialogs
-    re-rendered as a checklist — Enter activates the highlighted row (toggle
-    `[✓]` / `[ ]`, or open **"Other (type your answer)"** and merge it as
-    `[✓] Other: …`), and submission is the explicit **"✓ Done (N selected)"**
-    row (0 selected submits `Unanswered`). Enter never submits a half-built
-    selection on its own: one key does one job, in every dialog.
+  - **Multi-select (`multiple: true`)**: a checklist — Enter activates the
+    highlighted row (toggle `[✓]` / `[ ]`, or open **"Other (type your
+    answer)"** and merge it as `[✓] Other: …`), and submission is the explicit
+    **"✓ Done (N selected)"** row (0 selected submits `Unanswered`). Enter
+    never submits a half-built selection on its own: one key does one job, in
+    every dialog. In the TUI the whole checklist is one `ctx.ui.custom`
+    component, so a toggle repaints in place and the highlight stays on the row
+    you just toggled; modes without custom UI (RPC) re-render it as a loop of
+    `ctx.ui.select` dialogs.
   - **Back-navigation (`questions.length > 1`)**: questions 2..N include a
     **"← Back to previous question"** row so you can return to an earlier
     question and revise its answer. Picks and custom Other text are preserved,
@@ -54,9 +57,10 @@ Registers one tool:
   - **No dialog-capable UI (print/JSON mode)**: explicit error — the tool never
     guesses an answer.
 
-No runtime imports and no config. Every dialog is a Pi built-in
-(`ctx.ui.select` / `editor` / `input`) with the same arrow-keys + Enter
-semantics, in TUI and RPC alike. No custom component, no overlay, no timeout.
+One runtime import: pi-tui's `SelectList` / `Text`, used only by the TUI
+multi-select checklist. Every other dialog is a Pi built-in (`ctx.ui.select` /
+`editor` / `input`) with the same arrow-keys + Enter semantics, in TUI and
+RPC alike. No overlay, no timeout, no config.
 
 ### Every dialog runs with the working spinner hidden
 
@@ -132,14 +136,16 @@ The repo previously carried a fuller `@bytetrue/pi-ask-user` package and
 removed it for the minimal-tool principle (issues 043/047). This single-file
 form is the re-scoped version: the user re-judged the daily-interaction pain
 (question format drift, typed answers) as worth one small tool, and asked for
-the lightest possible shape — built-in dialogs, plain JSON schema, zero runtime
-imports.
+the lightest possible shape — built-in dialogs, plain JSON schema, and no
+runtime imports beyond the pi-tui components the TUI checklist needs to hold
+its highlight.
 
 ## Tests
 
 `npm --workspace ask-user test` covers registration, single-select option
-composition, the multi-select checklist loop (toggle row by row, submit from
-`✓ Done`), custom
+composition, the multi-select checklist (toggle in place with the highlight
+retained, submit from `✓ Done`, Esc dismissal, the selector loop kept for
+modes without custom UI), custom
 `Other` merging, cancellation recovery, and preservation across back-navigation, option identity and
 generated-row collision checks before UI, the required-`options` rule,
 rejection of the legacy single-question shape, partial answers on dismiss,

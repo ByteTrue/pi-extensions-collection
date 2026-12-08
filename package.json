@@ -9,8 +9,7 @@
     "background-terminal",
     "bash-timeout",
     "goal",
-    "subagent",
-    "tool-groups"
+    "subagent"
   ],
   "pi": {
     "extensions": [
@@ -18,8 +17,7 @@
       "./background-terminal/background-terminal.ts",
       "./bash-timeout/bash-timeout.ts",
       "./goal/goal.ts",
-      "./subagent/subagent.ts",
-      "./tool-groups/tool-groups.ts"
+      "./subagent/subagent.ts"
     ]
   },
   "scripts": {
@@ -29,6 +27,6 @@
     "hooks": "node scripts/install-hooks.mjs"
   },
   "peerDependencies": {
-    "@earendil-works/pi-coding-agent": ">=1.5.0"
+    "@earendil-works/pi-coding-agent": "*"
   }
 }

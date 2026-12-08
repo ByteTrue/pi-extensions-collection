@@ -9,9 +9,6 @@ import { fileURLToPath } from "node:url";
 const root = fileURLToPath(new URL("..", import.meta.url));
 const manifest = JSON.parse(readFileSync(join(root, "package.json"), "utf8"));
 const version = JSON.parse(readFileSync(join(root, "node_modules/@earendil-works/pi-coding-agent/package.json"), "utf8")).version;
-const expectedVersion = process.env.EXPECTED_PI_VERSION;
-// "latest" is a floating dist-tag: report the version npm resolved instead of pinning it.
-if (expectedVersion && expectedVersion !== "locked" && expectedVersion !== "latest") assert.equal(version, expectedVersion);
 
 const scratch = mkdtempSync(join(tmpdir(), "pi-compat-"));
 process.env.PI_CODING_AGENT_DIR = join(scratch, "agent");
@@ -30,7 +27,7 @@ try {
   ]);
   assert.deepEqual(
     extensions.flatMap((extension) => [...extension.commands.keys()]).sort(),
-    ["background", "goal", "subagent", "subagent-config", "tool-groups"],
+    ["background", "goal", "subagent", "subagent-config"],
   );
   console.log(`${version}: loaded ${extensions.length} extensions`);
 } finally {

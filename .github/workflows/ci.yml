@@ -4,7 +4,7 @@ on:
   push:
     branches: [main]
   pull_request:
-  # Weekly canary: a Pi release that no push or PR has exercised yet still gets a run.
+  # Weekly canary: the newest Pi release still gets a run in a week with no push or PR.
   schedule:
     - cron: "0 6 * * 1"
 
@@ -22,8 +22,6 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, windows-latest]
-        # `latest` is the canary: it goes red as soon as a Pi release breaks an extension.
-        pi: [locked, "1.5.0", "1.7.0", "1.8.0", latest]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v5
@@ -39,12 +37,9 @@ jobs:
       # Distribution gate: every extension directory has an entry in the root pi manifest.
       - run: node scripts/check-manifest.mjs
       - run: npm ci
-      # Exercise the peer floor even after the lockfile moves to a newer Pi.
-      - if: matrix.pi != 'locked'
-        run: npm install --no-save --package-lock=false @earendil-works/pi-coding-agent@${{ matrix.pi }} @earendil-works/pi-tui@${{ matrix.pi }}
+      # Always run against the newest Pi release, whatever the lockfile resolved.
+      - run: npm install --no-save --package-lock=false @earendil-works/pi-coding-agent@latest @earendil-works/pi-tui@latest
       - name: Load the git package through Pi
-        env:
-          EXPECTED_PI_VERSION: ${{ matrix.pi }}
         run: node scripts/check-loaded-extensions.mjs
       # Type-check any workspace that defines a `typecheck` script.
       - run: npm run typecheck --workspaces --if-present

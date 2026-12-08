@@ -1,8 +1,8 @@
 # Host API
 
-The Pi release an extension runs against is not the one this repo is tested against. `package-lock.json` pins the peer floor (`@earendil-works/pi-coding-agent` 1.5.0), so a local `npm run typecheck` or `npm test` checks the oldest supported Pi while users install newer releases. CI installs each version in the matrix, plus the floating `latest` tag, and runs both there (`.github/workflows/ci.yml`); `scripts/check-loaded-extensions.mjs` gates the loaded version and accepts `latest`.
+Extensions target the current Pi release. CI installs `@earendil-works/pi-coding-agent@latest` and `@earendil-works/pi-tui@latest` on every run, whatever `package-lock.json` resolved (`.github/workflows/ci.yml`). Run `npm update @earendil-works/pi-coding-agent @earendil-works/pi-tui` after a Pi release to move the lockfile forward; plain `npm install` keeps the locked version.
 
-## Read the host source of a release
+## Read the host source
 
 Installed releases live at `~/.pi/agent/install/releases/<version>/node_modules/@earendil-works/pi-coding-agent/dist`:
 
@@ -21,14 +21,21 @@ Reach for this when a change touches what an RPC host reads — a run directory'
 
 On Windows, Git Bash's `/tmp` and Node's `C:\tmp` are different directories: pipe `curl` into `node` instead of writing a file from one and reading it from the other.
 
-## Session replacement and retained renderers
+## Custom TUI dialogs
 
-Pi 1.8.0 awaits `session_shutdown` before invalidating the old extension runtime on reload, new session, resume, fork, and quit. Replacement loads a new extension instance. Captured old `ctx` and session-bound `pi` APIs then throw when accessed; optional chaining only checks whether an object exists.
+`ctx.ui.custom(factory, options)` is the only stateful dialog surface. The host builds a fresh `ctx.ui.select` selector per call and always starts it on the first row, so a dialog whose highlight or state has to survive a repaint owns a component instead. Modes other than `tui` have no custom UI; keep a `ctx.ui.select` path for them.
 
-Tool row components can remain in the TUI between invalidation and rebuilding the chat. Their `render()` methods can still run during that interval, outside the catch around invoking `renderCall` and `renderResult`. Clear session-bound references during shutdown, preserve the plain display state retained rows need, and capture settings while the runtime is active. Use a fresh context for replacement-session work (`withSession` for command-driven replacement).
+- `factory(tui, theme, keybindings, done)` returns a `Component` (`render(width)`, `handleInput?(data)`, `invalidate()`). `done(result)` settles the call idempotently, disposes the component, and hides an overlay.
+- Pass `options.blocked` (`{ kind: "question", message: <first title line> }`) for a dialog that waits on the user. The host's built-in selector reports it; a custom component stays silent without it.
+- Mouse events are relative to the component that receives them, and pi-tui re-bases a child's `y` per rendered line, so forwarding `handleMouse` from a wrapper with a header hits the wrong row. The host's own selector is keyboard-only.
+- Paint with the injected `theme`. pi-coding-agent's theme helpers (`getSelectListTheme()`) read a module-level singleton that a second copy of the package never initialises.
+- `SelectList` renders one truncated line per item and has no multi-select: keep the selection state in the extension, rebuild the list on change, and call `setSelectedIndex` to hold the highlight.
+- `render(width)` gets a width and never a height. In an overlay, content taller than `maxHeight` is truncated at the bottom, so slice and scroll inside the component.
 
-For lifecycle tests, make the harness invalidate context access after awaiting shutdown handlers. Exercise retained component redraws, invalidation, and retained renderers with fresh render state; verify both collapsed and expanded output. The tool-groups harness models this ordering and guards context getters and `pi.getSettings()`.
+## Session replacement
 
-## Run the suite against another release
+Pi awaits `session_shutdown` before invalidating the old extension runtime on reload, new session, resume, fork, and quit. Replacement loads a new extension instance. Captured old `ctx` and session-bound `pi` APIs then throw when accessed; optional chaining only checks whether an object exists.
 
-`node scripts/with-pi.mjs <version> -- <command>` installs that version of `@earendil-works/pi-coding-agent` and `@earendil-works/pi-tui` without touching the lockfile, runs the command, then restores the locked install with `npm ci`. Use it for any change that touches a host API which may differ between releases, so the mismatch surfaces before CI.
+Clear session-bound references during shutdown, and use a fresh context for replacement-session work (`withSession` for command-driven replacement).
+
+For lifecycle tests, make the harness invalidate context access after awaiting shutdown handlers.

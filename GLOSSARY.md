@@ -4,14 +4,6 @@ Extensions that add interaction and workflow features to Pi.
 
 ## Language
 
-**Tool group**:
-A contiguous sequence of tool calls presented as one unit. User messages, assistant text, and thinking entries separate tool groups.
-_Avoid_: Activity group
-
-**Group summary**:
-Counts of calls in a **Tool group**, broken down by tool name and outcome.
-_Avoid_: Total call count
-
 **Async Run**:
 One execution of a **Subagent Task**: a single child process from launch until it settles (completes, fails — including at a limit — or is stopped). Identified by a run id and published to one retention-managed run directory whose lifecycle state and transcript pointer external hosts observe.
 _Avoid_: Paseo run, Paseo task, custom host bridge

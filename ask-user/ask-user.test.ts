@@ -4,9 +4,37 @@ import { describe, expect, it } from "vitest";
 import askUserExtension, { askUserExecute, type AskUserParams, type AskUserToolResult } from "./ask-user.js";
 
 interface UICall {
-  method: "select" | "input" | "editor";
+  method: "select" | "input" | "editor" | "custom";
   args: unknown[];
 }
+
+/** Raw key sequences SelectList matches through pi-tui's default bindings. */
+const KEY = { up: "\u001b[A", down: "\u001b[B", enter: "\r", esc: "\u001b" } as const;
+
+interface DialogComponent {
+  render(width: number): readonly string[];
+  handleInput?(data: string): void;
+  dispose?(): void;
+}
+
+/** A `ctx.ui.custom` dialog the fake host mounted, driven like a terminal would. */
+interface MountedDialog {
+  component: DialogComponent;
+  /** Rows the dialog paints right now, trailing padding removed. */
+  rows(width?: number): string[];
+  /** The SelectList rows: the dialog paints a title above them and a hint below. */
+  list(width?: number): string[];
+  /** The highlighted row without pi-tui's `→ ` prefix. */
+  highlighted(width?: number): string | undefined;
+  press(...keys: string[]): void;
+}
+
+/** Identity theme: painted rows stay plain text, so assertions can read them. */
+const plainTheme = {
+  fg: (_color: string, text: string) => text,
+  bg: (_color: string, text: string) => text,
+  bold: (text: string) => text,
+};
 
 type ReplyOrQueue<T> = T | T[];
 
@@ -28,9 +56,10 @@ function ctxWithRecorder(
     editor?: ReplyOrQueue<string | undefined>;
   },
   overrides: Partial<ExtensionContext> = {},
-): { ctx: ExtensionContext; calls: UICall[]; working: boolean[] } {
+): { ctx: ExtensionContext; calls: UICall[]; working: boolean[]; dialogs: MountedDialog[] } {
   const calls: UICall[] = [];
   const working: boolean[] = [];
+  const dialogs: MountedDialog[] = [];
   const selectQueue = Array.isArray(replies.select) ? [...replies.select] : replies.select;
   const inputQueue = Array.isArray(replies.input) ? [...replies.input] : replies.input;
   const editorQueue = Array.isArray(replies.editor) ? [...replies.editor] : replies.editor;
@@ -57,13 +86,71 @@ function ctxWithRecorder(
       setWorkingVisible(visible: boolean) {
         working.push(visible);
       },
+      // Mirrors the host: the factory's component owns its own state, `done`
+      // settles the dialog (idempotently) and disposes it.
+      async custom(
+        factory: (
+          tui: unknown,
+          theme: unknown,
+          keybindings: unknown,
+          done: (value: unknown) => void,
+        ) => DialogComponent | Promise<DialogComponent>,
+        options?: { blocked?: { kind: string; message: string } },
+      ) {
+        calls.push({ method: "custom", args: [options] });
+        let settle!: (value: unknown) => void;
+        const settled = new Promise<unknown>((resolve) => {
+          settle = resolve;
+        });
+        let component: DialogComponent | undefined;
+        let finished = false;
+        const done = (value: unknown) => {
+          if (finished) return;
+          finished = true;
+          component?.dispose?.();
+          settle(value);
+        };
+        component = await factory({ requestRender() {} }, plainTheme, {}, done);
+        const dialog: MountedDialog = {
+          component,
+          rows: (width = 80) => component!.render(width).map((line) => line.trimEnd()),
+          // SelectList paints every row behind a two-column marker ("→ " / "  ").
+          list: (width = 80) => dialog.rows(width).slice(1, -1).map((line) => line.slice(2)),
+          highlighted: (width = 80) =>
+            dialog.rows(width).find((line) => line.startsWith("→ "))?.slice(2),
+          press: (...keys: string[]) => {
+            for (const key of keys) component!.handleInput?.(key);
+          },
+        };
+        dialogs.push(dialog);
+        return settled;
+      },
     },
     ...overrides,
   } as unknown as ExtensionContext;
-  return { ctx, calls, working };
+  return { ctx, calls, working, dialogs };
 }
 
 const flushTicks = () => new Promise<void>((resolve) => setImmediate(resolve));
+
+/** Waits for the Nth mounted dialog; the tool opens the next one asynchronously. */
+async function untilDialogs(dialogs: MountedDialog[], count: number): Promise<MountedDialog> {
+  for (let tick = 0; tick < 20 && dialogs.length < count; tick++) await flushTicks();
+  const dialog = dialogs[count - 1];
+  if (!dialog) throw new Error(`dialog ${count} was never mounted (got ${dialogs.length})`);
+  return dialog;
+}
+
+/** Walks the highlight to `row` the way a user would, then presses Enter on it. */
+function activate(dialog: MountedDialog, row: string): void {
+  const rows = dialog.list();
+  if (!rows.includes(row)) throw new Error(`no row ${JSON.stringify(row)} in ${JSON.stringify(rows)}`);
+  for (let step = 0; step < rows.length && dialog.highlighted() !== row; step++) {
+    dialog.press(KEY.down);
+  }
+  if (dialog.highlighted() !== row) throw new Error(`highlight never reached ${JSON.stringify(row)}`);
+  dialog.press(KEY.enter);
+}
 
 function harness() {
   let tool:
@@ -331,23 +418,48 @@ describe("askUserExecute — multi-select questions (multiple: true)", () => {
     ],
   };
 
-  it("toggles multiple options, always offers Done, and returns ordered labels", async () => {
-    const { ctx, calls } = ctxWithRecorder({
-      select: [
-        "[ ] Browser",
-        "[ ] ESM — modern Node",
-        "[✓] Browser", // uncheck Browser
-        "[ ] CJS — legacy Node",
-        "✓ Done (2 selected)",
-      ],
+  it("keeps the highlight on the option the user just toggled", async () => {
+    const { ctx, dialogs } = ctxWithRecorder({});
+    const pending = askUserExecute(multiParams, ctx);
+    await flushTicks();
+    expect(dialogs).toHaveLength(1);
+    const dialog = dialogs[0]!;
+
+    // Move to the third option and toggle it. The highlight has to stay on that
+    // option: the host's selector restarts at the first row every time it is
+    // reopened, so a checklist rebuilt per toggle threw the cursor away.
+    dialog.press(KEY.down, KEY.down, KEY.enter);
+    expect(dialog.highlighted()).toBe("[✓] Browser");
+
+    // Enter only toggles; the whole set is submitted from the Done row.
+    dialog.press(KEY.down, KEY.down, KEY.enter);
+    const result = (await pending) as { content: { text: string }[] };
+    expect(result.content[0]!.text).toBe(answeredText(["Which targets?", ["Browser"]]));
+  });
+
+  it("reports the checklist as blocked on the user's answer", async () => {
+    const { ctx, calls, dialogs } = ctxWithRecorder({});
+    const pending = askUserExecute(multiParams, ctx);
+    const dialog = await untilDialogs(dialogs, 1);
+
+    // The host's built-in selector reports this for every dialog it opens; a
+    // custom component only gets it when the extension asks.
+    expect(calls[0]).toEqual({
+      method: "custom",
+      args: [{ blocked: { kind: "question", message: "Which targets? (select all that apply)" } }],
     });
-    const result = (await askUserExecute(multiParams, ctx)) as { content: { text: string }[] };
-    expect(calls).toHaveLength(5);
+
+    dialog.press(KEY.esc);
+    await pending;
+  });
+
+  it("toggles multiple options, always offers Done, and returns ordered labels", async () => {
+    const { ctx, dialogs } = ctxWithRecorder({});
+    const pending = askUserExecute(multiParams, ctx);
+    const dialog = await untilDialogs(dialogs, 1);
 
     // Initial render already offers Done: 0 selected means Unanswered.
-    const [firstTitle, firstRows] = calls[0]!.args as [string, string[]];
-    expect(firstTitle).toBe("Which targets? (select all that apply)");
-    expect(firstRows).toEqual([
+    expect(dialog.list()).toEqual([
       "[ ] ESM — modern Node",
       "[ ] CJS — legacy Node",
       "[ ] Browser",
@@ -355,9 +467,9 @@ describe("askUserExecute — multi-select questions (multiple: true)", () => {
       "✓ Done (0 selected)",
     ]);
 
-    // After selecting Browser, Done (1 selected) appears
-    const [, secondRows] = calls[1]!.args as [string, string[]];
-    expect(secondRows).toEqual([
+    // After selecting Browser, Done (1 selected) appears, in the same dialog.
+    activate(dialog, "[ ] Browser");
+    expect(dialog.list()).toEqual([
       "[ ] ESM — modern Node",
       "[ ] CJS — legacy Node",
       "[✓] Browser",
@@ -365,22 +477,61 @@ describe("askUserExecute — multi-select questions (multiple: true)", () => {
       "✓ Done (1 selected)",
     ]);
 
+    activate(dialog, "[✓] Browser"); // uncheck Browser
+    activate(dialog, "[ ] ESM — modern Node");
+    activate(dialog, "[ ] CJS — legacy Node");
+    activate(dialog, "✓ Done (2 selected)");
+
     // Preserves option definition order (ESM, CJS)
+    const result = (await pending) as { content: { text: string }[] };
     expect(result.content[0]!.text).toBe(answeredText(["Which targets?", ["ESM", "CJS"]]));
   });
 
+  it("dismisses the whole checklist on Esc", async () => {
+    const { ctx, dialogs, working } = ctxWithRecorder({});
+    const pending = askUserExecute(multiParams, ctx);
+    const dialog = await untilDialogs(dialogs, 1);
+    dialog.press(KEY.down, KEY.enter);
+    dialog.press(KEY.esc);
+
+    const result = (await pending) as { content: { text: string }[] };
+    expect(result.content[0]!.text).toContain("dismissed");
+    expect(working).toEqual([false, true]);
+  });
+
+  it("reopens the checklist on the Other row after the editor closes", async () => {
+    const { ctx, dialogs } = ctxWithRecorder({ editor: "Deno" });
+    const pending = askUserExecute(multiParams, ctx);
+
+    const first = await untilDialogs(dialogs, 1);
+    activate(first, "[ ] Other (type your answer)");
+    const second = await untilDialogs(dialogs, 2);
+    expect(second.highlighted()).toBe("[✓] Other: Deno");
+    activate(second, "✓ Done (1 selected)");
+
+    const result = (await pending) as { content: { text: string }[] };
+    expect(result.content[0]!.text).toBe(answeredText(["Which targets?", ["Deno"]]));
+  });
+
   it("merges custom Other text into the multi-select checklist and allows unchecking it", async () => {
-    const { ctx, calls } = ctxWithRecorder({
-      select: [
-        "[ ] ESM — modern Node",
-        "[ ] Other (type your answer)",
-        "[✓] Other: Deno", // uncheck custom answer
-        "[ ] Other (type your answer)", // re-open Other and enter Bun
-        "✓ Done (2 selected)",
-      ],
-      editor: ["Deno", "Bun"],
-    });
-    const result = (await askUserExecute(multiParams, ctx)) as { content: { text: string }[] };
+    const { ctx, calls, dialogs } = ctxWithRecorder({ editor: ["Deno", "Bun"] });
+    const pending = askUserExecute(multiParams, ctx);
+
+    const first = await untilDialogs(dialogs, 1);
+    activate(first, "[ ] ESM — modern Node");
+    activate(first, "[ ] Other (type your answer)"); // leaves the dialog for the editor
+
+    const second = await untilDialogs(dialogs, 2);
+    expect(second.list()).toContain("[✓] Other: Deno");
+    activate(second, "[✓] Other: Deno"); // uncheck custom answer, in place
+    expect(second.list()).toContain("[ ] Other: Deno");
+
+    activate(second, "[ ] Other: Deno"); // re-open Other and enter Bun
+    const third = await untilDialogs(dialogs, 3);
+    expect(third.list()).toContain("[✓] Other: Bun");
+    activate(third, "✓ Done (2 selected)");
+
+    const result = (await pending) as { content: { text: string }[] };
     expect(result.content[0]!.text).toBe(answeredText(["Which targets?", ["ESM", "Bun"]]));
     // Second editor call receives "Deno" as prefill
     const editorCalls = calls.filter((c) => c.method === "editor");
@@ -391,50 +542,58 @@ describe("askUserExecute — multi-select questions (multiple: true)", () => {
 
 
   it("preserves picked options and a saved custom draft when Other input is cancelled", async () => {
-    const { ctx, calls } = ctxWithRecorder({
-      select: [
-        "[ ] ESM — modern Node",
-        "[ ] Other (type your answer)",
-        "[✓] Other: Deno",
-        "[ ] Other: Deno",
-        "✓ Done (1 selected)",
-      ],
-      editor: ["Deno", undefined],
-    });
-    const result = await askUserExecute(multiParams, ctx);
-    const finalRows = calls.filter((call) => call.method === "select").at(-1)!.args[1] as string[];
-    expect(finalRows).toContain("[✓] ESM — modern Node");
-    expect(finalRows).toContain("[ ] Other: Deno");
-    expect(finalRows).toContain("✓ Done (1 selected)");
+    const { ctx, calls, dialogs } = ctxWithRecorder({ editor: ["Deno", undefined] });
+    const pending = askUserExecute(multiParams, ctx);
+
+    const first = await untilDialogs(dialogs, 1);
+    activate(first, "[ ] ESM — modern Node");
+    activate(first, "[ ] Other (type your answer)");
+
+    const second = await untilDialogs(dialogs, 2);
+    activate(second, "[✓] Other: Deno"); // uncheck it, keeping the draft
+    activate(second, "[ ] Other: Deno"); // reopen the editor, then cancel
+
+    const third = await untilDialogs(dialogs, 3);
+    // The editor round trip left the highlight on the row the user was on.
+    expect(third.highlighted()).toBe("[ ] Other: Deno");
+    const rows = third.list();
+    expect(rows).toContain("[✓] ESM — modern Node");
+    expect(rows).toContain("[ ] Other: Deno");
+    expect(rows).toContain("✓ Done (1 selected)");
+    activate(third, "✓ Done (1 selected)");
+
+    const result = (await pending) as { content: { text: string }[] };
     expect(calls.filter((call) => call.method === "editor")[1]!.args)
       .toEqual(["Which targets? (select all that apply)", "Deno"]);
     expect(result.content[0]!.text).toBe(answeredText(["Which targets?", ["ESM"]]));
   });
 
   it("does not reopen the checklist when abort cancels Other input", async () => {
-    const { ctx, calls } = ctxWithRecorder({ select: ["[ ] Other (type your answer)", "✓ Done (0 selected)"] });
+    const { ctx, calls, dialogs } = ctxWithRecorder({});
     const controller = new AbortController();
+    let editorOpened = false;
     ctx.ui.editor = async () => {
+      editorOpened = true;
       controller.abort();
       return undefined;
     };
-    const result = await askUserExecute(multiParams, ctx, controller.signal);
+    const pending = askUserExecute(multiParams, ctx, controller.signal);
+    const dialog = await untilDialogs(dialogs, 1);
+    activate(dialog, "[ ] Other (type your answer)");
+
+    const result = (await pending) as { content: { text: string }[] };
     expect(result.content[0]!.text).toContain("dismissed");
-    expect(calls.map((call) => call.method)).toEqual(["select"]);
+    expect(editorOpened).toBe(true);
+    expect(calls.map((call) => call.method)).toEqual(["custom"]);
+    expect(dialogs).toHaveLength(1);
   });
 
   it("does not duplicate a custom answer that equals an option label after going back", async () => {
-    const { ctx } = ctxWithRecorder({
-      select: [
-        "[ ] Other (type your answer)",
-        "✓ Done (1 selected)",
-        "← Back to previous question",
-        "✓ Done (1 selected)",
-        "Yes",
-      ],
+    const { ctx, dialogs } = ctxWithRecorder({
+      select: ["← Back to previous question", "Yes"],
       editor: "ESM",
     });
-    const result = (await askUserExecute(
+    const pending = askUserExecute(
       {
         questions: [
           { question: "Which targets?", multiple: true, options: [{ label: "ESM" }, { label: "CJS" }] },
@@ -442,44 +601,81 @@ describe("askUserExecute — multi-select questions (multiple: true)", () => {
         ],
       },
       ctx,
-    )) as { content: { text: string }[] };
+    );
+
+    const first = await untilDialogs(dialogs, 1);
+    activate(first, "[ ] Other (type your answer)");
+    const second = await untilDialogs(dialogs, 2);
+    activate(second, "✓ Done (1 selected)");
+
+    // Q2 sends the user back to Q1: the answer that matches an option label
+    // now lives on that option, so submitting again cannot duplicate it.
+    const third = await untilDialogs(dialogs, 3);
+    expect(third.list()).toContain("[✓] ESM");
+    expect(third.list()).not.toContain("[✓] Other: ESM");
+    activate(third, "✓ Done (1 selected)");
+
+    const result = (await pending) as { content: { text: string }[] };
     expect(result.content[0]!.text).toBe(
       answeredText(["Which targets?", ["ESM"]], ["Publish?", ["Yes"]]),
     );
   });
   it("keeps custom text when returning to a submitted multi-select", async () => {
-    const { ctx, calls } = ctxWithRecorder({
-      select: [
-        "[ ] Other (type your answer)", "✓ Done (1 selected)",
-        "← Back to previous question", "✓ Done (1 selected)", "Yes",
-      ],
+    const { ctx, dialogs } = ctxWithRecorder({
+      select: ["← Back to previous question", "Yes"],
       editor: "Deno",
     });
-    const result = await askUserExecute({ questions: [
+    const pending = askUserExecute({ questions: [
       { question: "Targets?", multiple: true, options: [{ label: "ESM" }, { label: "CJS" }] },
       { question: "Publish?", options: [{ label: "Yes" }, { label: "No" }] },
     ] }, ctx);
-    expect((calls.filter((call) => call.method === "select")[3]!.args[1] as string[]))
-      .toContain("[✓] Other: Deno");
+
+    const first = await untilDialogs(dialogs, 1);
+    activate(first, "[ ] Other (type your answer)");
+    const second = await untilDialogs(dialogs, 2);
+    activate(second, "✓ Done (1 selected)");
+
+    const third = await untilDialogs(dialogs, 3);
+    expect(third.list()).toContain("[✓] Other: Deno");
+    activate(third, "✓ Done (1 selected)");
+
+    const result = (await pending) as { content: { text: string }[] };
     expect(result.content[0]!.text).toBe(answeredText(["Targets?", ["Deno"]], ["Publish?", ["Yes"]]));
   });
 
   it("keeps unsubmitted picks and custom text when going back to an earlier question", async () => {
-    const { ctx, calls } = ctxWithRecorder({
-      select: [
-        "Node", "[ ] ESM", "[ ] Other (type your answer)",
-        "← Back to previous question", "Bun", "✓ Done (2 selected)",
-      ],
-      editor: "Deno",
-    });
-    const result = await askUserExecute({ questions: [
+    const { ctx, dialogs } = ctxWithRecorder({ select: ["Node", "Bun"], editor: "Deno" });
+    const pending = askUserExecute({ questions: [
       { question: "Runtime?", options: [{ label: "Node" }, { label: "Bun" }] },
       { question: "Targets?", multiple: true, options: [{ label: "ESM" }, { label: "CJS" }] },
     ] }, ctx);
-    const rows = calls.at(-1)!.args[1] as string[];
+
+    const first = await untilDialogs(dialogs, 1);
+    activate(first, "[ ] ESM");
+    activate(first, "[ ] Other (type your answer)");
+    const second = await untilDialogs(dialogs, 2);
+    activate(second, "← Back to previous question"); // to Q1; the picks stay on Q2
+
+    const third = await untilDialogs(dialogs, 3);
+    const rows = third.list();
     expect(rows).toContain("[✓] ESM");
     expect(rows).toContain("[✓] Other: Deno");
+    activate(third, "✓ Done (2 selected)");
+
+    const result = (await pending) as { content: { text: string }[] };
     expect(result.content[0]!.text).toBe(answeredText(["Runtime?", ["Bun"]], ["Targets?", ["ESM", "Deno"]]));
+  });
+
+  it("keeps the selector loop for modes without custom UI", async () => {
+    const { ctx, calls } = ctxWithRecorder(
+      { select: ["[ ] Browser", "✓ Done (1 selected)"] },
+      { mode: "rpc" },
+    );
+    const result = (await askUserExecute(multiParams, ctx)) as { content: { text: string }[] };
+    // One selector dialog per rendered checklist: no custom UI to repaint.
+    expect(calls.map((call) => call.method)).toEqual(["select", "select"]);
+    expect((calls[1]!.args as [string, string[]])[1]).toContain("[✓] Browser");
+    expect(result.content[0]!.text).toBe(answeredText(["Which targets?", ["Browser"]]));
   });
 
   it("lets RPC submit an empty multi-select as Unanswered", async () => {
@@ -509,48 +705,50 @@ describe("askUserExecute — batch questions and back-navigation", () => {
   };
 
   it("lets the user go back from Q2 to revise Q1, and from Q3 to revise multi-select Q2", async () => {
-    const { ctx, calls } = ctxWithRecorder({
+    const { ctx, calls, dialogs } = ctxWithRecorder({
       select: [
-        // Q1: initially pick Bun
-        "Bun",
-        // Q2: realize Q1 was wrong -> go back to Q1
-        "← Back to previous question",
-        // Q1 revisit: change to Node
-        "Node",
-        // Q2: select ESM and confirm
-        "[ ] ESM",
-        "✓ Done (1 selected)",
-        // Q3: go back to Q2 to add CJS
-        "← Back to previous question",
-        // Q2 revisit: ESM is still checked; add CJS and confirm
-        "[ ] CJS",
-        "✓ Done (2 selected)",
-        // Q3: select Yes
-        "Yes",
+        "Bun", // Q1: initially pick Bun
+        "Node", // Q1 revisit: change to Node
+        "← Back to previous question", // Q3: go back to Q2 to add CJS
+        "Yes", // Q3: select Yes
       ],
     });
+    const pending = askUserExecute(batchParams, ctx);
 
-    const result = (await askUserExecute(batchParams, ctx)) as { content: { text: string }[] };
+    // Q2 has Back row; picking it means Q1 was wrong.
+    const q2 = await untilDialogs(dialogs, 1);
+    expect(q2.list()).toContain("← Back to previous question");
+    activate(q2, "← Back to previous question");
 
-    // Q1 initial has no Back row
-    expect(calls[0]!.args).toEqual([
-      "[1/3] Which runtime?",
-      ["Node", "Bun", "Other (type your answer)"],
-    ]);
-    // Q2 has Back row
-    expect((calls[1]!.args as [string, string[]])[1]).toContain("← Back to previous question");
-    // Q1 revisit shows current answer in title
-    expect((calls[2]!.args as [string, string[]])[0]).toBe(
-      "[1/3] Which runtime? (current: Bun)",
-    );
+    // Q2 again: select ESM and confirm
+    const q2Again = await untilDialogs(dialogs, 2);
+    activate(q2Again, "[ ] ESM");
+    activate(q2Again, "✓ Done (1 selected)");
+
     // Q2 revisit after Q3 still has ESM checked
-    expect((calls[6]!.args as [string, string[]])[1]).toEqual([
+    const q2Revisit = await untilDialogs(dialogs, 3);
+    expect(q2Revisit.list()).toEqual([
       "[✓] ESM",
       "[ ] CJS",
       "[ ] Other (type your answer)",
       "✓ Done (1 selected)",
       "← Back to previous question",
     ]);
+    activate(q2Revisit, "[ ] CJS");
+    activate(q2Revisit, "✓ Done (2 selected)");
+
+    const result = (await pending) as { content: { text: string }[] };
+
+    const selectCalls = calls.filter((call) => call.method === "select");
+    // Q1 initial has no Back row
+    expect(selectCalls[0]!.args).toEqual([
+      "[1/3] Which runtime?",
+      ["Node", "Bun", "Other (type your answer)"],
+    ]);
+    // Q1 revisit shows current answer in title
+    expect((selectCalls[1]!.args as [string, string[]])[0]).toBe(
+      "[1/3] Which runtime? (current: Bun)",
+    );
 
     expect(result.content[0]!.text).toBe(
       answeredText(
