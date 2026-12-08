@@ -76,7 +76,7 @@ export function call(
   });
 }
 
-// Copied from Pi 1.8.0's WINDOWS_ENV_COMMAND_RUNNER (dist/utils/shell.js, not exported): on Windows Pi starts Bash
+// Copied from Pi's WINDOWS_ENV_COMMAND_RUNNER (dist/utils/shell.js, not exported): on Windows Pi starts Bash
 // with this runner instead of the command in argv, because Cygwin command lines truncate at ~8 KB. The command must
 // arrive in PI_BASH_COMMAND or the runner exits 127.
 export const ENV_RUNNER = ': "${PI_BASH_COMMAND?pi: the command was not passed in PI_BASH_COMMAND}"; eval -- "unset PI_BASH_COMMAND; $PI_BASH_COMMAND"';
@@ -87,7 +87,6 @@ export const ENV_RUNNER = ': "${PI_BASH_COMMAND?pi: the command was not passed i
  */
 export function shellConfig(transport: "argv" | "stdin" | "env", shell: string): ReturnType<typeof getShellConfig> {
   if (transport === "stdin") return { shell, args: ["-s"], commandTransport: "stdin" };
-  // The "env" transport is newer than the Pi release whose type declarations this workspace is checked against.
-  if (transport === "env") return { shell, args: ["-c", ENV_RUNNER], commandTransport: "env" } as unknown as ReturnType<typeof getShellConfig>;
+  if (transport === "env") return { shell, args: ["-c", ENV_RUNNER], commandTransport: "env" };
   return { shell, args: ["-c"] };
 }
