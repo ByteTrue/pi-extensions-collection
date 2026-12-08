@@ -1,5 +1,6 @@
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import fs from "node:fs";
+import { writeFakePiScript } from "./test-helpers/fake-pi.js";
 import childProcess from "node:child_process";
 import { syncBuiltinESMExports } from "node:module";
 import { EventEmitter } from "node:events";
@@ -25,17 +26,16 @@ function state(id: string): RunState {
   };
 }
 
-async function runScript(id: string, lines: string[], maxTurns = 100) {
+async function runScript(id: string, lines: string[], maxTurns = 100, stallTimeoutMs?: number) {
   const dir = fs.realpathSync(mkdtempSync(join(tmpdir(), `subagent-${id}-`)));
-  const fake = join(dir, "fake-pi.cjs");
-  writeFileSync(fake, lines.join("\n"));
+  const fake = writeFakePiScript(dir, lines);
   const previous = process.env.PI_CLI_JS;
   const previousAgentDir = process.env.PI_CODING_AGENT_DIR;
   process.env.PI_CLI_JS = fake;
   process.env.PI_CODING_AGENT_DIR = join(dir, "agent");
   const run = state(id);
   try {
-    const result = await runPi(dir, "test", { maxTurns }, run, () => {});
+    const result = await runPi(dir, "test", { maxTurns, stallTimeoutMs }, run, () => {});
     return { result, run, cwd: dir };
   } finally {
     if (previous === undefined) delete process.env.PI_CLI_JS;
@@ -48,12 +48,11 @@ async function runScript(id: string, lines: string[], maxTurns = 100) {
 }
 
 const message = (text: string, extra = "") =>
-  `process.stdout.write(JSON.stringify({ type: "message_end", message: { role: "assistant", content: [{ type: "text", text: ${JSON.stringify(text)} }${extra}], usage: { input: 1, output: 1, cost: { total: 0 }, totalTokens: 2 } } }) + "\\n");`;
+  `emit({ type: "message_end", message: { role: "assistant", content: [{ type: "text", text: ${JSON.stringify(text)} }${extra}], usage: { input: 1, output: 1, cost: { total: 0 }, totalTokens: 2 } } });`;
 
 function persistSession(id: string, messages: Record<string, unknown>[], unreadable = false) {
   const records = messages.map((message) => JSON.stringify({ type: "message", message })).join("\n") + "\n";
   return [
-    'const fs = require("node:fs");',
     'const path = require("node:path");',
     'const safe = "--" + process.cwd().replace(/^[/\\\\]/, "").replace(/[/\\\\:]/g, "-") + "--";',
     'const sessionDir = path.join(process.env.PI_CODING_AGENT_DIR, "sessions", safe);',
@@ -70,7 +69,7 @@ const assistantMessage = (text: string, stopReason = "stop") => ({
 });
 
 const stoppedMessage = (text: string) =>
-  `process.stdout.write(${JSON.stringify(JSON.stringify({ type: "message_end", message: assistantMessage(text) }))} + "\\n");`;
+  `emit(${JSON.stringify({ type: "message_end", message: assistantMessage(text) })});`;
 
 function deliveredResultPath(output: string): string {
   const match = /^Complete subagent report \((\d+) characters\): (.+)\nRead this file for the complete, untruncated result\.$/.exec(output);
@@ -474,10 +473,11 @@ describe("runPi lifecycle boundaries", () => {
       'setTimeout(() => process.exit(0), 1000);',
     ], 1);
 
-    expect(result.paused).toBe(true);
+    expect(result.limit?.reason).toBe("max_turns");
     expect(run.tools).toHaveLength(1);
     expect(run.tools[0]?.status).toBe("succeeded");
-    expect(result.output).toContain(`cwd: ${JSON.stringify(cwd)}`);
+    // The partial output is kept as-is; the continuation notice is composed by the task manager.
+    expect(result.output).toBe("call read");
   });
 
   it("accepts natural completion exactly at maxTurns", async () => {
@@ -489,8 +489,90 @@ describe("runPi lifecycle boundaries", () => {
     ], 1);
 
     expect(result.failed).toBe(false);
-    expect(result.paused).toBeFalsy();
+    expect(result.limit).toBeUndefined();
     expect(result.output).toBe("done");
+    expect(run.status).toBe("succeeded");
+  });
+
+  it("fails with limitReason stall when the child goes silent for stallTimeoutMs", async () => {
+    const { result, run } = await runScript("stall-silent", [
+      'process.stdout.write(JSON.stringify({ type: "agent_start" }) + "\\n");',
+      message("working on it"),
+      // Then silence until the exit far below: no deltas, no tool events.
+      'setTimeout(() => process.exit(0), 1500);',
+    ], 100, 300);
+
+    expect(result.failed).toBe(true);
+    expect(result.limit?.reason).toBe("stall");
+    expect(result.limit?.text).toMatch(/^stalled: no progress for 300ms \(turns: 1\)$/);
+    expect(run.status).toBe("failed");
+    expect(run.limitReason).toBe("stall");
+  });
+
+  it("resets the stall watchdog on every child event, including streaming deltas", async () => {
+    const { result, run } = await runScript("stall-deltas", [
+      'process.stdout.write(JSON.stringify({ type: "agent_start" }) + "\\n");',
+      'const delta = { type: "message_update", message: { role: "assistant", content: [{ type: "text", text: "x" }] } };',
+      'const timer = setInterval(() => process.stdout.write(JSON.stringify(delta) + "\\n"), 100);',
+      'setTimeout(() => clearInterval(timer), 650);',
+      message("done"),
+      'setTimeout(() => process.exit(0), 750);',
+    ], 100, 300);
+
+    expect(result.failed).toBe(false);
+    expect(result.limit).toBeUndefined();
+    expect(run.status).toBe("succeeded");
+    expect(result.output).toBe("done");
+  });
+
+  it("does not count a long tool execution as a stall", async () => {
+    const { result, run } = await runScript("stall-tool", [
+      'process.stdout.write(JSON.stringify({ type: "agent_start" }) + "\\n");',
+      message("call read", ', { type: "toolCall", id: "read-1", name: "read", arguments: { path: "x" } }'),
+      'process.stdout.write(JSON.stringify({ type: "tool_execution_start", toolCallId: "read-1", toolName: "read", args: { path: "x" } }) + "\\n");',
+      // The tool runs for 700 ms — longer than the stall window — then the turn continues.
+      'setTimeout(() => {',
+      '  process.stdout.write(JSON.stringify({ type: "tool_execution_end", toolCallId: "read-1", result: { content: [{ type: "text", text: "ok" }] }, isError: false }) + "\\n");',
+      '  process.stdout.write(JSON.stringify({ type: "turn_start" }) + "\\n");',
+      "  " + message("done"),
+      '}, 700);',
+      'setTimeout(() => process.exit(0), 800);',
+    ], 100, 300);
+
+    expect(result.failed).toBe(false);
+    expect(result.limit).toBeUndefined();
+    expect(run.status).toBe("succeeded");
+    expect(run.tools[0]?.status).toBe("succeeded");
+  });
+
+  it("keeps a settled run completed when the child lingers before exiting (watchdogs stop at agent_settled)", async () => {
+    const { result, run } = await runScript("stall-settled", [
+      'process.stdout.write(JSON.stringify({ type: "agent_start" }) + "\\n");',
+      message("done"),
+      'process.stdout.write(JSON.stringify({ type: "agent_settled" }) + "\\n");',
+      // Cleanup hangs for 700 ms — longer than the stall window — before the process exits.
+      'setTimeout(() => process.exit(0), 700);',
+    ], 100, 300);
+
+    expect(result.failed).toBe(false);
+    expect(result.limit).toBeUndefined();
+    expect(run.status).toBe("succeeded");
+    expect(run.limitReason).toBeUndefined();
+    expect(result.output).toBe("done");
+  });
+
+  it("disables the stall watchdog with stallTimeoutMs: 0", async () => {
+    const { result, run } = await runScript("stall-off", [
+      'process.stdout.write(JSON.stringify({ type: "agent_start" }) + "\\n");',
+      message("thinking"),
+      'setTimeout(() => {',
+      message("done"),
+      '}, 600);',
+      'setTimeout(() => process.exit(0), 700);',
+    ], 100, 0);
+
+    expect(result.failed).toBe(false);
+    expect(result.limit).toBeUndefined();
     expect(run.status).toBe("succeeded");
   });
 

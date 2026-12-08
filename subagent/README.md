@@ -10,8 +10,8 @@ Spawns focused child agents in isolated sessions for delegating tasks, code revi
 - **🎭 opencode's Subagent Roles, Built In**: `general` (multi-step work with the child's default toolset) and `explore` (read-only search specialist; `read, bash, grep, find, ls`) with opencode's own trigger sentences and prompts. They ship as ordinary agent documents in `agents/` — copy one into `.pi/agents/` or `~/.pi/agent/agents/` to customise it.
 - **🎯 Explicit Role Required**: every call names a role from the roster, so the child's prompt, model, thinking level and tool selection come from a Markdown document you can read and edit. A missing or unknown role is rejected with the list of available roles.
 - **📋 Workspace-aware Role Roster**: the tool description lists built-in and global roles. Before each agent run, the system prompt receives the current workspace roster, including project descriptions only when that project is trusted.
-- **🛡️ Runaway Guardrails**: Package default 40-minute timeout and 100-turn limit prevent infinite loops or burning quota. Both are configurable per role in Markdown frontmatter or per call; 0 and negative values fall back to the default.
-- **🔄 Pi-native Session Resumption**: paused or completed children can be resumed by their original parent session and workspace. A cross-process lock prevents concurrent writers through this extension.
+- **🛡️ Runaway Guardrails**: No default turn or wall-clock budget — a child runs until it settles. The only default guard is a 10-minute stall watchdog (silence, counting streamed deltas and tool events, paused while a tool executes). Turn, wall-clock and stall budgets are opt-in per role in Markdown frontmatter or per call; a budget hit is a resumable failure, not a dead end ([ADR 0002](../docs/adr/0002-budget-per-async-run.md)).
+- **🔄 Continuation of a Settled Task**: a child that stopped at a budget limit (or completed) is continued by its original parent session and workspace through a Continuation Message (`subagent_steer` or `/subagent steer` to the settled task), which starts a new run of the same child session with a fresh budget — also after a Pi restart, when the previous process left the run interrupted. A cross-process lock prevents concurrent writers through this extension.
 - **🚀 Always Non-blocking**: The tool call returns a task id immediately; the parent turn is never held. The complete output joins the next completion batch, which requests one model continuation.
 - **🎛️ Full Control Loop**: `subagent_status` checks a task (status, activity, recent tools, session log path); `subagent_steer` adds mid-run guidance without interrupting the current tool; `subagent_stop` stops one. All are session-scoped.
 - **📊 Live Status & Task Menu (`/subagent`)**: Footer shows running tasks (`sub:N · <role> <elapsed>`); run `/subagent` to browse tasks, `/subagent steer <id> <message>` to guide one, or `/subagent stop <id>` to stop one.
@@ -55,7 +55,7 @@ You are a database migration specialist...
 ```
 
 - **Model & Thinking Resolution**: Role document frontmatter (`model`, `thinking`) > Parent session's current model & thinking level > Child Pi process default.
-- **Budget Resolution**: Tool call parameter (`maxTurns`, `timeoutMs`) > Role document frontmatter > Package defaults (**100 turns / 40 minutes**).
+- **Budget Resolution**: Tool call parameter (`maxTurns`, `timeoutMs`, `stallTimeoutMs`) > Role document frontmatter > defaults. There is **no default turn or wall-clock budget**; the only default is the stall watchdog (`stallTimeoutMs` = 10 minutes of silence). Hitting a limit is a resumable failure: the partial output is kept and the task is continued with a Continuation Message (ADR 0002).
 - **Tool Resolution**: Tool call parameter (`tools`) > Role document frontmatter (`tools`) > Child Pi default tools. When the parent has `codemode` active, `codemode` is prepended to any non-empty explicit tool list. An explicit `tools: []` passes `--no-tools`.
 
 ## Tool Reference
@@ -71,9 +71,10 @@ Delegate ONE task to an isolated child agent session. The call always returns at
 | `description` | `string` | **Yes** | Short 3-5 word label. Titles the child session and the completion notice. |
 | `tools` | `string[]` | No | Optional active tool selection. `[]` starts the child with `--no-tools`; omit to use role/default tools. |
 | `cwd` | `string` | No | Optional working directory, resolved relative to the parent session workspace. |
-| `resume` | `string` | No | Resume a previous stopped child by its `sub_` session id, from the original parent session and child `cwd`. |
-| `timeoutMs` | `number` | No | Timeout in ms (default: role document or 2400000 = 40 minutes). |
-| `maxTurns` | `number` | No | Turn limit before pausing (default: role document or 100). |
+| `resume` | `string` | No | Deprecated: send a Continuation Message with `subagent_steer` instead. Resume a previous stopped child by its `sub_` session id, from the original parent session and child `cwd`. |
+| `timeoutMs` | `number` | No | Optional wall-clock budget in ms (no default; role document or this call). |
+| `maxTurns` | `number` | No | Optional turn budget (no default; role document or this call). |
+| `stallTimeoutMs` | `number` | No | Stall watchdog window in ms (default 600000 = 10 minutes of silence; `0` disables it). |
 
 ### `subagent_status`
 
@@ -88,7 +89,7 @@ Send one running task additional guidance by task id. The parent-facing message 
 | `id` | `string` | **Yes** | Task id returned by `subagent` (not the child session id). |
 | `message` | `string` | **Yes** | Non-empty guidance for the running child. |
 
-The interactive equivalent is `/subagent steer <id> <message>`. Steering is scoped to the parent session and is rejected after the child settles, stops, or completes; resume a completed child instead. Messages to one child are sent serially.
+The interactive equivalent is `/subagent steer <id> <message>`. Steering is scoped to the parent session. A message to a task that already settled (completed, failed, or stopped at a budget limit) is a **Continuation Message**: it starts a new run of the same child session with a fresh budget and returns a new task id linked by `revivedFrom`. Messages to one child are sent serially.
 
 Each wire message includes an internal steering reference so receipts remain separate even when two messages have identical guidance. Receipts distinguish **delivered** (the child emitted the corresponding user `message_end` within 3 seconds), **handled** (an input handler consumed it), and **queued** (Pi accepted the RPC command but delivery was not observed within 3 seconds). `queued` does not claim the model read or followed the guidance. The extension does not automatically retry, restart, or recover a task after a steering failure.
 

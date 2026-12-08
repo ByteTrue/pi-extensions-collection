@@ -199,6 +199,27 @@ describe("subagent completion delivery", () => {
     await subagentManager.clearSession(sessionId);
   });
 
+  it("reports a run that stopped at a budget limit as failed, never as stopped or completed", async () => {
+    const sessionId = "subagent-mixed-batch";
+    const runtime = harness();
+    await runtime.handlers.get("session_start")?.({}, ctxFor(sessionId));
+    await runtime.handlers.get("agent_start")?.();
+    subagentManager.register(task("sub_ok", sessionId));
+    subagentManager.complete("sub_ok", "fine", false);
+    subagentManager.register(task("sub_capped", sessionId));
+    subagentManager.complete("sub_capped", "partial answer", true, false, { reason: "max_turns", text: "reached maximum limit of 2 turns (turns: 2)" });
+
+    await runtime.handlers.get("agent_settled")?.({ aborted: false });
+
+    const content = runtime.sent[0]?.content ?? "";
+    // The grouped header keeps the host's "completed" wording (a group is settled); the body counts failures.
+    expect(content).toContain("2 background subagent tasks completed, 1 failed");
+    expect(content).toContain("⚠️ [Subagent task sub_capped failed: reached maximum limit of 2 turns (turns: 2) — partial output available]");
+    expect(content).toContain('subagent_steer({ id: "sub_capped", message: "Continue remaining work" })');
+    expect(content).not.toContain("sub_capped stopped:");
+    await subagentManager.clearSession(sessionId);
+  });
+
   it("delivers a large result by readable file pointer without summary omission", async () => {
     const sessionId = "subagent-result-file-notice";
     const runtime = harness();

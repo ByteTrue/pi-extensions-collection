@@ -1,8 +1,8 @@
 import { afterEach, describe, expect, it } from "vitest";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
-import subagentExtension, { runSubagentCommand, subagentManager, type JsonObject, type PiToolResult } from "./subagent.js";
+import { join, resolve } from "node:path";
+import subagentExtension, { runSubagentCommand, subagentManager, SUBAGENT_ORPHAN_DIR, type JsonObject, type PiToolResult } from "./subagent.js";
 
 type CommandContext = Parameters<typeof runSubagentCommand>[0];
 
@@ -37,6 +37,17 @@ const log = (value) => fs.appendFileSync(process.env.FAKE_PI_LOG, JSON.stringify
 let buffer = "";
 let steerCount = 0;
 const write = (value) => process.stdout.write(JSON.stringify(value) + "\n");
+// A settling child leaves a transcript behind, so its parent can continue it later.
+const path = require("node:path");
+const args = process.argv;
+if (process.env.FAKE_PI_SETTLE_AFTER_PROMPT === "1") log({ type: "argv", argv: args.slice(2) });
+const sessionId = args[args.indexOf("--session-id") + 1];
+if (process.env.FAKE_PI_SETTLE_AFTER_PROMPT === "1" && args.includes("--session-id") && process.env.PI_CODING_AGENT_DIR) {
+  const safe = "--" + process.cwd().replace(/^[/\\]/, "").replace(/[/\\:]/g, "-") + "--";
+  const sessionDir = path.join(process.env.PI_CODING_AGENT_DIR, "sessions", safe);
+  fs.mkdirSync(sessionDir, { recursive: true });
+  fs.writeFileSync(path.join(sessionDir, "2026-12-08T00-00-00-000Z_" + sessionId + ".jsonl"), "{}\n");
+}
 process.stdin.on("data", (chunk) => {
   buffer += chunk.toString("utf8");
   let newline;
@@ -93,7 +104,7 @@ async function waitFor(check: () => boolean): Promise<void> {
   }
 }
 
-function loggedEntries(logFile: string): Array<{ type?: string; message?: string }> {
+function loggedEntries(logFile: string): Array<{ type?: string; message?: string; argv?: string[] }> {
   const text = readFileSync(logFile, "utf8").trim();
   return text ? text.split("\n").map((line) => JSON.parse(line)) : [];
 }
@@ -102,7 +113,7 @@ describe("subagent steering", () => {
   const dirs: string[] = [];
   const sessions = new Set<string>();
   const previousEnv = new Map(
-    ["PI_CLI_JS", "FAKE_PI_LOG", "FAKE_PI_DELAY_FIRST_DELIVERY", "FAKE_PI_SKIP_DELIVERY", "FAKE_PI_SETTLE_AFTER_PROMPT", "FAKE_PI_HOLD_EXIT", "FAKE_PI_REJECT_STEER", "FAKE_PI_IGNORE_STEER", "FAKE_PI_EXIT_ON_STEER", "FAKE_PI_HANDLE_STEER", "FAKE_PI_SETTLE_ON_STEER", "FAKE_PI_LATE_FIRST_DELIVERY", "FAKE_PI_SKIP_SECOND_DELIVERY"]
+    ["PI_CLI_JS", "PI_CODING_AGENT_DIR", "FAKE_PI_LOG", "FAKE_PI_DELAY_FIRST_DELIVERY", "FAKE_PI_SKIP_DELIVERY", "FAKE_PI_SETTLE_AFTER_PROMPT", "FAKE_PI_HOLD_EXIT", "FAKE_PI_REJECT_STEER", "FAKE_PI_IGNORE_STEER", "FAKE_PI_EXIT_ON_STEER", "FAKE_PI_HANDLE_STEER", "FAKE_PI_SETTLE_ON_STEER", "FAKE_PI_LATE_FIRST_DELIVERY", "FAKE_PI_SKIP_SECOND_DELIVERY"]
       .map((key) => [key, process.env[key]] as const),
   );
 
@@ -116,7 +127,7 @@ describe("subagent steering", () => {
     for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true });
   });
 
-  async function launchFake(name: string, parentSessionId: string) {
+  async function launchFake(name: string, parentSessionId: string, extra: Record<string, unknown> = {}) {
     const dir = mkdtempSync(join(tmpdir(), `subagent-${name}-`));
     dirs.push(dir);
     const logFile = join(dir, "commands.jsonl");
@@ -130,7 +141,7 @@ describe("subagent steering", () => {
     const ctx = { cwd: dir, sessionManager: { getSessionId: () => parentSessionId } };
     const launched = await tools.get("subagent")!.execute(
       `launch-${name}`,
-      { task: "keep working", agent: "explore", description: name },
+      { task: "keep working", agent: "explore", description: name, ...extra },
       undefined,
       undefined,
       ctx,
@@ -210,6 +221,109 @@ describe("subagent steering", () => {
     expect(notices).toEqual([`Delivered steering to ${taskId}.`]);
     const commands = readFileSync(logFile, "utf8").trim().split("\n").map((line) => JSON.parse(line));
     expect(commands.at(-1)).toMatchObject({ type: "steer", message: expect.stringContaining("Use the shared parser") });
+  });
+
+  it("continues a settled task through /subagent steer (a Continuation Message starts a new run)", async () => {
+    process.env.FAKE_PI_SETTLE_AFTER_PROMPT = "1";
+    const agentDir = mkdtempSync(join(tmpdir(), "steer-continuation-agent-"));
+    dirs.push(agentDir);
+    process.env.PI_CODING_AGENT_DIR = agentDir;
+    const { tools, ctx, logFile, taskId } = await launchFake("steer-continuation", "steer-continuation-parent", { tools: ["read"] });
+    await subagentManager.get(taskId)!.done;
+    expect(subagentManager.get(taskId)!.status).toBe("succeeded");
+    // The run directory carries the private sidecar a later Pi process rehydrates from.
+    const sidecar = JSON.parse(readFileSync(join(subagentManager.get(taskId)!.asyncRun!.dir, "continuation.json"), "utf8")) as Record<string, unknown>;
+    expect(sidecar).toMatchObject({ taskId, parentSessionId: "steer-continuation-parent", sessionId: subagentManager.get(taskId)!.sessionId, tools: ["read"] });
+
+    const notices: string[] = [];
+    await runSubagentCommand({ ...ctx, ui: { notify: (message: string) => notices.push(message) } } as unknown as CommandContext, `steer ${taskId} Continue remaining work`);
+
+    expect(notices).toEqual([expect.stringMatching(new RegExp(`^Task ${taskId} already settled \\(succeeded\\); sent as a Continuation Message — new task ID: sub_[0-9a-f]{12}\\.$`))]);
+    const continued = subagentManager.list("steer-continuation-parent").find((task) => task.revivedFrom === taskId);
+    expect(continued).toBeDefined();
+    expect(continued?.sessionId).toBe(subagentManager.get(taskId)!.sessionId);
+    await waitFor(() => loggedEntries(logFile).filter((entry) => entry.type === "prompt").length === 2);
+    const prompts = loggedEntries(logFile).filter((entry) => entry.type === "prompt");
+    expect(prompts).toHaveLength(2);
+    expect(prompts[0]?.message).toContain("keep working");
+    expect(prompts[1]?.message).toContain("Continue remaining work");
+    // The new run keeps the original call's tool restriction (model and thinking come from the role).
+    const argvs = loggedEntries(logFile).flatMap((entry) => (entry.type === "argv" && entry.argv ? [entry.argv] : []));
+    expect(argvs).toHaveLength(2);
+    for (const argv of argvs) {
+      expect(argv).toContain("read");
+      expect(argv[argv.indexOf("--tools") + 1]).toBe("read");
+    }
+  });
+
+  it("continues an interrupted run after a restart by rehydrating it from its run directory", async () => {
+    process.env.FAKE_PI_SETTLE_AFTER_PROMPT = "1";
+    const agentDir = mkdtempSync(join(tmpdir(), "steer-rehydrate-agent-"));
+    dirs.push(agentDir);
+    process.env.PI_CODING_AGENT_DIR = agentDir;
+    const parentSessionId = "steer-rehydrate-parent";
+    sessions.add(parentSessionId);
+
+    // A run that the previous Pi process left behind: its owner died, the reaper marked it
+    // interrupted, and the in-memory task record is gone.
+    const runDir = mkdtempSync(join(SUBAGENT_ORPHAN_DIR, "run-12345-"));
+    dirs.push(runDir);
+    const cwd = mkdtempSync(join(tmpdir(), "steer-rehydrate-cwd-"));
+    dirs.push(cwd);
+    const childSessionId = "sub_abcdefabcdef";
+    const interruptedId = "sub_1234567890ab";
+    const sessionFile = join(agentDir, "sessions", "x", "2026-12-08T00-00-00-000Z_" + childSessionId + ".jsonl");
+    writeFileSync(join(runDir, "status.json"), JSON.stringify({ state: "failed", partial: true, limitReason: "interrupted", pid: 12345, startedAt: "2026-12-08T00:00:00.000Z", endedAt: "2026-12-08T00:30:00.000Z", steps: [{ agent: "explore", status: "failed", sessionFile }] }));
+    writeFileSync(join(runDir, "continuation.json"), JSON.stringify({ taskId: interruptedId, parentSessionId, agent: "explore", description: "interrupted work", cwd, sessionId: childSessionId, budget: { maxTurns: 3 }, tools: ["read"], startedAt: "2026-12-08T00:00:00.000Z" }));
+    mkdirSync(join(agentDir, "subagent-sessions"), { recursive: true });
+    writeFileSync(join(agentDir, "subagent-sessions", childSessionId + ".json"), JSON.stringify({ parentSessionId, cwd }));
+    const sessionDir = join(agentDir, "sessions", "--" + resolve(cwd).replace(/^[/\\]/, "").replace(/[/\\:]/g, "-") + "--");
+    mkdirSync(sessionDir, { recursive: true });
+    writeFileSync(join(sessionDir, "2026-12-08T00-00-00-000Z_" + childSessionId + ".jsonl"), "{}\n");
+
+    const dir = mkdtempSync(join(tmpdir(), "subagent-steer-rehydrate-"));
+    dirs.push(dir);
+    const logFile = join(dir, "commands.jsonl");
+    writeFileSync(logFile, "");
+    writeFileSync(join(dir, "fake-pi.cjs"), RPC_FAKE_PI);
+    process.env.PI_CLI_JS = join(dir, "fake-pi.cjs");
+    process.env.FAKE_PI_LOG = logFile;
+    const tools = registerTools();
+    const ctx = { cwd: dir, sessionManager: { getSessionId: () => parentSessionId } };
+    expect(subagentManager.get(interruptedId)).toBeUndefined();
+
+    const result = await tools.get("subagent_steer")!.execute("steer-1", { id: interruptedId, message: "Continue remaining work" }, undefined, undefined, ctx);
+
+    expect(result.content[0]?.text).toContain("already settled (failed); the message was sent as a Continuation Message");
+    const details = result.details as { id: string; revivedFrom?: string; sessionId?: string };
+    expect(details.revivedFrom).toBe(interruptedId);
+    expect(details.sessionId).toBe(childSessionId);
+    const continued = subagentManager.get(details.id)!;
+    await continued.done;
+    expect(continued.revivedFrom).toBe(interruptedId);
+    expect(continued.budget?.maxTurns).toBe(3);
+    const argv = loggedEntries(logFile).find((entry) => entry.type === "argv")?.argv ?? [];
+    expect(argv[argv.indexOf("--session") + 1]).toBe(join(sessionDir, "2026-12-08T00-00-00-000Z_" + childSessionId + ".jsonl"));
+    expect(argv[argv.indexOf("--tools") + 1]).toBe("read");
+  });
+
+  it("does not rehydrate a run that is not its own interrupted one", async () => {
+    process.env.FAKE_PI_SETTLE_AFTER_PROMPT = "1";
+    const agentDir = mkdtempSync(join(tmpdir(), "steer-rehydrate-guard-agent-"));
+    dirs.push(agentDir);
+    process.env.PI_CODING_AGENT_DIR = agentDir;
+    const runDir = mkdtempSync(join(SUBAGENT_ORPHAN_DIR, "run-12346-"));
+    dirs.push(runDir);
+    writeFileSync(join(runDir, "status.json"), JSON.stringify({ state: "running", steps: [{ agent: "explore", status: "running" }] }));
+    writeFileSync(join(runDir, "continuation.json"), JSON.stringify({ taskId: "sub_live00000001", parentSessionId: "steer-rehydrate-guard", sessionId: "sub_abcdefabcdef", description: "live", cwd: runDir }));
+    const tools = registerTools();
+    const ctx = { cwd: runDir, sessionManager: { getSessionId: () => "steer-rehydrate-guard" } };
+    await expect(tools.get("subagent_steer")!.execute("steer-1", { id: "sub_live00000001", message: "Continue remaining work" }, undefined, undefined, ctx)).rejects.toThrow('No subagent task found with id "sub_live00000001"');
+    expect(subagentManager.get("sub_live00000001")).toBeUndefined();
+
+    // Another parent session cannot continue it either, even once the reaper marked it interrupted.
+    writeFileSync(join(runDir, "status.json"), JSON.stringify({ state: "failed", partial: true, limitReason: "interrupted", steps: [{ agent: "explore", status: "failed" }] }));
+    await expect(tools.get("subagent_steer")!.execute("steer-2", { id: "sub_live00000001", message: "Continue remaining work" }, undefined, undefined, { ...ctx, sessionManager: { getSessionId: () => "other-parent" } })).rejects.toThrow('No subagent task found with id "sub_live00000001"');
   });
 
   it("serializes concurrent steering and acknowledges each message separately", async () => {

@@ -1,6 +1,6 @@
 # ADR 0001: Run subagents over persistent Pi RPC
 
-- Status: Accepted
+- Status: Accepted (budget reset and steering after settlement amended by ADR 0002)
 - Date: 2026-12-03
 
 ## Context
@@ -21,7 +21,7 @@ Report three receipts:
 - `handled`: Pi reported that an input handler consumed the command.
 - `queued`: Pi accepted the command, but delivery was not observed within 3 seconds. This is not a model-consumption guarantee.
 
-Do not automatically retry, pause, revive, or restart after a steering failure. Do not reset timeout or turn budgets. Reject new steering after `agent_settled`, during shutdown, and after completion; resume a completed child instead. On `agent_settled`, close stdin and keep process close as the final cleanup boundary.
+Do not automatically retry, pause, revive, or restart after a steering failure. A Steer Message does not extend the running run's budgets; each run has its own budget (ADR 0002). Reject new steering after `agent_settled`, during shutdown, and after completion; a message to a settled task is a Continuation Message that starts a new run (ADR 0002). On `agent_settled`, close stdin and keep process close as the final cleanup boundary.
 
 ## Alternatives considered
 

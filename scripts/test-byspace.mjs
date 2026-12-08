@@ -11,8 +11,17 @@ const piEntry = fileURLToPath(import.meta.resolve("@earendil-works/pi-coding-age
 const cli = process.env.BYSPACE_TEST_PI_CLI ?? join(dirname(piEntry), "bundle", "cli.js");
 const extension = process.env.BYSPACE_TEST_BACKGROUND_TERMINAL
   ?? join(root, "background-terminal", "background-terminal.ts");
+// BySpace's subagent contract test (status.json, launch details, subagent-notify) reads this
+// extension; the Go side that consumes it is tracked separately in the BySpace repo.
+const subagentExtension = process.env.BYSPACE_TEST_SUBAGENT
+  ?? join(root, "subagent", "subagent.ts");
 
-for (const [label, path] of [["BySpace checkout", byspace], ["Pi CLI", cli], ["background-terminal extension", extension]]) {
+for (const [label, path] of [
+  ["BySpace checkout", byspace],
+  ["Pi CLI", cli],
+  ["background-terminal extension", extension],
+  ["subagent extension", subagentExtension],
+]) {
   if (!existsSync(path)) throw new Error(`${label} not found: ${path}`);
 }
 
@@ -22,6 +31,7 @@ const result = spawnSync("go", ["test", "-count=1", "./internal/agent/pi"], {
     ...process.env,
     BYSPACE_TEST_PI_CLI: cli,
     BYSPACE_TEST_BACKGROUND_TERMINAL: extension,
+    BYSPACE_TEST_SUBAGENT: subagentExtension,
   },
   stdio: "inherit",
 });

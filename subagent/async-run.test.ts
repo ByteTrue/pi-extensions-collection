@@ -1,4 +1,5 @@
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { writeFakePiScript } from "./test-helpers/fake-pi.js";
 import { tmpdir } from "node:os";
 import { basename, join, resolve } from "node:path";
 import { expect, it, vi } from "vitest";
@@ -9,18 +10,16 @@ it.each(["normal", "shutdown", "stop-on-shutdown", "resume"])("publishes a live 
   const shutdown = mode === "shutdown" || stopping;
   const resume = mode === "resume" ? "sub_resume_fixture" : undefined;
   const dir = mkdtempSync(join(tmpdir(), "subagent-async-run-"));
-  const child = join(dir, "fake-pi.cjs");
   const released = join(dir, "release");
   const sessionDir = join(dir, "sessions", "--" + resolve(dir).replace(/^[/\\]/, "").replace(/[/\\:]/g, "-") + "--");
   mkdirSync(sessionDir, { recursive: true });
-  writeFileSync(child, [
-    'const fs = require("node:fs");',
+  const child = writeFakePiScript(dir, [
     'const id = process.argv[process.argv.indexOf(process.argv.includes("--session") ? "--session" : "--session-id") + 1];',
     'const file = process.argv.includes("--session") ? id : ' + JSON.stringify(sessionDir + '/') + ' + "test_" + id + ".jsonl";',
     'fs.writeFileSync(file, "{}\\n");',
-    'console.log(JSON.stringify({ type: "agent_start" }));',
-    'const timer = setInterval(() => { if (!fs.existsSync(' + JSON.stringify(released) + ')) return; clearInterval(timer); console.log(JSON.stringify({type:"message_end",message:{role:"assistant",content:[{type:"text",text:"done"}]}})); }, 20);',
-  ].join("\n"));
+    'emit({ type: "agent_start" });',
+    'const timer = setInterval(() => { if (!fs.existsSync(' + JSON.stringify(released) + ')) return; clearInterval(timer); emit({ type: "message_end", message: { role: "assistant", content: [{ type: "text", text: "done" }] } }); }, 20);',
+  ]);
   vi.stubEnv("PI_CLI_JS", child);
   vi.stubEnv("PI_CODING_AGENT_DIR", dir);
   vi.stubEnv("PI_SUBAGENT_CHILD", undefined);

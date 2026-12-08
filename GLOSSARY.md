@@ -13,16 +13,20 @@ Counts of calls in a **Tool group**, broken down by tool name and outcome.
 _Avoid_: Total call count
 
 **Async Run**:
-A background **Subagent Task** execution whose lifecycle state and transcript pointer are published to a retention-managed run directory for external hosts to observe.
+One execution of a **Subagent Task**: a single child process from launch until it settles (completes, fails — including at a limit — or is stopped). Identified by a run id and published to one retention-managed run directory whose lifecycle state and transcript pointer external hosts observe.
 _Avoid_: Paseo run, Paseo task, custom host bridge
 
 **Subagent Task**:
-An isolated child agent session delegated by a parent session to complete one self-contained unit of work and report back via a completion notification.
+One self-contained unit of work delegated by a parent session to an isolated child agent session. The task is durable: it owns its child session and may span several **Async Runs** (the initial launch plus later continuations), each of which reports back via a completion notification.
 _Avoid_: Background process, worker thread
 
 **Steer Message**:
-An instruction sent by a parent session to a running **Subagent Task** that redirects its subsequent behavior without ending or restarting the task.
+An instruction sent by a parent session to a running **Subagent Task** that redirects the subsequent behavior of its current **Async Run** without ending or restarting it.
 _Avoid_: Follow-up message, restart instruction
+
+**Continuation Message**:
+A message sent by a parent session to a settled **Subagent Task** that starts a new **Async Run** continuing the task's child session. Delivered through the same channel as a **Steer Message**; which one applies is decided by whether the task currently has a running **Async Run**.
+_Avoid_: Follow-up message, resume, revive. (The run directory's wire field that links the new run to the continued one keeps the host ecosystem's name, `revivedFrom`; it is a field name, not a term.)
 
 **Background Task**:
 A detached shell command managed by the `background-terminal` extension within a parent session, observable through RPC status snapshots and controllable via `/background`.

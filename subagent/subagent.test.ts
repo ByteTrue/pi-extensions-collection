@@ -10,6 +10,7 @@ import {
   acquireSubagentSession,
   parseAgentFile,
   findAgentDefinition,
+  DEFAULT_STALL_TIMEOUT_MS,
   resolveAgentRole,
   runSubagent,
   buildAgentRosterText,
@@ -25,8 +26,6 @@ import {
   formatSubagentStatus,
   formatSubagentTaskStatus,
   sessionLogPath,
-  DEFAULT_MAX_TURNS,
-  DEFAULT_TIMEOUT_MS,
   type ProgressDetails,
   type RunState,
   type JsonObject,
@@ -35,6 +34,7 @@ import {
 } from "./subagent.js";
 
 import { writeFileSync, unlinkSync, mkdirSync, existsSync, rmSync, readFileSync, mkdtempSync, realpathSync, symlinkSync } from "node:fs";
+import { fakePiScript } from "./test-helpers/fake-pi.js";
 import { join, resolve, dirname } from "node:path";
 import { tmpdir } from "node:os";
 
@@ -417,6 +417,7 @@ describe("subagent unit tests", () => {
       tools: ["read", "grep", "find"],
       maxTurns: 150,
       timeoutMs: 3600000,
+      stallTimeoutMs: 0,
     };
 
     const roleCfg = resolveRunCfg({ agent: "researcher" }, doc, "low", "parent-model");
@@ -425,21 +426,29 @@ describe("subagent unit tests", () => {
     expect(roleCfg.tools).toEqual(["read", "grep", "find"]);
     expect(roleCfg.maxTurns).toBe(150);
     expect(roleCfg.timeoutMs).toBe(3600000);
+    expect(roleCfg.stallTimeoutMs).toBe(0);
 
     const callOverride = resolveRunCfg(
-      { agent: "researcher", maxTurns: 200, timeoutMs: 900000 },
+      { agent: "researcher", maxTurns: 200, timeoutMs: 900000, stallTimeoutMs: 5000 },
       doc,
     );
     expect(callOverride.maxTurns).toBe(200);
     expect(callOverride.timeoutMs).toBe(900000);
+    expect(callOverride.stallTimeoutMs).toBe(5000);
+    // A negative or non-integer value is ignored: the role document's window applies.
+    expect(resolveRunCfg({ agent: "researcher", stallTimeoutMs: -5 }, doc).stallTimeoutMs).toBe(0);
 
     const inheritCfg = resolveRunCfg({}, {}, "low", "parent-model");
     expect(inheritCfg.model).toBe("parent-model:low");
     expect(inheritCfg.thinking).toBe("low");
     expect(inheritCfg.maxTurns).toBeUndefined();
     expect(inheritCfg.timeoutMs).toBeUndefined();
-    expect(DEFAULT_MAX_TURNS).toBe(100);
-    expect(DEFAULT_TIMEOUT_MS).toBe(40 * 60 * 1000);
+    // The stall watchdog is the only default budget (ADR 0002): 10 minutes of silence.
+    expect(inheritCfg.stallTimeoutMs).toBe(DEFAULT_STALL_TIMEOUT_MS);
+    expect(DEFAULT_STALL_TIMEOUT_MS).toBe(10 * 60 * 1000);
+    // No default budgets (ADR 0002): a role document or the call must opt in.
+    expect(roleCfg.maxTurns).toBe(150);
+    expect(resolveRunCfg({ agent: "explore", task: "x", description: "x" }, resolveAgentRole(process.cwd(), "explore")).maxTurns).toBeUndefined();
   });
 
   it("rejects non-positive and non-numeric budgets in documents and calls", () => {
@@ -463,7 +472,9 @@ describe("subagent unit tests", () => {
     const zeroed = normalizeTask({ task: "x", agent: "explore", description: "x", timeoutMs: 0, maxTurns: -3 });
     expect(zeroed.timeoutMs).toBeUndefined();
     expect(zeroed.maxTurns).toBeUndefined();
-    expect({ maxTurns: DEFAULT_MAX_TURNS, timeoutMs: DEFAULT_TIMEOUT_MS }).toEqual({ maxTurns: 100, timeoutMs: 2400000 });
+    const cfg = resolveRunCfg(zeroed, resolveAgentRole(process.cwd(), "explore"));
+    expect(cfg.maxTurns).toBeUndefined();
+    expect(cfg.timeoutMs).toBeUndefined();
   });
 
   it("parses agent frontmatter markdown file", () => {
@@ -1247,8 +1258,7 @@ You are an expert researcher. Read references carefully.
 // A stand-in pi CLI: emits one assistant message_end every 120ms (one "turn"),
 // spawns a long-lived grandchild, and logs everything so tests can verify the
 // process tree actually died after abort.
-const FAKE_PI_CJS = [
-  'const fs = require("node:fs");',
+const FAKE_PI_CJS = fakePiScript([
   'const { spawn } = require("node:child_process");',
   'const logFile = process.env.FAKE_PI_LOG;',
   'const log = (line) => fs.appendFileSync(logFile, line + "\\n");',
@@ -1256,16 +1266,16 @@ const FAKE_PI_CJS = [
   'const gc = spawn(process.execPath, ["-e", "setInterval(function(){}, 1000)"], { stdio: "ignore" });',
   'log("grandchild " + gc.pid);',
   'let n = 0;',
-  'process.stdout.write(JSON.stringify({ type: "agent_start" }) + "\\n");',
+  'emit({ type: "agent_start" });',
   'setInterval(() => {',
   '  n += 1;',
   '  log("turn " + n);',
-  '  if (n > 1) process.stdout.write(JSON.stringify({ type: "turn_start" }) + "\\n");',
-  '  process.stdout.write(JSON.stringify({ type: "message_end", message: { role: "assistant", content: [{ type: "text", text: "turn " + n }], usage: { input: 1, output: 1, cost: { total: 0 }, totalTokens: 2 } } }) + "\\n");',
+  '  if (n > 1) emit({ type: "turn_start" });',
+  '  emit({ type: "message_end", message: { role: "assistant", content: [{ type: "text", text: "turn " + n }], usage: { input: 1, output: 1, cost: { total: 0 }, totalTokens: 2 } } });',
   '}, 120);',
   'process.on("SIGTERM", () => { log("sigterm"); try { process.kill(gc.pid); } catch {} process.exit(0); });',
   'setTimeout(() => { try { process.kill(gc.pid); } catch {} process.exit(0); }, 60000);',
-].join("\n");
+]);
 
 function newRunState(id: string): RunState {
   return {
@@ -1419,7 +1429,7 @@ describe("subagent launch details session pointer (issue 115, fake pi cli)", () 
 });
 
 describe("runPi kill semantics (fake pi cli)", () => {
-  it("aborts at maxTurns, kills the whole process tree, and reports paused exactly once", async () => {
+  it("aborts at maxTurns, kills the whole process tree, and reports the limit exactly once", async () => {
     const dir = mkdtempSync(join(tmpdir(), "subagent-fake-pi-"));
     const fake = join(dir, "fake-pi.cjs");
     const logFile = join(dir, "fake-pi.log");
@@ -1438,19 +1448,15 @@ describe("runPi kill semantics (fake pi cli)", () => {
       );
       const elapsed = Date.now() - t0;
 
-      // Paused is reported immediately (not after the child happens to exit).
-      expect(r.paused).toBe(true);
-      expect(r.failed).toBe(false);
-      expect(state.status).toBe("paused");
+      // The limit is reported immediately (not after the child happens to exit).
+      expect(r.limit?.reason).toBe("max_turns");
+      expect(r.failed).toBe(true);
+      expect(state.status).toBe("failed");
+      expect(state.limitReason).toBe("max_turns");
       expect(state.usage.turns).toBe(2);
       expect(elapsed).toBeLessThan(10_000);
       // Real turn count in the message, not the configured limit.
-      expect(r.output).toContain("reached maximum limit of 2 turns (turns: 2)");
-      expect(r.output).toContain('resume: "' + state.sessionId + '"');
-      expect(r.output).toContain('agent: "tester"');
-      expect(r.output).toContain('description: "Continue remaining work"');
-      // Exactly one paused notification, no duplicate from close.
-      expect(r.output.split("paused:").length - 1).toBe(1);
+      expect(r.limit?.text).toBe("reached maximum limit of 2 turns (turns: 2)");
 
       // The child is really dead: log must stop growing.
       await new Promise((s) => setTimeout(s, 500));
@@ -1488,12 +1494,12 @@ describe("runPi kill semantics (fake pi cli)", () => {
         state,
         () => {},
       );
-      expect(r.paused).toBe(true);
-      expect(state.status).toBe("paused");
-      expect(state.pauseReason).toBe("timeout");
-      // New text: actual elapsed (>= limit) plus the configured limit.
-      expect(r.output).toMatch(/timed out after \d+ms \(limit: 400ms, turns: \d+\)/);
-      expect(r.output.split("paused:").length - 1).toBe(1);
+      expect(r.limit?.reason).toBe("timeout");
+      expect(r.failed).toBe(true);
+      expect(state.status).toBe("failed");
+      expect(state.limitReason).toBe("timeout");
+      // Actual elapsed (>= limit) plus the configured limit.
+      expect(r.limit?.text).toMatch(/^timed out after \d+ms \(limit: 400ms, turns: \d+\)$/);
     } finally {
       if (prev === undefined) delete process.env.PI_CLI_JS;
       else process.env.PI_CLI_JS = prev;

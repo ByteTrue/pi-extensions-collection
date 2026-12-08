@@ -1,5 +1,5 @@
 import { execFileSync, spawn } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { describe, expect, it, vi } from "vitest";
@@ -108,6 +108,41 @@ describe("reapSubagentOrphans", () => {
     } finally {
       killTree(childPid);
       rmSync(journal, { force: true });
+    }
+  });
+
+  it("finalizes a running async-run directory whose owner is dead as an interrupted, partial failure", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "subagent-async-run-interrupted-"));
+    try {
+      const run = join(dir, "run-2147483647-ABC123");
+      mkdirSync(run);
+      const steps = [{ agent: "explore", sessionFile: join(dir, "test_sub_x.jsonl") }];
+      writeFileSync(join(run, "status.json"), JSON.stringify({ state: "running", steps, pid: 2147483647 }));
+      await reapSubagentOrphans(dir);
+      expect(existsSync(run)).toBe(true);
+      expect(JSON.parse(readFileSync(join(run, "status.json"), "utf8"))).toMatchObject({
+        state: "failed",
+        partial: true,
+        limitReason: "interrupted",
+        steps,
+        endedAt: expect.any(Number),
+      });
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("leaves a running async-run directory alone while its owner is alive", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "subagent-async-run-live-"));
+    try {
+      const run = join(dir, `run-${process.pid}-ABC123`);
+      mkdirSync(run);
+      const snapshot = JSON.stringify({ state: "running", steps: [{ agent: "explore" }] });
+      writeFileSync(join(run, "status.json"), snapshot);
+      await reapSubagentOrphans(dir);
+      expect(readFileSync(join(run, "status.json"), "utf8")).toBe(snapshot);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
     }
   });
 

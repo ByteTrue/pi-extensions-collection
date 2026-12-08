@@ -23,6 +23,8 @@ export interface AgentConfig {
   systemPrompt?: string;
   maxTurns?: number;
   timeoutMs?: number;
+  /** Stall watchdog window in ms; 0 disables it. Absent: DEFAULT_STALL_TIMEOUT_MS. */
+  stallTimeoutMs?: number;
 }
 
 export const BUILTIN_AGENTS_DIR = fileURLToPath(new URL("./agents", import.meta.url));
@@ -46,8 +48,8 @@ export const SUBAGENT_GUIDE_PROMPT = [
   "- Global roles: ~/.pi/agent/agents/<role>.md",
   "- Project roles: .pi/agents/<role>.md (requires trusted project; overrides global)",
   "- Built-in roles: explore (read-only codebase search), general (multi-step tasks)",
-  "- Modifying built-in roles (explore, general): create or edit ~/.pi/agent/agents/<role>.md (global) or .pi/agents/<role>.md (project) with the same role name. Partial frontmatter overrides are merged onto the built-in template — any omitted fields (description, tools, system prompt body) automatically keep their built-in defaults, so you can set just `model`, `thinking`, `maxTurns`, or `timeoutMs` without copying the built-in prompt.",
-  "- Supported frontmatter keys: description, model, thinking (off|minimal|low|medium|high|xhigh|max), tools (comma-separated), maxTurns, timeoutMs; Markdown body is the role system prompt.",
+  "- Modifying built-in roles (explore, general): create or edit ~/.pi/agent/agents/<role>.md (global) or .pi/agents/<role>.md (project) with the same role name. Partial frontmatter overrides are merged onto the built-in template — any omitted fields (description, tools, system prompt body) automatically keep their built-in defaults, so you can set just `model`, `thinking`, `maxTurns`, `timeoutMs`, or `stallTimeoutMs` without copying the built-in prompt.",
+  "- Supported frontmatter keys: description, model, thinking (off|minimal|low|medium|high|xhigh|max), tools (comma-separated), maxTurns, timeoutMs, stallTimeoutMs (0 disables the stall watchdog); Markdown body is the role system prompt.",
   "",
   "Help the user inspect or update the built-in role overrides (explore, general) or create/edit a custom role Markdown file directly.",
 ].join("\n");
@@ -64,8 +66,8 @@ function describeActiveRolesForPrompt(cwd: string, projectTrusted: boolean): str
         `model=${config.model ?? "inherit"}`,
         `thinking=${config.thinking ?? "inherit"}`,
         `tools=${config.tools ? config.tools.join(",") : "inherit"}`,
-        `maxTurns=${config.maxTurns ?? DEFAULT_MAX_TURNS}`,
-        `timeoutMs=${config.timeoutMs ?? DEFAULT_TIMEOUT_MS}`,
+        `maxTurns=${config.maxTurns ?? "none"}`,
+        `timeoutMs=${config.timeoutMs ? fmtDur(config.timeoutMs) : "none"}`,
       ];
       return `- ${name} (${parts.join(", ")})`;
     })
@@ -102,13 +104,25 @@ export async function runSubagentCommand(
     if (steerMatch) {
       const targetId = steerMatch[1]!;
       const message = steerMatch[2]?.trim() ?? "";
-      const task = subagentManager.get(targetId);
+      const task =
+        subagentManager.get(targetId) ??
+        rehydrateInterruptedTask(targetId, sessionId) ??
+        subagentManager.get(targetId);
       if (!task || task.parentSessionId !== sessionId) {
         ctx.ui?.notify?.(`No subagent task found with id "${targetId}".`, "warning");
         return;
       }
       if (!message) {
         ctx.ui?.notify?.("Usage: /subagent steer <id> <message>", "warning");
+        return;
+      }
+      if (task.status !== "running") {
+        try {
+          const continued = await continueSettledTask(task, message, ctx);
+          ctx.ui?.notify?.(`Task ${task.id} already settled (${task.status}); sent as a Continuation Message — new task ID: ${continued.id}.`, "info");
+        } catch (error) {
+          ctx.ui?.notify?.(error instanceof Error ? error.message : String(error), "warning");
+        }
         return;
       }
       try {
@@ -236,6 +250,8 @@ export interface SubagentInput {
   id?: string;
   timeoutMs?: number;
   maxTurns?: number;
+  /** Stall watchdog window in ms; 0 disables it. Default: DEFAULT_STALL_TIMEOUT_MS. */
+  stallTimeoutMs?: number;
 }
 
 /** Normalized task: agent and description are guaranteed by normalizeTask. */
@@ -249,6 +265,7 @@ export interface SubagentTaskItem {
   id?: string;
   timeoutMs?: number;
   maxTurns?: number;
+  stallTimeoutMs?: number;
 }
 
 export interface PiRunConfig {
@@ -264,6 +281,8 @@ export interface PiRunConfig {
   resumeSessionFile?: string;
   timeoutMs?: number;
   maxTurns?: number;
+  /** Stall watchdog window in ms; 0 disables it. */
+  stallTimeoutMs?: number;
   env?: Record<string, string>;
 }
 
@@ -283,6 +302,11 @@ export function isValidAgentName(value: string): boolean {
 
 export function parsePositiveInt(v: unknown): number | undefined {
   return typeof v === "number" && Number.isInteger(v) && v > 0 ? v : undefined;
+}
+
+/** Like parsePositiveInt, but keeps 0 (it is meaningful for the stall watchdog: disabled). */
+export function parseNonNegativeInt(v: unknown): number | undefined {
+  return typeof v === "number" && Number.isInteger(v) && v >= 0 ? v : undefined;
 }
 
 export function listDiscoveredAgentNames(cwd: string, projectTrusted = false): string[] {
@@ -313,8 +337,17 @@ const MAX_TOOLS = 256;
 const ABORT_KILL_GRACE_MS = 1500;
 const THROTTLE_MS = 300;
 const MAX_FALLBACK_OUTPUT_CHARS = 8192;
-export const DEFAULT_TIMEOUT_MS = 40 * 60 * 1000; // 40 minutes
-export const DEFAULT_MAX_TURNS = 100; // 100 turns
+// No default turn or wall-clock budget (ADR 0002): a child runs until it settles, until the
+// caller or role document opts into maxTurns / timeoutMs, or until it stops making progress.
+// Progress is any event from the child (a streamed delta, a tool starting or ending, a turn);
+// silence for this long is a stall, handled like any other limit.
+export const DEFAULT_STALL_TIMEOUT_MS = 10 * 60 * 1000; // 10 minutes
+
+/** Child events that count as progress for the stall watchdog. */
+const PROGRESS_EVENTS: ReadonlySet<string> = new Set([
+  "agent_start", "turn_start", "message_start", "message_update", "message_end",
+  "tool_execution_start", "tool_execution_update", "tool_execution_end", "auto_retry_start",
+]);
 const SETTLED_HISTORY_LIMIT = 100;
 const EXIT_BATCH_CHAR_LIMIT = 50_000;
 const RESULT_FILE_CHAR_THRESHOLD = 40_000;
@@ -323,7 +356,29 @@ let toolCallCounter = 0;
 
 // ── State types ───────────────────────────────────────────────────────
 export type RunStatus =
-  "pending" | "running" | "succeeded" | "failed" | "cancelled" | "paused";
+  "pending" | "running" | "succeeded" | "failed" | "cancelled";
+/** Why an Async Run ended at a budget limit (ADR 0002): a resumable failure, never a cancel. */
+export type LimitReason = "max_turns" | "timeout" | "stall" | "interrupted";
+/** A run-level budget; every field is optional (ADR 0002: no defaults). */
+export type SubagentBudget = { maxTurns?: number; timeoutMs?: number; stallTimeoutMs?: number };
+/** Why a run failed at a budget limit, with the parent-facing sentence for it. */
+export type RunLimit = { reason: LimitReason; text: string };
+/** Additive status.json flag per limit reason (pi-subagents vocabulary; "interrupted" is ours). */
+const LIMIT_FLAG: Record<LimitReason, string> = {
+  max_turns: "turnBudgetExceeded",
+  timeout: "timedOut",
+  stall: "stalled",
+  interrupted: "interrupted",
+};
+/** Short label for error messages. */
+const LIMIT_LABEL: Record<LimitReason, string> = {
+  max_turns: "reached max turns",
+  timeout: "timed out",
+  stall: "stalled",
+  interrupted: "was interrupted",
+};
+/** The role a Continuation Message launches with when the settled task carries none. */
+const FALLBACK_ROLE = "general";
 export type ToolStatus = "running" | "succeeded" | "failed";
 
 export interface Usage {
@@ -356,7 +411,7 @@ export interface RunState {
   agentDir?: string;
   step?: number;
   status: RunStatus;
-  pauseReason?: "timeout" | "max_turns";
+  limitReason?: LimitReason;
   startedAt?: number;
   finishedAt?: number;
   finalText: string;
@@ -452,6 +507,23 @@ export function sessionLogPath(
 }
 
 // ── Utilities ─────────────────────────────────────────────────────────
+/** Writes JSON through a sibling temporary file, so a reader never sees a half-written file. */
+function writeJsonAtomic(path: string, value: unknown): void {
+  const temporary = path + ".tmp";
+  writeFileSync(temporary, JSON.stringify(value), { mode: 0o600 });
+  renameSync(temporary, path);
+}
+
+/** Parses a JSON object file; undefined when missing, unreadable, or not an object. */
+function readJsonFile(path: string): JsonObject | undefined {
+  try {
+    const parsed: unknown = JSON.parse(readFileSync(path, "utf8"));
+    return isObj(parsed) ? parsed : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 function isObj(v: unknown): v is JsonObject {
   return typeof v === "object" && v !== null && !Array.isArray(v);
 }
@@ -712,6 +784,8 @@ export function parseAgentFile(filePath: string): AgentConfig {
     // strict positive-integer gate as settings: "maxTurns: abc" is dropped, not 0.
     else if (k === "maxTurns") cfg.maxTurns = parsePositiveInt(Number(v));
     else if (k === "timeoutMs") cfg.timeoutMs = parsePositiveInt(Number(v));
+    // stallTimeoutMs admits 0: a role document can opt out of the stall watchdog.
+    else if (k === "stallTimeoutMs") cfg.stallTimeoutMs = parseNonNegativeInt(Number(v));
   }
   return cfg;
 }
@@ -878,6 +952,9 @@ export function resolveRunCfg(
   const maxTurns = parsePositiveInt(item.maxTurns) ?? parsePositiveInt(agentCfg.maxTurns);
   const rawTimeoutMs = parsePositiveInt(item.timeoutMs) ?? parsePositiveInt(agentCfg.timeoutMs);
   const timeoutMs = rawTimeoutMs === undefined ? undefined : Math.min(rawTimeoutMs, MAX_TIMER_MS);
+  const rawStallTimeoutMs =
+    parseNonNegativeInt(item.stallTimeoutMs) ?? parseNonNegativeInt(agentCfg.stallTimeoutMs) ?? DEFAULT_STALL_TIMEOUT_MS;
+  const stallTimeoutMs = rawStallTimeoutMs === 0 ? 0 : Math.min(rawStallTimeoutMs, MAX_TIMER_MS);
 
   return {
     model: baseModel && thinking ? `${baseModel}:${thinking}` : baseModel || rawModel || undefined,
@@ -889,6 +966,7 @@ export function resolveRunCfg(
     resumeSession: resumeSession || undefined,
     timeoutMs,
     maxTurns,
+    stallTimeoutMs,
   };
 }
 
@@ -1074,6 +1152,8 @@ export function buildChildEnv(cfg?: PiRunConfig): NodeJS.ProcessEnv {
 
 // ── Orphan reaper (SIGKILL/crash) ─────────────────────────────────────
 export const SUBAGENT_ORPHAN_DIR = join(tmpdir(), "pi-subagent");
+/** Run directory names: `run-<owner pid>-<6 random characters>` (mkdtemp). */
+const ORPHAN_RUN_DIR_PATTERN = /^run-([1-9][0-9]{0,9})-[A-Za-z0-9]{6}$/;
 const SHUTDOWN_WAIT_MS = 5_000;
 const MAX_TIMER_MS = 2_147_483_647;
 
@@ -1157,6 +1237,98 @@ export function reapSubagentOrphans(orphanDir = SUBAGENT_ORPHAN_DIR): Promise<vo
   return active;
 }
 
+/**
+ * The private sidecar of a run directory: what a later Pi process needs to rebuild the
+ * in-memory task record and continue an interrupted run (ADR 0002, decision 6). The
+ * host-facing status.json stays free of the parent session id.
+ */
+type ContinuationRecord = Pick<
+  SubagentTaskRecord,
+  "parentSessionId" | "sessionId" | "cwd" | "description" | "agent" | "budget" | "tools" | "startedAt"
+> & { taskId: string };
+
+function continuationRecordPath(runDir: string): string {
+  return join(runDir, "continuation.json");
+}
+
+function writeContinuationRecord(runDir: string, task: SubagentTaskRecord): void {
+  const record: ContinuationRecord = {
+    taskId: task.id,
+    parentSessionId: task.parentSessionId,
+    sessionId: task.sessionId,
+    cwd: task.cwd,
+    description: task.description,
+    agent: task.agent,
+    budget: task.budget,
+    tools: task.tools,
+    startedAt: task.startedAt,
+  };
+  writeJsonAtomic(continuationRecordPath(runDir), record);
+}
+
+/**
+ * Rebuilds the in-memory record of a run the previous Pi process left behind so that a
+ * Continuation Message can start a new run of its child session. Only a run the reaper
+ * marked interrupted qualifies: a live-looking status.json may still belong to a run
+ * another process owns.
+ */
+function rehydrateInterruptedTask(id: string, parentSessionId: string): SubagentTaskRecord | undefined {
+  let entries: string[];
+  try {
+    entries = readdirSync(SUBAGENT_ORPHAN_DIR);
+  } catch {
+    return undefined;
+  }
+  for (const name of entries) {
+    if (!ORPHAN_RUN_DIR_PATTERN.test(name)) continue;
+    const runDir = join(SUBAGENT_ORPHAN_DIR, name);
+    let sidecar: Partial<ContinuationRecord>;
+    try {
+      sidecar = JSON.parse(readFileSync(continuationRecordPath(runDir), "utf8")) as Partial<ContinuationRecord>;
+    } catch {
+      continue;
+    }
+    if (sidecar.taskId !== id || sidecar.parentSessionId !== parentSessionId) continue;
+    const status = readJsonFile(join(runDir, "status.json"));
+    if (!status || status.state !== "failed" || status.limitReason !== "interrupted") return undefined;
+    const record: SubagentTaskRecord = {
+      id,
+      parentSessionId,
+      sessionId: typeof sidecar.sessionId === "string" ? sidecar.sessionId : undefined,
+      cwd: typeof sidecar.cwd === "string" ? sidecar.cwd : undefined,
+      description: typeof sidecar.description === "string" ? sidecar.description : "Interrupted task",
+      agent: typeof sidecar.agent === "string" ? sidecar.agent : undefined,
+      status: "failed",
+      output: "",
+      startedAt: typeof sidecar.startedAt === "number" ? sidecar.startedAt : Date.now(),
+      finishedAt: typeof status.endedAt === "number" ? status.endedAt : undefined,
+      controller: new AbortController(),
+      notifyOnExit: false,
+      done: Promise.resolve(),
+      limitReason: "interrupted",
+      partial: true,
+      budget: sidecar.budget,
+      tools: Array.isArray(sidecar.tools) ? sidecar.tools.filter((t): t is string => typeof t === "string") : undefined,
+      asyncRun: { dir: runDir, settled: true },
+    };
+    subagentManager.register(record);
+    return record;
+  }
+  return undefined;
+}
+
+function finalizeInterruptedRun(runDir: string): void {
+  const statusPath = join(runDir, "status.json");
+  let status: Record<string, unknown>;
+  try {
+    status = JSON.parse(readFileSync(statusPath, "utf8")) as Record<string, unknown>;
+  } catch {
+    return;
+  }
+  if (!isObj(status) || status.state !== "running") return;
+  writeJsonAtomic(statusPath, { ...status, state: "failed", partial: true, limitReason: "interrupted", endedAt: Date.now() });
+}
+
 async function scanSubagentOrphans(orphanDir: string): Promise<void> {
   if (!ensureSubagentOrphanDir(orphanDir)) return;
   let names: string[];
@@ -1167,14 +1339,17 @@ async function scanSubagentOrphans(orphanDir: string): Promise<void> {
   }
   const terminated = new Set<number>();
   for (const name of names) {
-    const runOwner = /^run-([1-9][0-9]{0,9})-[A-Za-z0-9]{6}$/.exec(name);
+    const runOwner = ORPHAN_RUN_DIR_PATTERN.exec(name);
     if (runOwner) {
       const path = join(orphanDir, name);
       try {
         const info = statSync(path);
-        if (info.isDirectory() && Date.now() - info.mtimeMs > 7 * 24 * 60 * 60 * 1000 && subagentAlive(Number(runOwner[1])) === false) {
-          rmSync(path, { recursive: true, force: true });
-        }
+        if (!info.isDirectory() || subagentAlive(Number(runOwner[1])) !== false) continue;
+        // The owner is gone: a host polling status.json would show the run as running forever
+        // (ADR 0002). Settle it as an interrupted, partial failure now; the directory itself is
+        // still retention-managed and deleted after a week.
+        finalizeInterruptedRun(path);
+        if (Date.now() - info.mtimeMs > 7 * 24 * 60 * 60 * 1000) rmSync(path, { recursive: true, force: true });
       } catch {}
       continue;
     }
@@ -1237,7 +1412,7 @@ export function runPi(
   emit: (force?: boolean) => void,
   signal?: AbortSignal,
   onControl?: (control: SubagentRunControl) => void,
-): Promise<{ output: string; failed: boolean; paused?: boolean }> {
+): Promise<{ output: string; failed: boolean; limit?: RunLimit }> {
   return new Promise((resolve) => {
     if (signal?.aborted) {
       state.status = "cancelled";
@@ -1295,8 +1470,8 @@ export function runPi(
     } | undefined;
     let steerChain: Promise<void> = Promise.resolve();
 
-    const timeoutMs = cfg.timeoutMs ?? DEFAULT_TIMEOUT_MS;
-    const maxTurns = cfg.maxTurns ?? DEFAULT_MAX_TURNS;
+    const timeoutMs = cfg.timeoutMs;
+    const maxTurns = cfg.maxTurns;
 
     const childDead = () => cli.exitCode !== null || cli.signalCode !== null;
     const treeAlive = () => {
@@ -1419,7 +1594,7 @@ export function runPi(
 
     const steerNow = async (message: string): Promise<SteerDisposition> => {
       if (agentSettledSeen || aborted || stdinClosed || childDead()) {
-        throw new Error("Subagent is no longer running; start or resume it instead of steering.");
+        throw new Error("Subagent is no longer running; send a Continuation Message with subagent_steer instead.");
       }
       const id = `steer-${++commandCounter}`;
       // Pi's user message_end has no command id. A unique wire marker prevents a
@@ -1464,10 +1639,11 @@ export function runPi(
     };
 
     const onAbort = () => abort();
-    const done = (v: { output: string; failed: boolean; paused?: boolean }) => {
+    const done = (v: { output: string; failed: boolean; limit?: RunLimit }) => {
       if (settled) return;
       settled = true;
       if (timeoutTimer) clearTimeout(timeoutTimer);
+      disarmStall();
       signal?.removeEventListener("abort", onAbort);
       emit();
       resolve(v);
@@ -1481,43 +1657,64 @@ export function runPi(
         : raw;
     };
 
-    const pausedResult = (): {
+    // A budget limit is a resumable failure (ADR 0002): the partial output is kept and the
+    // parent continues the same child session with a Continuation Message (subagent_steer).
+    const limitResult = (reason: LimitReason): {
       output: string;
       failed: boolean;
-      paused: boolean;
+      limit: RunLimit;
     } => {
       const elapsedMs = Math.max(
         0,
         (state.finishedAt ?? Date.now()) - (state.startedAt ?? 0),
       );
-      const reasonText =
-        state.pauseReason === "timeout"
-          ? `timed out after ${fmtDur(elapsedMs)} (limit: ${fmtDur(timeoutMs)}, turns: ${state.usage.turns})`
-          : `reached maximum limit of ${maxTurns} turns (turns: ${state.usage.turns})`;
-      const partialResult = finalize(state, fallbackOutput());
-      const notice = `\n\n---\n⚠️ [Subagent session ${state.sessionId} paused: ${reasonText}]\n💡 To resume this session from where it left off, call: subagent({ agent: ${JSON.stringify(state.agent)}, description: "Continue remaining work", resume: ${JSON.stringify(state.sessionId)}, cwd: ${JSON.stringify(targetCwd)}, task: "Continue the remaining work" })`;
-      return {
-        output: partialResult ? `${partialResult}${notice}` : notice.trim(),
-        failed: false,
-        paused: true,
-      };
+      const text =
+        reason === "timeout"
+          ? `timed out after ${fmtDur(elapsedMs)} (limit: ${timeoutMs === undefined ? "unset" : fmtDur(timeoutMs)}, turns: ${state.usage.turns})`
+          : reason === "stall"
+            ? `stalled: no progress for ${fmtDur(stallTimeoutMs)} (turns: ${state.usage.turns})`
+            : `reached maximum limit of ${maxTurns ?? 0} turns (turns: ${state.usage.turns})`;
+      return { output: finalize(state, fallbackOutput()), failed: true, limit: { reason, text } };
     };
 
-    const abort = (reason?: "timeout" | "max_turns") => {
+    const abort = (reason?: LimitReason) => {
       if (aborted) return;
       aborted = true;
-      const error = new Error(reason ? `Subagent ${reason === "max_turns" ? "reached max turns" : "timed out"}.` : "Subagent is stopping.");
+      const error = new Error(reason ? `Subagent ${LIMIT_LABEL[reason]}.` : "Subagent is stopping.");
       failSteer(error);
       rejectPendingCommands(error);
-      if (reason) state.pauseReason = reason;
+      if (reason) state.limitReason = reason;
+      disarmStall();
       killSequence();
     };
 
+    // Stall watchdog: re-armed on every progress event. While a tool is executing the child
+    // is silent by design, so the window is paused between tool_execution_start and end.
+    const stallTimeoutMs = cfg.stallTimeoutMs ?? DEFAULT_STALL_TIMEOUT_MS;
+    let stallTimer: ReturnType<typeof setTimeout> | null = null;
+    let activeToolExecs = 0;
+    const disarmStall = () => {
+      if (stallTimer) clearTimeout(stallTimer);
+      stallTimer = null;
+    };
+    const armStall = () => {
+      disarmStall();
+      if (stallTimeoutMs === 0 || aborted) return;
+      stallTimer = setTimeout(() => abort("stall"), stallTimeoutMs);
+      stallTimer?.unref?.();
+    };
+    const noteProgress = () => {
+      if (activeToolExecs > 0) disarmStall();
+      else armStall();
+    };
+
     const startedAt = Date.now();
-    if (timeoutMs > 0) {
-      timeoutTimer = setTimeout(() => abort("timeout"), timeoutMs);
+    if (timeoutMs !== undefined) {
+      // After agent_settled the outcome is decided; a lingering process is just killed.
+      timeoutTimer = setTimeout(() => (agentSettledSeen ? killSequence() : abort("timeout")), timeoutMs);
       timeoutTimer?.unref?.();
     }
+    armStall();
 
     signal?.addEventListener("abort", onAbort, { once: true });
     state.status = "running";
@@ -1538,15 +1735,18 @@ export function runPi(
         }
         return;
       }
+      if (PROGRESS_EVENTS.has(String(evt.type))) {
+        if (evt.type === "tool_execution_start") activeToolExecs += 1;
+        if (evt.type === "tool_execution_end") activeToolExecs = Math.max(0, activeToolExecs - 1);
+        noteProgress();
+        if (evt.type !== "message_start") finalStop = false;
+      }
       if (evt.type === "agent_settled") {
         agentSettledSeen = true;
-        failSteer(new Error("Subagent settled before Pi acknowledged the steering message; resume it instead of steering."));
+        // The child settled: no further progress is expected, so silence is not a stall.
+        disarmStall();
+        failSteer(new Error("Subagent settled before Pi acknowledged the steering message; send a Continuation Message with subagent_steer instead."));
         closeStdin();
-      } else if ([
-        "agent_start", "turn_start", "message_update", "message_end",
-        "tool_execution_start", "tool_execution_update", "tool_execution_end", "auto_retry_start",
-      ].includes(String(evt.type))) {
-        finalStop = false;
       }
       if (evt.type === "message_end" && isObj(evt.message)) {
         if (evt.message.role === "user" && activeSteer && extractText(evt.message.content) === activeSteer.wireMessage) {
@@ -1560,7 +1760,7 @@ export function runPi(
       }
       if (applyEvent(state, evt)) {
         emit(evt.type === "agent_start");
-        if (evt.type === "turn_start" && state.usage.turns >= maxTurns && !aborted) {
+        if (evt.type === "turn_start" && maxTurns !== undefined && state.usage.turns >= maxTurns && !aborted) {
           abort("max_turns");
         }
       }
@@ -1629,9 +1829,9 @@ export function runPi(
         done({ output: finalizeError(state, streamError), failed: true });
         return;
       }
-      if (state.pauseReason) {
-        state.status = "paused";
-        done(pausedResult());
+      if (state.limitReason) {
+        state.status = "failed";
+        done(limitResult(state.limitReason));
         return;
       }
       if (aborted) {
@@ -1826,6 +2026,7 @@ export function normalizeTask(input: SubagentInput): SubagentTaskItem {
       typeof input.maxTurns === "number" && input.maxTurns > 0
         ? input.maxTurns
         : undefined,
+    stallTimeoutMs: parseNonNegativeInt(input.stallTimeoutMs),
   };
 }
 
@@ -1843,7 +2044,7 @@ export interface SubagentTaskRecord {
   parentSessionId: string;
   description: string;
   agent?: string;
-  status: "running" | "succeeded" | "failed" | "cancelled" | "paused";
+  status: "running" | "succeeded" | "failed" | "cancelled";
   output: string;
   startedAt: number;
   finishedAt?: number;
@@ -1851,7 +2052,15 @@ export interface SubagentTaskRecord {
   control?: SubagentRunControl;
   notifyOnExit: boolean;
   done?: Promise<void>;
-  pauseReason?: "timeout" | "max_turns";
+  /** Set when the run ended at a budget limit; the output is partial and the task can be continued. */
+  limitReason?: LimitReason;
+  partial?: boolean;
+  /** Set on a task started by a Continuation Message: the settled task it continues. */
+  revivedFrom?: string;
+  /** The call-level budgets; a Continuation Message applies them to the new run. */
+  budget?: SubagentBudget;
+  /** The call-level tool restriction (undefined = the role's tools); kept by a Continuation Message. */
+  tools?: string[];
   /** Latest streamed progress; the single source for status bar and menu views. */
   progress?: ProgressDetails;
   notificationPending?: boolean;
@@ -1874,12 +2083,26 @@ function publishAsyncRunStatus(task: SubagentTaskRecord): boolean {
   const outcome = asyncRunOutcome(task);
   const state = !task.asyncRun.settled ? "running" : outcome === "completed" ? "complete" : outcome;
   const sessionFile = asyncRunSessionFile(task);
-  const snapshot = JSON.stringify({ state, steps: [{ agent: task.agent ?? "subagent", sessionFile }] });
+  // Additive only: hosts pin the state word and the pointer lines; the limit flags tell a host
+  // (pi-subagents and other RPC hosts) that the failure is resumable. `pid` is the extension host
+  // process, so a later start can tell an orphaned run from a live one.
+  const limitFlags: Record<string, unknown> = {};
+  if (task.limitReason) {
+    limitFlags.partial = true;
+    limitFlags.limitReason = task.limitReason;
+    limitFlags[LIMIT_FLAG[task.limitReason]] = true;
+  }
+  const status: JsonObject = {
+    state,
+    steps: [{ agent: task.agent ?? "subagent", sessionFile }],
+    pid: process.pid,
+    ...limitFlags,
+    ...(task.revivedFrom && { revivedFrom: task.revivedFrom }),
+  };
+  const snapshot = JSON.stringify(status);
   if (snapshot === task.asyncRun.snapshot) return Boolean(sessionFile);
   try {
-    const temporary = join(task.asyncRun.dir, "status.tmp");
-    writeFileSync(temporary, snapshot, { mode: 0o600 });
-    renameSync(temporary, join(task.asyncRun.dir, "status.json"));
+    writeJsonAtomic(join(task.asyncRun.dir, "status.json"), status);
     task.asyncRun.snapshot = snapshot;
     return Boolean(sessionFile);
   } catch {
@@ -1993,7 +2216,7 @@ export function formatSubagentTaskStatus(
     Math.max(0, (task.finishedAt ?? now) - task.startedAt),
   );
   const lines = [
-    `[${task.id}] ${task.agent ?? "subagent"} · ${task.status} · ${elapsed}`,
+    `[${task.id}] ${task.agent ?? "subagent"} · ${task.limitReason ? `failed (${task.limitReason}) — partial output available; continue with subagent_steer` : task.status} · ${elapsed}`,
     `Task: ${task.description}`,
   ];
   const run = task.progress?.runs[0];
@@ -2076,7 +2299,7 @@ export class SubagentTaskManager {
   async steer(id: string, message: string): Promise<SteerDisposition> {
     const task = this.tasks.get(id);
     if (!task || task.status !== "running") {
-      throw new Error(`Subagent task "${id}" is not running; start or resume it instead of steering.`);
+      throw new Error(`Subagent task "${id}" is not running; send a Continuation Message with subagent_steer instead.`);
     }
     const text = message.trim();
     if (!text) throw new Error("Steering message must not be empty.");
@@ -2113,19 +2336,22 @@ export class SubagentTaskManager {
     output: string,
     failed: boolean,
     cancelled = false,
-    paused = false,
+    limit?: RunLimit,
     progress?: ProgressDetails,
   ): void {
     const t = this.tasks.get(id);
     if (!t) return;
     if (progress) t.progress = cloneProgress(progress);
-    t.status = cancelled
-      ? "cancelled"
-      : paused
-        ? "paused"
-        : failed
-          ? "failed"
-          : "succeeded";
+    t.status = cancelled ? "cancelled" : failed ? "failed" : "succeeded";
+    if (limit) {
+      t.limitReason = limit.reason;
+      t.partial = true;
+      const notice = [
+        `⚠️ [Subagent task ${id} failed: ${limit.text} — partial output available]`,
+        `💡 To continue from where it left off, call: subagent_steer({ id: ${JSON.stringify(id)}, message: "Continue remaining work" })`,
+      ].join("\n");
+      output = output ? `${output}\n\n---\n${notice}` : notice;
+    }
     t.output = output;
     t.finishedAt = Date.now();
     delete t.control;
@@ -2217,6 +2443,19 @@ const globalStore = globalThis as unknown as Record<
   symbol,
   Map<string, SubagentTaskRecord> | undefined
 >;
+/**
+ * Starts a new Async Run of a settled task's child session (a Continuation Message, ADR 0002).
+ * Installed by the extension factory, which owns the launch path; `/subagent steer` lives at
+ * module level and reaches the launch path only through this hook.
+ */
+export let continueSettledTask: (
+  task: SubagentTaskRecord,
+  message: string,
+  ctx?: PiExtensionContext,
+) => Promise<{ id: string; details: unknown }> = () => {
+  throw new Error("Subagent continuation is unavailable: the subagent extension is not loaded.");
+};
+
 export const subagentManager: SubagentTaskManager = new SubagentTaskManager(
   (globalStore[SUBAGENT_TASKS_KEY] ??= new Map()),
   true,
@@ -2251,7 +2490,7 @@ export async function runSubagent(
   output: string;
   details: ProgressDetails;
   failed: boolean;
-  paused?: boolean;
+  limit?: RunLimit;
 }> {
   const item = normalizeTask(input);
   if (item.cwd) item.cwd = resolve(cwd, item.cwd);
@@ -2282,11 +2521,11 @@ export async function runSubagent(
     }
   };
 
-  const finish = (output: string, failed: boolean, paused = false) => {
+  const finish = (output: string, failed: boolean, limit?: RunLimit) => {
     closed = true;
     details.final = true;
     details.updatedAt = Date.now();
-    return { output, details: cloneProgress(details), failed, paused };
+    return { output, details: cloneProgress(details), failed, limit };
   };
 
   try {
@@ -2315,7 +2554,7 @@ export async function runSubagent(
       ? buildSubagentPrompt(item.task, agentCfg)
       : ["You are a subagent spawned by another session.", buildSubagentPrompt(item.task, agentCfg)].join("\n\n");
     const result = await runPi(cwd, prompt, runCfg, run, emit, signal, onControl);
-    return finish(result.output, result.failed, Boolean(result.paused));
+    return finish(result.output, result.failed, result.limit);
   } catch (e) {
     const message = e instanceof Error ? e.message : String(e);
     const r = activeRun(details);
@@ -2467,8 +2706,14 @@ export default function subagentExtension(pi: {
   type CompletionMessage = { content: string; tasks: BackgroundSubagentTask[]; summarized: boolean };
   const summaryDetails = (task: BackgroundSubagentTask) =>
     toSummaryDetails(task, sessionLogPath);
+  // A grouped notice keeps the host's "completed" wording (the group has settled); runs that
+  // stopped at a budget limit are counted as failed in the header and spelled out per task below.
+  const batchHeader = (batch: BackgroundSubagentTask[], suffix: string): string => {
+    const failed = batch.filter((task) => task.status === "failed").length;
+    return `${batch.length} background subagent tasks completed${failed > 0 ? `, ${failed} failed` : ""}${suffix}:`;
+  };
   const summarizeCompletionBatches = (batch: BackgroundSubagentTask[]): CompletionMessage[] => {
-    const header = `${batch.length} background subagent tasks completed (full results omitted):`;
+    const header = batchHeader(batch, " (full results omitted)");
     const limit = EXIT_BATCH_CHAR_LIMIT - (batch[0]?.asyncRun ? 100 : 0);
     const messages: CompletionMessage[] = [];
     let content = header;
@@ -2495,7 +2740,7 @@ export default function subagentExtension(pi: {
   };
   const formatCompletionBatches = (batch: BackgroundSubagentTask[]): CompletionMessage[] => {
     if (batch.length === 0) return [];
-    let full = batch.length === 1 ? "" : `${batch.length} background subagent tasks completed:\n\n`;
+    let full = batch.length === 1 ? "" : batchHeader(batch, "") + "\n\n";
     for (let index = 0; index < batch.length; index++) {
       const separator = batch.length > 1 && index > 0 ? "\n\n---\n\n" : "";
       const task = batch[index]!;
@@ -2600,7 +2845,7 @@ export default function subagentExtension(pi: {
   pi.registerTool?.({
     name: "subagent",
     label: "Subagent",
-    description: `Delegate ONE self-contained task to an isolated child agent session. 'agent' is required: pass the name of a role from the roster below, matching its trigger description to the job; roles from .pi/agents/ (project or user) are picked up automatically; project documents load only when the project is trusted. 'description' is a short 3-5 word label shown to the user.\n\n${roster}\n\nThe call returns at once with a task id and child sessionID; the full result arrives later as a new message that starts your next turn — until then, continue with other work or end your turn. Do not sleep, poll, or ask the child for status, and work on tasks that do not overlap with the child's files. To run several tasks at once, make multiple subagent calls in the same message; use subagent_status to check one, subagent_steer to add mid-run guidance, and subagent_stop to stop one. Resume a previous child with its sub_ session id.`,
+    description: `Delegate ONE self-contained task to an isolated child agent session. 'agent' is required: pass the name of a role from the roster below, matching its trigger description to the job; roles from .pi/agents/ (project or user) are picked up automatically; project documents load only when the project is trusted. 'description' is a short 3-5 word label shown to the user.\n\n${roster}\n\nThe call returns at once with a task id and child sessionID; the full result arrives later as a new message that starts your next turn — until then, continue with other work or end your turn. Do not sleep, poll, or ask the child for status, and work on tasks that do not overlap with the child's files. To run several tasks at once, make multiple subagent calls in the same message; use subagent_status to check one, subagent_steer to add mid-run guidance or to continue a task that stopped at a budget limit (a Continuation Message: a new run of the same child session with a fresh budget), and subagent_stop to stop one.`,
     promptSnippet:
       "Delegate a self-contained job to a roster role in an isolated child session; the call returns at once and the result arrives later as a new message.",
     // Positive-first wording (decision 001): state the wait model instead of only forbidding polling.
@@ -2640,28 +2885,40 @@ export default function subagentExtension(pi: {
         resume: {
           type: "string",
           description:
-            "Optional session id (starts with 'sub_') of a stopped child created by this parent session. Ownership and the original cwd are checked; concurrent use is rejected.",
+            "Deprecated: to continue a stopped child, send a Continuation Message with subagent_steer instead (it resumes the same child session in a new run). Optional session id (starts with 'sub_') of a stopped child created by this parent session. Ownership and the original cwd are checked; concurrent use is rejected.",
         },
         timeoutMs: {
           type: "number",
           description:
-            `Optional timeout in milliseconds. Default: ${DEFAULT_TIMEOUT_MS} (${fmtDur(DEFAULT_TIMEOUT_MS)}). A role document's own timeoutMs applies to that role, and this parameter applies to one task. 0 and negative values fall back to the default.`,
+            "Optional wall-clock budget in milliseconds. No default: without it a child runs until it settles or stops making progress. A role document's own timeoutMs applies to that role, and this parameter applies to one Async Run. 0 and negative values are ignored.",
         },
         maxTurns: {
           type: "number",
           description:
-            `Optional maximum turns before pausing. Default: ${DEFAULT_MAX_TURNS}. A role document's own maxTurns applies to that role, and this parameter applies to one task. 0 and negative values fall back to the default.`,
+            "Optional turn budget. No default: without it a child runs until it settles. Hitting it is a resumable failure (partial output kept; continue with subagent_steer). A role document's own maxTurns applies to that role, and this parameter applies to one Async Run. 0 and negative values are ignored.",
+        },
+        stallTimeoutMs: {
+          type: "number",
+          description:
+            "Optional stall watchdog window in milliseconds. Default: 600000 (10m): a child that emits nothing for that long is treated as stalled (a resumable failure; continue with subagent_steer). Streaming deltas and tool events count as progress, and the window is paused while a tool executes. 0 disables the watchdog; negative values are ignored. A role document's own stallTimeoutMs applies to that role.",
         },
       },
       required: ["task", "agent", "description"],
     },
-    execute: async (
-      _id: string,
-      input: SubagentInput,
-      _signal?: AbortSignal,
-      _onUpdate?: (r: PiToolResult) => void,
-      ctx?: PiExtensionContext,
-    ) => {
+    execute: executeSubagent,
+  });
+
+  // Launches one Async Run of a child session: a fresh task, or (continuationOf set) a new run
+  // of a settled task's child session, started by a Continuation Message. The result is
+  // launch-shaped in both cases; a continuation adds `revivedFrom`.
+  async function executeSubagent(
+    _id: string,
+    input: SubagentInput,
+    _signal?: AbortSignal,
+    _onUpdate?: (r: PiToolResult) => void,
+    ctx?: PiExtensionContext,
+    continuationOf?: SubagentTaskRecord,
+  ): Promise<PiToolResult> {
       const cwd = ctx?.cwd ?? process.cwd();
       const inheritedThinking = resolveInheritedThinking();
       const inheritedModel = resolveInheritedModel(ctx);
@@ -2715,11 +2972,17 @@ export default function subagentExtension(pi: {
       };
 
       record.cwd = launchCwd;
+      record.revivedFrom = continuationOf?.id;
+      record.budget = { maxTurns: item.maxTurns, timeoutMs: item.timeoutMs, stallTimeoutMs: item.stallTimeoutMs };
+      record.tools = item.tools;
       try {
         if (ensureSubagentOrphanDir(SUBAGENT_ORPHAN_DIR)) {
           const dir = mkdtempSync(join(SUBAGENT_ORPHAN_DIR, `run-${process.pid}-`));
           if (/[\r\n]/.test(dir)) rmSync(dir, { recursive: true });
-          else record.asyncRun = { dir };
+          else {
+            record.asyncRun = { dir };
+            writeContinuationRecord(dir, record);
+          }
         }
       } catch {}
       subagentManager.register(record);
@@ -2742,7 +3005,7 @@ export default function subagentExtension(pi: {
             res.output,
             res.failed,
             controller.signal.aborted,
-            res.paused,
+            res.limit,
             res.details,
           );
         })
@@ -2765,7 +3028,9 @@ export default function subagentExtension(pi: {
           {
             type: "text",
             text: [
-              `Subagent started (task ID: ${taskId}, sessionID: ${childSessionId}).`,
+              (continuationOf
+                ? `Continuation of settled task ${continuationOf.id} (new task ID: ${taskId}, sessionID: ${childSessionId}).`
+                : `Subagent started (task ID: ${taskId}, sessionID: ${childSessionId}).`),
               "status: running",
               "Its full result will arrive as a new message. Do not sleep, poll, ask it for status, or duplicate its work; continue on non-overlapping tasks, or end your turn if there is nothing else to do.",
             ].join("\n"),
@@ -2780,19 +3045,47 @@ export default function subagentExtension(pi: {
           sessionId: childSessionId,
           cwd: launchCwd,
           ...(record.asyncRun && { mode: "single", runId: taskId, asyncId: taskId, asyncDir: record.asyncRun.dir, results: [] }),
+          ...(continuationOf && { revivedFrom: continuationOf.id }),
         },
       };
-    },
-  });
+  }
+
+  // Continuation Message (ADR 0002): the task settled, so this starts a new Async Run of the
+  // same child session with a fresh budget, linked to the settled task by revivedFrom. Shared by
+  // the subagent_steer tool and the /subagent steer command.
+  continueSettledTask = async (task, message, ctx) => {
+    const continued = await executeSubagent(
+      "continuation",
+      {
+        agent: task.agent ?? FALLBACK_ROLE,
+        task: message,
+        description: `Continue ${task.description}`,
+        cwd: task.cwd,
+        resume: task.sessionId,
+        maxTurns: task.budget?.maxTurns,
+        timeoutMs: task.budget?.timeoutMs,
+        stallTimeoutMs: task.budget?.stallTimeoutMs,
+        tools: task.tools,
+      },
+      undefined,
+      undefined,
+      ctx,
+      task,
+    );
+    return { id: String((continued.details as { id?: string }).id), details: continued.details };
+  };
 
   const findSessionTask = (
     id: string,
     ctx?: PiExtensionContext,
   ): BackgroundSubagentTask | undefined => {
     if (!id) return undefined;
-    const task = subagentManager.get(id);
     const sessionId =
       ctx?.sessionManager?.getSessionId?.() ?? currentSessionId ?? "default";
+    const task =
+      subagentManager.get(id) ??
+      rehydrateInterruptedTask(id, sessionId) ??
+      subagentManager.get(id);
     return task && task.parentSessionId === sessionId ? task : undefined;
   };
 
@@ -2800,13 +3093,13 @@ export default function subagentExtension(pi: {
     name: "subagent_steer",
     label: "Steer Subagent",
     description:
-      "Send mid-run guidance to one running subagent task by id. Pi incorporates it at the next safe point without interrupting the current tool or restarting the task. A queued receipt means Pi accepted the message, not that the model has consumed it; completed tasks must be resumed instead.",
-    promptSnippet: "Steer one running subagent task with additional guidance.",
+      "Send a message to one subagent task by id. To a running task it is a Steer Message: Pi incorporates it at the next safe point without interrupting the current tool or restarting the task (a queued receipt means Pi accepted it, not that the model has consumed it). To a task that already settled — completed, failed, or stopped at a budget limit — it is a Continuation Message: it starts a new run of the same child session with a fresh budget and returns a new task id linked by revivedFrom.",
+    promptSnippet: "Steer one running subagent task, or continue a settled one with a Continuation Message.",
     parameters: {
       type: "object",
       properties: {
         id: { type: "string", description: "Task id from the subagent call." },
-        message: { type: "string", minLength: 1, description: "Guidance to incorporate at the next safe point." },
+        message: { type: "string", minLength: 1, description: "Guidance to incorporate at the next safe point; for a settled task, the continuation request (e.g. 'Continue remaining work')." },
       },
       required: ["id", "message"],
     },
@@ -2820,7 +3113,24 @@ export default function subagentExtension(pi: {
       const task = findSessionTask(String(input?.id ?? "").trim(), ctx);
       if (!task)
         throw new Error(`No subagent task found with id "${input?.id}".`);
-      const disposition = await subagentManager.steer(task.id, String(input?.message ?? ""));
+      const message = String(input?.message ?? "").trim();
+      if (!message) throw new Error("The message must not be empty.");
+      if (task.status !== "running") {
+        const continued = await continueSettledTask(task, message, ctx);
+        return {
+          content: [
+            {
+              type: "text",
+              text: [
+                `Task ${task.id} already settled (${task.status}); the message was sent as a Continuation Message, starting a new run of the same child session (${task.sessionId}).`,
+                `New task ID: ${continued.id}. Its full result will arrive as a new message. Do not sleep, poll, ask it for status, or duplicate its work; continue on non-overlapping tasks, or end your turn if there is nothing else to do.`,
+              ].join("\n"),
+            },
+          ],
+          details: continued.details,
+        };
+      }
+      const disposition = await subagentManager.steer(task.id, message);
       return {
         content: [{ type: "text", text: formatSteerReceipt(task.id, disposition) }],
         details: { ...toMessageDetails(task), steerDisposition: disposition },

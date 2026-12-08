@@ -1,4 +1,5 @@
 import { mkdtempSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { writeFakePiScript } from "./test-helpers/fake-pi.js";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
@@ -12,10 +13,8 @@ import subagentExtension, {
 } from "./subagent.js";
 
 async function executeWithFakePi(cwd: string, input: JsonObject, projectTrusted = true) {
-  const fake = join(cwd, "fake-pi.cjs");
   const log = join(cwd, "child.json");
-  writeFileSync(fake, [
-    'const fs = require("node:fs");',
+  const fake = writeFakePiScript(cwd, [
     'let input = "";',
     'process.stdin.on("data", (chunk) => {',
     '  input += chunk;',
@@ -23,14 +22,14 @@ async function executeWithFakePi(cwd: string, input: JsonObject, projectTrusted 
     '    const command = JSON.parse(line);',
     '    if (command.type !== "prompt") continue;',
     '    fs.writeFileSync(' + JSON.stringify(log) + ', JSON.stringify({ argv: process.argv, input: command.message, cwd: process.cwd() }));',
-    '    process.stdout.write(JSON.stringify({ type: "response", id: command.id, command: "prompt", success: true, data: { disposition: "started" } }) + "\\n");',
-    '    process.stdout.write(JSON.stringify({ type: "agent_start" }) + "\\n");',
-    '    process.stdout.write(JSON.stringify({ type: "message_end", message: { role: "assistant", content: [{ type: "text", text: "done" }], usage: { input: 1, output: 1, cost: { total: 0 }, totalTokens: 2 } } }) + "\\n");',
-    '    process.stdout.write(JSON.stringify({ type: "agent_settled" }) + "\\n");',
+    '    emit({ type: "response", id: command.id, command: "prompt", success: true, data: { disposition: "started" } });',
+    '    emit({ type: "agent_start" });',
+    '    emit({ type: "message_end", message: { role: "assistant", content: [{ type: "text", text: "done" }], usage: { input: 1, output: 1, cost: { total: 0 }, totalTokens: 2 } } });',
+    '    emit({ type: "agent_settled" });',
     '  }',
     '});',
     'process.stdin.on("end", () => process.exit(0));',
-  ].join("\n"));
+  ]);
   const previousCli = process.env.PI_CLI_JS;
   const previousChild = process.env.PI_SUBAGENT_CHILD;
   const previousAgentDir = process.env.PI_CODING_AGENT_DIR;

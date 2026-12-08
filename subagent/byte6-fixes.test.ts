@@ -1,4 +1,5 @@
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { writeFakePiScript } from "./test-helpers/fake-pi.js";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
@@ -21,17 +22,15 @@ afterAll(() => {
 // a real child process exercises the abort-vs-close race (BYTE-6 #17).
 function makeFakePi(dir: string, exitCode: number, delayMs: number): string {
   const log = join(dir, "fake-pi-log.json");
-  const body =
-    'const fs = require("node:fs");\n' +
-    'const log = ' + JSON.stringify(log) + ';\n' +
-    'const args = process.argv.slice(2);\n' +
-    "fs.existsSync(log) || fs.writeFileSync(log, '[]');\n" +
-    "const entries = JSON.parse(fs.readFileSync(log, 'utf8'));\n" +
-    'entries.push({ args, pid: process.pid });\n' +
-    'fs.writeFileSync(log, JSON.stringify(entries));\n' +
-    'setTimeout(() => process.exit(' + exitCode + '), ' + delayMs + ');\n';
-  const file = join(dir, "fake-pi.cjs");
-  writeFileSync(file, body);
+  writeFakePiScript(dir, [
+    'const log = ' + JSON.stringify(log) + ';',
+    'const args = process.argv.slice(2);',
+    "fs.existsSync(log) || fs.writeFileSync(log, '[]');",
+    "const entries = JSON.parse(fs.readFileSync(log, 'utf8'));",
+    'entries.push({ args, pid: process.pid });',
+    'fs.writeFileSync(log, JSON.stringify(entries));',
+    'setTimeout(() => process.exit(' + exitCode + '), ' + delayMs + ');',
+  ]);
   return log;
 }
 
