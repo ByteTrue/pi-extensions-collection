@@ -27,4 +27,4 @@ Pi awaits `session_shutdown` before invalidating the old extension runtime on re
 
 Tool row components can remain in the TUI between invalidation and rebuilding the chat. Their `render()` methods can still run during that interval, outside the catch around invoking `renderCall` and `renderResult`. Clear session-bound references during shutdown, preserve the plain display state retained rows need, and capture settings while the runtime is active. Use a fresh context for replacement-session work (`withSession` for command-driven replacement).
 
-For lifecycle tests, make the harness invalidate context access after awaiting shutdown handlers. Exercise retained component redraws, invalidation, and retained renderers with fresh render state; verify both collapsed and expanded output. The tool-groups harness models this ordering and guards context getters and `pi.getSettings()`.
+For lifecycle tests, make the harness invalidate context access after awaiting shutdown handlers. Exercise retained component redraws, invalidation, and retained renderers with fresh render state; verify both collapsed and expanded output.

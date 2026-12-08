@@ -27,7 +27,7 @@ try {
   ]);
   assert.deepEqual(
     extensions.flatMap((extension) => [...extension.commands.keys()]).sort(),
-    ["background", "goal", "subagent", "subagent-config", "tool-groups"],
+    ["background", "goal", "subagent", "subagent-config"],
   );
   console.log(`${version}: loaded ${extensions.length} extensions`);
 } finally {

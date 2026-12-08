@@ -9,8 +9,7 @@
     "background-terminal",
     "bash-timeout",
     "goal",
-    "subagent",
-    "tool-groups"
+    "subagent"
   ],
   "pi": {
     "extensions": [
@@ -18,8 +17,7 @@
       "./background-terminal/background-terminal.ts",
       "./bash-timeout/bash-timeout.ts",
       "./goal/goal.ts",
-      "./subagent/subagent.ts",
-      "./tool-groups/tool-groups.ts"
+      "./subagent/subagent.ts"
     ]
   },
   "scripts": {
