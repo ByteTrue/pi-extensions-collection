@@ -5,7 +5,8 @@ Read during `/code-review`. Mechanical rules (manifest sync, host-coupled identi
 ## Host-agnostic surfaces
 
 Extensions expose state and control exclusively through Pi's native primitives:
-- `ctx.ui.setStatus`, `ctx.ui.select`, `ctx.ui.input`, `ctx.ui.editor`
+- `ctx.ui.setStatus`, `ctx.ui.select`, `ctx.ui.input`, `ctx.ui.editor`, `ctx.ui.custom`
+- pi-tui components inside a `ctx.ui.custom` dialog, painted with the injected `theme` only — never a pi-coding-agent theme helper, because those read a module-level singleton a second copy of the package never initialises
 - Registered tools and their structured `details` payload
 - Registered slash commands (`pi.registerCommand`)
 - Session custom messages (`pi.sendMessage`) and `run-*` **Async Run** directories

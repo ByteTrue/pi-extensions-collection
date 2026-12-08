@@ -95,8 +95,9 @@ function ctxWithRecorder(
           keybindings: unknown,
           done: (value: unknown) => void,
         ) => DialogComponent | Promise<DialogComponent>,
+        options?: { blocked?: { kind: string; message: string } },
       ) {
-        calls.push({ method: "custom", args: [] });
+        calls.push({ method: "custom", args: [options] });
         let settle!: (value: unknown) => void;
         const settled = new Promise<unknown>((resolve) => {
           settle = resolve;
@@ -436,6 +437,22 @@ describe("askUserExecute — multi-select questions (multiple: true)", () => {
     expect(result.content[0]!.text).toBe(answeredText(["Which targets?", ["Browser"]]));
   });
 
+  it("reports the checklist as blocked on the user's answer", async () => {
+    const { ctx, calls, dialogs } = ctxWithRecorder({});
+    const pending = askUserExecute(multiParams, ctx);
+    const dialog = await untilDialogs(dialogs, 1);
+
+    // The host's built-in selector reports this for every dialog it opens; a
+    // custom component only gets it when the extension asks.
+    expect(calls[0]).toEqual({
+      method: "custom",
+      args: [{ blocked: { kind: "question", message: "Which targets? (select all that apply)" } }],
+    });
+
+    dialog.press(KEY.esc);
+    await pending;
+  });
+
   it("toggles multiple options, always offers Done, and returns ordered labels", async () => {
     const { ctx, dialogs } = ctxWithRecorder({});
     const pending = askUserExecute(multiParams, ctx);
@@ -537,6 +554,8 @@ describe("askUserExecute — multi-select questions (multiple: true)", () => {
     activate(second, "[ ] Other: Deno"); // reopen the editor, then cancel
 
     const third = await untilDialogs(dialogs, 3);
+    // The editor round trip left the highlight on the row the user was on.
+    expect(third.highlighted()).toBe("[ ] Other: Deno");
     const rows = third.list();
     expect(rows).toContain("[✓] ESM — modern Node");
     expect(rows).toContain("[ ] Other: Deno");

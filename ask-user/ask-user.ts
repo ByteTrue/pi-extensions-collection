@@ -269,38 +269,83 @@ type MultiOutcome =
 const CHECKLIST_MAX_VISIBLE = 10;
 const CHECKLIST_HINT = "↑↓ move · enter toggles a row · ✓ Done submits · esc cancel";
 
+/** What a checklist dialog reports when the user leaves it. */
+type ChecklistOutcome = MultiOutcome | { kind: "other" };
+
+/** What an activated row asks for: repaint in place, or leave with an outcome. */
+type ChecklistAction = { kind: "stay" } | ChecklistOutcome;
+
 /**
- * Where the highlight sits. It lives outside the dialog so a checklist reopened
- * after the Other editor starts on the row the user left.
+ * One rendered checklist, shared by both dialog styles. It owns the rows in
+ * display order and the highlight, so a dialog reopened after the Other editor
+ * starts on the row the user left.
  */
-interface ChecklistCursor {
-  index: number;
+interface Checklist {
+  rows(): string[];
+  /** The row the highlight sits on. */
+  readonly index: number;
+  /** Apply an activated row; `undefined` dismisses the whole dialog. */
+  activate(row: string): ChecklistAction | undefined;
 }
 
-/** One rendered checklist: its rows in display order, plus the rows that act. */
-function checklistRows(
+function createChecklist(
   options: AskUserOption[],
   state: QuestionState,
   allowBack: boolean,
-): { rows: string[]; otherRow: string; doneRow: string; customOn: boolean } {
-  const selected = state.pickedLabels;
-  const custom = state.customText;
-  const customOn = state.customChecked && Boolean(custom);
-  const rows = options.map((option) => {
-    const text = option.description ? `${option.label} — ${option.description}` : option.label;
-    return `${selected.has(option.label) ? "[✓]" : "[ ]"} ${text}`;
-  });
-  const otherRow = custom ? `${customOn ? "[✓]" : "[ ]"} Other: ${custom}` : `[ ] ${OTHER_LABEL}`;
+): Checklist {
+  let index = 0;
+  const customOn = (): boolean => state.customChecked && Boolean(state.customText);
+  const otherRow = (): string =>
+    state.customText
+      ? `${customOn() ? "[✓]" : "[ ]"} Other: ${state.customText}`
+      : `[ ] ${OTHER_LABEL}`;
   // Always offer Done, including 0 selected: submitting nothing is a valid
   // answer ("Unanswered").
-  const doneRow = `✓ Done (${selected.size + (customOn ? 1 : 0)} selected)`;
-  rows.push(otherRow, doneRow);
-  if (allowBack) rows.push(BACK_LABEL);
-  return { rows, otherRow, doneRow, customOn };
-}
+  const doneRow = (): string =>
+    `✓ Done (${state.pickedLabels.size + (customOn() ? 1 : 0)} selected)`;
+  const rows = (): string[] => {
+    const rendered = options.map((option) => {
+      const text = option.description ? `${option.label} — ${option.description}` : option.label;
+      return `${state.pickedLabels.has(option.label) ? "[✓]" : "[ ]"} ${text}`;
+    });
+    rendered.push(otherRow(), doneRow());
+    if (allowBack) rendered.push(BACK_LABEL);
+    return rendered;
+  };
 
-/** What a checklist dialog reports when the user leaves it. */
-type ChecklistOutcome = MultiOutcome | { kind: "other" };
+  return {
+    rows,
+    get index() {
+      return index;
+    },
+    activate(row) {
+      const at = rows().indexOf(row);
+      if (at < 0) return undefined;
+      index = at;
+      if (allowBack && row === BACK_LABEL) return { kind: "back" };
+      if (row === doneRow()) {
+        return {
+          kind: "submit",
+          values: multiSelectValues(options, state.pickedLabels, state.customText, customOn()),
+        };
+      }
+      if (row === otherRow()) {
+        // A saved Other answer is unchecked in place; editing the text needs
+        // the host editor, so the dialog closes for that round trip.
+        if (customOn()) {
+          state.customChecked = false;
+          return { kind: "stay" };
+        }
+        return { kind: "other" };
+      }
+      const option = at < options.length ? options[at] : undefined;
+      if (!option) return undefined;
+      if (state.pickedLabels.has(option.label)) state.pickedLabels.delete(option.label);
+      else state.pickedLabels.add(option.label);
+      return { kind: "stay" };
+    },
+  };
+}
 
 /**
  * The whole TUI checklist in one dialog. Enter on an option toggles it in place
@@ -310,12 +355,11 @@ type ChecklistOutcome = MultiOutcome | { kind: "other" };
 function tuiChecklist(
   ctx: ExtensionContext,
   title: string,
-  options: AskUserOption[],
-  state: QuestionState,
-  allowBack: boolean,
-  cursor: ChecklistCursor,
+  checklist: Checklist,
   signal?: AbortSignal,
 ): Promise<ChecklistOutcome | undefined> {
+  // The host reports a dialog's blocking status from its first title line.
+  const [firstLine = title] = title.split(/\r?\n/, 1);
   return withoutWorkingSpinner(ctx, () =>
     ctx.ui.custom<ChecklistOutcome | undefined>((tui, theme, _keybindings, done) => {
       // Built from the injected theme: pi-coding-agent's getSelectListTheme()
@@ -331,43 +375,20 @@ function tuiChecklist(
       let list: SelectList | undefined;
 
       const activate = (row: string): void => {
-        const { rows, otherRow, doneRow, customOn } = checklistRows(options, state, allowBack);
-        const index = rows.indexOf(row);
-        if (index < 0) return done(undefined);
-        cursor.index = index;
-        if (allowBack && row === BACK_LABEL) return done({ kind: "back" });
-        if (row === doneRow) {
-          return done({
-            kind: "submit",
-            values: multiSelectValues(options, state.pickedLabels, state.customText, customOn),
-          });
-        }
-        if (row === otherRow) {
-          // A saved Other answer is unchecked in place; editing the text needs
-          // the host editor, so the dialog closes for that round trip.
-          if (customOn) {
-            state.customChecked = false;
-            repaint();
-            return;
-          }
-          done({ kind: "other" });
-          return;
-        }
-        const option = index < options.length ? options[index] : undefined;
-        if (!option) return done(undefined);
-        if (state.pickedLabels.has(option.label)) state.pickedLabels.delete(option.label);
-        else state.pickedLabels.add(option.label);
+        const action = checklist.activate(row);
+        if (!action) return done(undefined);
+        if (action.kind !== "stay") return done(action);
         repaint();
       };
 
       const build = (): void => {
-        const { rows } = checklistRows(options, state, allowBack);
+        const rows = checklist.rows();
         const next = new SelectList(
           rows.map((row) => ({ value: row, label: row })),
           Math.min(rows.length, CHECKLIST_MAX_VISIBLE),
           listTheme,
         );
-        next.setSelectedIndex(cursor.index);
+        next.setSelectedIndex(checklist.index);
         next.onSelect = (item) => activate(item.value);
         next.onCancel = () => done(undefined);
         list = next;
@@ -385,7 +406,6 @@ function tuiChecklist(
       if (signal?.aborted) done(undefined);
 
       return {
-        capturesViewportInput: true,
         render: (width) => [
           ...header.render(width),
           ...(list ? list.render(width) : []),
@@ -395,11 +415,9 @@ function tuiChecklist(
           list?.handleInput(data);
           tui.requestRender();
         },
-        handleMouse: (event) => {
-          const result = list?.handleMouse(event);
-          if (result?.render) tui.requestRender();
-          return result;
-        },
+        // No mouse handling: pi-tui re-bases a child's `y` per rendered line,
+        // so an event relative to this wrapper would toggle a row other than
+        // the one clicked. The host's own selector is keyboard-only too.
         invalidate: () => {
           list?.invalidate();
           header.invalidate();
@@ -407,8 +425,11 @@ function tuiChecklist(
         },
         dispose: () => signal?.removeEventListener("abort", onAbort),
       };
-    }),
-  );
+    },
+    // The host's own selector reports the dialog as blocked on the user's
+    // answer; a custom component only does that when asked.
+    { blocked: { kind: "question", message: firstLine } },
+  ));
 }
 
 function multiSelectValues(
@@ -422,6 +443,35 @@ function multiSelectValues(
   return values;
 }
 
+/** One checklist round as a `ctx.ui.select` dialog, for modes with no custom UI. */
+async function selectChecklist(
+  ctx: ExtensionContext,
+  title: string,
+  checklist: Checklist,
+  signal?: AbortSignal,
+): Promise<ChecklistAction | undefined> {
+  const row = await selectDialog(ctx, title, checklist.rows(), signal);
+  return row === undefined ? undefined : checklist.activate(row);
+}
+
+/**
+ * The Other round trip shared by both dialog styles: the checklist closes so
+ * the host editor can take the text. `false` means the abort signal ended the
+ * whole dialog; otherwise the caller reopens the checklist on the same row.
+ */
+async function collectOtherText(
+  ctx: ExtensionContext,
+  title: string,
+  state: QuestionState,
+  signal?: AbortSignal,
+): Promise<boolean> {
+  const text = await collectFreeform(title, ctx, state.customText, signal);
+  if (text === undefined) return !signal?.aborted;
+  state.customText = text || undefined;
+  state.customChecked = Boolean(text);
+  return true;
+}
+
 async function multiSelectDialog(
   ctx: ExtensionContext,
   title: string,
@@ -431,66 +481,23 @@ async function multiSelectDialog(
   signal?: AbortSignal,
 ): Promise<MultiOutcome | undefined> {
   // Keep drafts on the question itself so Back preserves picks and Other text.
+  const checklist = createChecklist(options, state, allowBack);
   // Modes without custom UI (RPC, print) cannot repaint a dialog in place, so
   // they keep the selector loop: one `ctx.ui.select` per rendered checklist.
-  if (ctx.mode !== "tui") return multiSelectLoop(ctx, title, options, state, allowBack, signal);
+  const show = (): Promise<ChecklistAction | undefined> =>
+    ctx.mode === "tui"
+      ? tuiChecklist(ctx, title, checklist, signal)
+      : selectChecklist(ctx, title, checklist, signal);
 
-  const cursor: ChecklistCursor = { index: 0 };
   while (true) {
-    const outcome = await tuiChecklist(ctx, title, options, state, allowBack, cursor, signal);
-    if (!outcome) return undefined;
-    if (outcome.kind !== "other") return outcome;
-    // The Other row needs the host editor: close the checklist, collect the
-    // text, then reopen on the same row.
-    const text = await collectFreeform(title, ctx, state.customText, signal);
-    if (text === undefined) {
-      if (signal?.aborted) return undefined;
+    const action = await show();
+    if (!action) return undefined;
+    if (action.kind === "stay") continue;
+    if (action.kind === "other") {
+      if (!(await collectOtherText(ctx, title, state, signal))) return undefined;
       continue;
     }
-    state.customText = text || undefined;
-    state.customChecked = Boolean(text);
-  }
-}
-
-/** The checklist as a loop of `ctx.ui.select` dialogs, for modes with no custom UI. */
-async function multiSelectLoop(
-  ctx: ExtensionContext,
-  title: string,
-  options: AskUserOption[],
-  state: QuestionState,
-  allowBack: boolean,
-  signal?: AbortSignal,
-): Promise<MultiOutcome | undefined> {
-  while (true) {
-    const { rows, otherRow, doneRow, customOn } = checklistRows(options, state, allowBack);
-    const selectedRow = await selectDialog(ctx, title, rows, signal);
-    if (selectedRow === undefined) return undefined;
-    if (allowBack && selectedRow === BACK_LABEL) return { kind: "back" };
-    if (selectedRow === doneRow) {
-      return {
-        kind: "submit",
-        values: multiSelectValues(options, state.pickedLabels, state.customText, customOn),
-      };
-    }
-    if (selectedRow === otherRow) {
-      if (customOn) {
-        state.customChecked = false;
-        continue;
-      }
-      const text = await collectFreeform(title, ctx, state.customText, signal);
-      if (text === undefined) {
-        if (signal?.aborted) return undefined;
-        continue;
-      }
-      state.customText = text || undefined;
-      state.customChecked = Boolean(text);
-      continue;
-    }
-    const index = rows.indexOf(selectedRow);
-    const option = index >= 0 && index < options.length ? options[index] : undefined;
-    if (!option) return undefined;
-    if (state.pickedLabels.has(option.label)) state.pickedLabels.delete(option.label);
-    else state.pickedLabels.add(option.label);
+    return action;
   }
 }
 

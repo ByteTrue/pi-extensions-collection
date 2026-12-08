@@ -22,9 +22,10 @@ Reach for this when a change touches what an RPC host reads — a run directory'
 On Windows, Git Bash's `/tmp` and Node's `C:\tmp` are different directories: pipe `curl` into `node` instead of writing a file from one and reading it from the other.
 
 ## Session replacement and retained renderers
+## Session replacement
 
 Pi awaits `session_shutdown` before invalidating the old extension runtime on reload, new session, resume, fork, and quit. Replacement loads a new extension instance. Captured old `ctx` and session-bound `pi` APIs then throw when accessed; optional chaining only checks whether an object exists.
 
-Tool row components can remain in the TUI between invalidation and rebuilding the chat. Their `render()` methods can still run during that interval, outside the catch around invoking `renderCall` and `renderResult`. Clear session-bound references during shutdown, preserve the plain display state retained rows need, and capture settings while the runtime is active. Use a fresh context for replacement-session work (`withSession` for command-driven replacement).
+Clear session-bound references during shutdown, and use a fresh context for replacement-session work (`withSession` for command-driven replacement).
 
-For lifecycle tests, make the harness invalidate context access after awaiting shutdown handlers. Exercise retained component redraws, invalidation, and retained renderers with fresh render state; verify both collapsed and expanded output.
+For lifecycle tests, make the harness invalidate context access after awaiting shutdown handlers.
