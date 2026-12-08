@@ -17,6 +17,8 @@ Keep host-specific adaptation in the host consumer, never in the extension.
 
 Mock the host API in every test that asserts on its result, and cover each shape the API can return: see `shellConfig()` in `background-terminal/test-helpers.ts`. A test that reads the real host value passes on the machine it was written on and fails first on the host it never ran on. Tests that deliberately exercise the real host (the `real local shell` and `environment command transport` blocks in `background-terminal/execution.test.ts`) are the exception; keep them few and named for what they exercise.
 
+Record every argument the code under test passes, dialog options included: a fake that drops them lets a broken contract pass every test — a `ctx.ui.custom` fake that ignored `options` let a dialog stop reporting its blocked status unnoticed.
+
 Never let two test files share a directory under the OS temp directory. Vitest runs test files in parallel workers, so one file's cleanup or sweep deletes another file's fixtures. Create a root with `mkdtempSync(join(tmpdir(), …))`; when the code under test keeps its state in a fixed path there, isolate `tmpdir()` per file instead, as `isolatedTmpdir()` in `background-terminal/test-helpers.ts` does.
 
 ## Contract and README co-update

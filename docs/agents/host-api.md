@@ -21,7 +21,17 @@ Reach for this when a change touches what an RPC host reads — a run directory'
 
 On Windows, Git Bash's `/tmp` and Node's `C:\tmp` are different directories: pipe `curl` into `node` instead of writing a file from one and reading it from the other.
 
-## Session replacement and retained renderers
+## Custom TUI dialogs
+
+`ctx.ui.custom(factory, options)` is the only stateful dialog surface. The host builds a fresh `ctx.ui.select` selector per call and always starts it on the first row, so a dialog whose highlight or state has to survive a repaint owns a component instead. Modes other than `tui` have no custom UI; keep a `ctx.ui.select` path for them.
+
+- `factory(tui, theme, keybindings, done)` returns a `Component` (`render(width)`, `handleInput?(data)`, `invalidate()`). `done(result)` settles the call idempotently, disposes the component, and hides an overlay.
+- Pass `options.blocked` (`{ kind: "question", message: <first title line> }`) for a dialog that waits on the user. The host's built-in selector reports it; a custom component stays silent without it.
+- Mouse events are relative to the component that receives them, and pi-tui re-bases a child's `y` per rendered line, so forwarding `handleMouse` from a wrapper with a header hits the wrong row. The host's own selector is keyboard-only.
+- Paint with the injected `theme`. pi-coding-agent's theme helpers (`getSelectListTheme()`) read a module-level singleton that a second copy of the package never initialises.
+- `SelectList` renders one truncated line per item and has no multi-select: keep the selection state in the extension, rebuild the list on change, and call `setSelectedIndex` to hold the highlight.
+- `render(width)` gets a width and never a height. In an overlay, content taller than `maxHeight` is truncated at the bottom, so slice and scroll inside the component.
+
 ## Session replacement
 
 Pi awaits `session_shutdown` before invalidating the old extension runtime on reload, new session, resume, fork, and quit. Replacement loads a new extension instance. Captured old `ctx` and session-bound `pi` APIs then throw when accessed; optional chaining only checks whether an object exists.
