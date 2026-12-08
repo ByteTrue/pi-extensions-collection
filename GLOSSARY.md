@@ -18,7 +18,7 @@ _Avoid_: Follow-up message, restart instruction
 
 **Continuation Message**:
 A message sent by a parent session to a settled **Subagent Task** that starts a new **Async Run** continuing the task's child session. Delivered through the same channel as a **Steer Message**; which one applies is decided by whether the task currently has a running **Async Run**.
-_Avoid_: Follow-up message, resume, revive. (The run directory's wire field that links the new run to the continued one keeps the host ecosystem's name, `revivedFrom`; it is a field name, not a term.)
+_Avoid_: Follow-up message, resume, revive. (The run directory's wire field that links the new run to the continued one is `revivedFrom`, the host ecosystem's name for it.)
 
 **Background Task**:
 A detached shell command managed by the `background-terminal` extension within a parent session, observable through RPC status snapshots and controllable via `/background`.

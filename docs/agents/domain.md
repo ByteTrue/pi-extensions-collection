@@ -8,7 +8,7 @@ Read `GLOSSARY.md`, then any ADRs in `docs/adr/` that touch the area you are wor
 
 ## Use the glossary
 
-Use the defined terms when naming domain concepts in issues, proposals, code, and explanations. If a needed concept is missing, check whether it belongs to the domain before proposing a glossary addition.
+Use the defined terms when naming domain concepts in issues, proposals, code, and explanations; a field name on a host-facing contract keeps the host's spelling (`CODING_STANDARDS.md`). If a needed concept is missing, check whether it belongs to the domain before proposing a glossary addition.
 
 ## Flag ADR conflicts
 

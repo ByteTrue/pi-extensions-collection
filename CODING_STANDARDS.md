@@ -13,6 +13,8 @@ Extensions expose state and control exclusively through Pi's native primitives:
 
 Keep host-specific adaptation in the host consumer, never in the extension.
 
+Spell a field name on these surfaces as the host ecosystem that consumes it spells it, even when the name matches a GLOSSARY _Avoid_ entry (the run-directory field `revivedFrom` beside **Continuation Message**). An avoid list binds the terms we coin in prose and in our own identifiers; a host's field name is a foreign identifier, and renaming it breaks the contract. Record a kept name next to the glossary term.
+
 ## Host-dependent tests
 
 Mock the host API in every test that asserts on its result, and cover each shape the API can return: see `shellConfig()` in `background-terminal/test-helpers.ts`. A test that reads the real host value passes on the machine it was written on and fails first on the host it never ran on. Tests that deliberately exercise the real host (the `real local shell` and `environment command transport` blocks in `background-terminal/execution.test.ts`) are the exception; keep them few and named for what they exercise.
