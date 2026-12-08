@@ -1,4 +1,4 @@
-# ADR 0002: No tool row renderer
+# ADR 0003: No tool row renderer
 
 - Status: Accepted
 - Date: 2026-12-08
