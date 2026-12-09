@@ -28,6 +28,9 @@
  * - Dismiss (Esc): keeps the answers already given and reports only the rest as
  *   dismissed, so a half-finished batch survives; no UI (print/JSON mode) is an
  *   explicit error.
+ * - Subagent child session (`PI_SUBAGENT_CHILD=1`): the tool is not registered
+ *   at all, and reaching execute anyway is an explicit error — its dialogs have
+ *   no one to answer them (see `isSubagentChild`).
  *
  * Every dialog runs with the animated working spinner hidden (see
  * `withoutWorkingSpinner`): a dialog can sit unanswered for an hour, and Pi's
@@ -126,6 +129,19 @@ const askUserParameters = {
   },
   required: ["questions"],
 } as const;
+
+/**
+ * True inside a subagent child session: child launchers start `pi` with
+ * `PI_SUBAGENT_CHILD=1`. A child is headless but not "no UI" — `pi --mode rpc`
+ * binds a dialog-capable UI context, so `ctx.hasUI` is true and a dialog is an
+ * `extension_ui_request` only the launching host can answer; see
+ * `docs/agents/host-api.md` § "Headless child sessions". Keying on the env var
+ * rather than `ctx.mode` keeps the tool working in RPC sessions that do answer
+ * dialogs.
+ */
+function isSubagentChild(): boolean {
+  return process.env.PI_SUBAGENT_CHILD === "1";
+}
 
 function errorResult(text: string): AskUserToolResult {
   return { content: [{ type: "text", text }], isError: true };
@@ -546,6 +562,11 @@ export async function askUserExecute(
   ctx: ExtensionContext,
   signal?: AbortSignal,
 ): Promise<AskUserToolResult> {
+  if (isSubagentChild()) {
+    return errorResult(
+      "ask_user is not available inside a subagent child session: nobody can answer its dialogs there. Ask the question directly in your reply text instead.",
+    );
+  }
   const normalized = normalizeQuestions(params);
   if ("error" in normalized) {
     return errorResult(normalized.error);
@@ -637,6 +658,10 @@ export async function askUserExecute(
 }
 
 export default function askUserExtension(pi: ExtensionAPI): void {
+  // Never exposed to a subagent child: nobody can answer its dialogs there (see
+  // `isSubagentChild`), so offering the tool would only invite a call that can
+  // never complete.
+  if (isSubagentChild()) return;
   pi.registerTool({
     name: "ask_user",
     label: "Ask user",

@@ -698,3 +698,55 @@ describe("runPi lifecycle boundaries", () => {
     expect(run.textTail).toBe("STREAMED_PARTIAL_ANSWER");
   });
 });
+
+describe("runPi child dialog requests", () => {
+  // A child's dialogs have no answerer but the launcher, and an unanswered
+  // `extension_ui_request` blocks the whole run (docs/agents/host-api.md,
+  // "Headless child sessions"), so the launcher dismisses every request.
+  it("answers every extension_ui_request from the child as cancelled", async () => {
+    // The child writes outside its own cwd: `runScript` removes the run directory
+    // as soon as `runPi` settles.
+    const outDir = fs.realpathSync(mkdtempSync(join(tmpdir(), "subagent-child-dialog-out-")));
+    const responsesFile = join(outDir, "ui-responses.json");
+    const write = `fs.writeFileSync(${JSON.stringify(responsesFile)}, JSON.stringify(seen));`;
+    try {
+      const { result } = await runScript("child-dialog", [
+        'const seen = [];',
+        'let buf = "";',
+        `const fallback = setTimeout(() => { ${write} process.exit(3); }, 2000);`,
+        'process.stdin.on("data", (d) => {',
+        '  buf += d;',
+        '  let nl;',
+        '  while ((nl = buf.indexOf("\\n")) >= 0) {',
+        '    const line = buf.slice(0, nl);',
+        '    buf = buf.slice(nl + 1);',
+        '    if (!line.trim()) continue;',
+        '    const msg = JSON.parse(line);',
+        '    if (msg.type !== "extension_ui_response") continue;',
+        '    seen.push(msg);',
+        '    if (seen.length < 3) continue;',
+        write,
+        '    clearTimeout(fallback);',
+        '    emit({ type: "message_end", message: { role: "assistant", content: [{ type: "text", text: "dismissed" }], stopReason: "stop" } });',
+        '    emit({ type: "agent_end" });',
+        '    process.stdin.destroy();',
+        '  }',
+        '});',
+        'emit({ type: "extension_ui_request", id: "ui-1", method: "select", title: "Pick", options: ["A", "B"] });',
+        'emit({ type: "extension_ui_request", id: "ui-2", method: "confirm", title: "Sure?", message: "go" });',
+        // `notify` is fire-and-forget in the child and still carries an id; the
+        // launcher answers it too, and Pi drops a response nobody waits on.
+        'emit({ type: "extension_ui_request", id: "ui-3", method: "notify", message: "heads up", notifyType: "info" });',
+      ]);
+      const responses = JSON.parse(fs.readFileSync(responsesFile, "utf8"));
+      expect(responses).toEqual([
+        { type: "extension_ui_response", id: "ui-1", cancelled: true },
+        { type: "extension_ui_response", id: "ui-2", cancelled: true },
+        { type: "extension_ui_response", id: "ui-3", cancelled: true },
+      ]);
+      expect(result).toMatchObject({ output: "dismissed", failed: false });
+    } finally {
+      rmSync(outDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+    }
+  }, 10_000);
+});

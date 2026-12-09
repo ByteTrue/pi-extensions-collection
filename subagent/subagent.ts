@@ -1563,6 +1563,19 @@ export function runPi(
       cli.stdin?.end();
     };
 
+    // A child's dialogs have no answerer but this launcher, and an unanswered
+    // `extension_ui_request` blocks the whole run (docs/agents/host-api.md,
+    // "Headless child sessions"). Dismiss every request, whatever its method; Pi
+    // drops a response to an id it is not waiting on (`notify`, `setStatus`).
+    const dismissExtensionUiRequest = (id: string): void => {
+      if (stdinClosed || aborted || childDead()) return;
+      try {
+        cli.stdin?.write(`${JSON.stringify({ type: "extension_ui_response", id, cancelled: true })}\n`);
+      } catch {
+        // A dead child's stdin is reported through the normal close path.
+      }
+    };
+
     const sendCommand = (command: JsonObject, timeoutMs?: number): Promise<JsonObject> => {
       if (stdinClosed || aborted || childDead()) {
         return Promise.reject(new Error("Subagent is no longer accepting RPC commands."));
@@ -1727,6 +1740,11 @@ export function runPi(
       if (aborted) return;
       const evt = parseJsonEvent(line);
       if (!evt) return;
+      if (evt.type === "extension_ui_request") {
+        const id = str(evt.id);
+        if (id) dismissExtensionUiRequest(id);
+        return;
+      }
       if (evt.type === "response") {
         const id = str(evt.id);
         const pending = id ? pendingCommands.get(id) : undefined;

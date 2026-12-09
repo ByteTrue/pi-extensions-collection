@@ -1,6 +1,6 @@
 import type { ExtensionAPI, ExtensionContext, ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { validateToolArguments, type ToolCall } from "@earendil-works/pi-ai";
-import { describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import askUserExtension, { askUserExecute, type AskUserParams, type AskUserToolResult } from "./ask-user.js";
 
 interface UICall {
@@ -152,27 +152,42 @@ function activate(dialog: MountedDialog, row: string): void {
   dialog.press(KEY.enter);
 }
 
-function harness() {
-  let tool:
-    | (ToolDefinition & {
-        execute: (
-          id: string,
-          params: unknown,
-          s: AbortSignal,
-          u: unknown,
-          ctx: ExtensionContext,
-        ) => Promise<unknown>;
-      })
-    | undefined;
+type RegisteredTool = ToolDefinition & {
+  execute: (
+    id: string,
+    params: unknown,
+    s: AbortSignal,
+    u: unknown,
+    ctx: ExtensionContext,
+  ) => Promise<unknown>;
+};
+
+/** Loads the extension against a fake host and hands back whatever it registered. */
+function registeredTool(): RegisteredTool | undefined {
+  let tool: RegisteredTool | undefined;
   const pi = {
     registerTool(t: unknown) {
       tool = t as never;
     },
   } as unknown as ExtensionAPI;
   askUserExtension(pi);
+  return tool;
+}
+
+function harness(): RegisteredTool {
+  const tool = registeredTool();
   if (!tool) throw new Error("ask_user tool was not registered");
   return tool;
 }
+
+// The suite itself can run inside a subagent child, where the extension must not
+// register; pin the variable so every test states the session it exercises.
+beforeEach(() => {
+  vi.stubEnv("PI_SUBAGENT_CHILD", undefined);
+});
+afterEach(() => {
+  vi.unstubAllEnvs();
+});
 
 
 function answeredText(...pairs: [string, string[]][]): string {
@@ -821,6 +836,41 @@ describe.each([false, true])("askUserExecute — option identity (multiple=%s)",
     }] }, ctx);
     expect(result.isError).toBe(true);
     expect(result.content[0]!.text).toContain("generated Other/Back/Done row");
+    expect(calls).toEqual([]);
+  });
+});
+
+describe("subagent child sessions", () => {
+  // Regression guard for a real wedge: a child's dialogs have no answerer
+  // (docs/agents/host-api.md, "Headless child sessions"), so every ask_user call
+  // used to wait forever and the whole child sat blocked until its wall-clock timeout.
+  it("does not register ask_user in a child session", () => {
+    vi.stubEnv("PI_SUBAGENT_CHILD", "1");
+    expect(registeredTool()).toBeUndefined();
+  });
+
+  it("registers ask_user outside a child session", () => {
+    expect(registeredTool()?.name).toBe("ask_user");
+  });
+
+  it("fails fast, without opening a dialog, when execute is reached in a child", async () => {
+    vi.stubEnv("PI_SUBAGENT_CHILD", "1");
+    const { ctx, calls } = ctxWithRecorder({ select: "A" }, { mode: "rpc" });
+    const result = (await askUserExecute(
+      { questions: [{ question: "Q?", options: [{ label: "A" }, { label: "B" }] }] },
+      ctx,
+    )) as AskUserToolResult;
+    expect(result.isError).toBe(true);
+    expect(result.content[0]!.text).toContain("subagent");
+    expect(calls).toEqual([]);
+  });
+
+  it("names the child session even when the parameters are invalid", async () => {
+    vi.stubEnv("PI_SUBAGENT_CHILD", "1");
+    const { ctx, calls } = ctxWithRecorder({ select: "A" }, { mode: "rpc" });
+    const result = (await askUserExecute({ questions: [] }, ctx)) as AskUserToolResult;
+    expect(result.isError).toBe(true);
+    expect(result.content[0]!.text).toContain("subagent");
     expect(calls).toEqual([]);
   });
 });

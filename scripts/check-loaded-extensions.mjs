@@ -15,21 +15,35 @@ process.env.PI_CODING_AGENT_DIR = join(scratch, "agent");
 delete process.env.PI_SUBAGENT_CHILD;
 try {
   const { discoverAndLoadExtensions } = await import("@earendil-works/pi-coding-agent");
-  const { extensions, errors } = await discoverAndLoadExtensions([root], scratch, process.env.PI_CODING_AGENT_DIR);
-  assert.deepEqual(errors, []);
-  assert.deepEqual(
-    extensions.map((extension) => extension.resolvedPath).sort(),
-    manifest.pi.extensions.map((path) => resolve(root, path)).sort(),
-  );
-  assert.deepEqual(extensions.flatMap((extension) => [...extension.tools.keys()]).sort(), [
+  const load = async () => {
+    const { extensions, errors } = await discoverAndLoadExtensions([root], scratch, process.env.PI_CODING_AGENT_DIR);
+    assert.deepEqual(errors, []);
+    return extensions;
+  };
+  const paths = (extensions) => extensions.map((extension) => extension.resolvedPath).sort();
+  const names = (extensions, key) => extensions.flatMap((extension) => [...extension[key].keys()]).sort();
+  const expectedPaths = manifest.pi.extensions.map((path) => resolve(root, path)).sort();
+
+  const extensions = await load();
+  assert.deepEqual(paths(extensions), expectedPaths);
+  assert.deepEqual(names(extensions, "tools"), [
     "ask_user", "background_kill", "background_run", "background_status",
     "goal_done", "subagent", "subagent_status", "subagent_steer", "subagent_stop",
   ]);
-  assert.deepEqual(
-    extensions.flatMap((extension) => [...extension.commands.keys()]).sort(),
-    ["background", "goal", "subagent", "subagent-config"],
-  );
-  console.log(`${version}: loaded ${extensions.length} extensions`);
+  assert.deepEqual(names(extensions, "commands"), ["background", "goal", "subagent", "subagent-config"]);
+
+  // A subagent child session loads the same package but exposes neither a dialog tool
+  // nobody can answer nor a second level of subagents.
+  process.env.PI_SUBAGENT_CHILD = "1";
+  const childExtensions = await load();
+  assert.deepEqual(paths(childExtensions), expectedPaths);
+  assert.deepEqual(names(childExtensions, "tools"), [
+    "background_kill", "background_run", "background_status", "goal_done",
+  ]);
+  assert.deepEqual(names(childExtensions, "commands"), ["background", "goal"]);
+
+  console.log(`${version}: loaded ${extensions.length} extensions, child session exposes ${names(childExtensions, "tools").length} tools`);
 } finally {
+  delete process.env.PI_SUBAGENT_CHILD;
   rmSync(scratch, { recursive: true, force: true });
 }

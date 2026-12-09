@@ -56,6 +56,15 @@ Registers one tool:
     re-asking.
   - **No dialog-capable UI (print/JSON mode)**: explicit error — the tool never
     guesses an answer.
+  - **Subagent child session (`PI_SUBAGENT_CHILD=1`)**: the tool is not
+    registered at all, so a child agent never sees `ask_user`; reaching execute
+    anyway is an explicit error instead of a dialog. A child runs
+    `pi --mode rpc`, which binds a dialog-capable UI context, so each dialog is
+    an `extension_ui_request` on the child's stdout that only the launching
+    host can answer — a launcher that ignores those leaves the call pending
+    forever, and the whole child sits blocked until its wall-clock timeout.
+    RPC sessions that *do* answer dialogs (an RPC host driving pi as its own
+    agent) keep the tool; only the env var marks a child.
 
 One runtime import: pi-tui's `SelectList` / `Text`, used only by the TUI
 multi-select checklist. Every other dialog is a Pi built-in (`ctx.ui.select` /
