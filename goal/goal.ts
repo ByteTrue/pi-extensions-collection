@@ -159,7 +159,10 @@ export function goalSection(goal: GoalRecord): string {
     "Work until the objective is verifiably true, then call goal_done with a summary and the evidence that proves it. " +
       evidence + " " + COMPLETION_AUDIT,
     "",
-    "If a decision only the user can make blocks progress, ask it with ask_user and stop without further tool calls; repeated no-progress turns pause the goal.",
+    // A subagent child has no ask_user tool to call: ask-user does not register it there.
+    process.env.PI_SUBAGENT_CHILD === "1"
+      ? "If a decision only the user can make blocks progress, ask it in your reply text and stop without further tool calls; repeated no-progress turns pause the goal."
+      : "If a decision only the user can make blocks progress, ask it with ask_user and stop without further tool calls; repeated no-progress turns pause the goal.",
   ].join("\n");
 }
 

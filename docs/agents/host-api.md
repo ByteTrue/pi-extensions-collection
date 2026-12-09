@@ -39,3 +39,13 @@ Pi awaits `session_shutdown` before invalidating the old extension runtime on re
 Clear session-bound references during shutdown, and use a fresh context for replacement-session work (`withSession` for command-driven replacement).
 
 For lifecycle tests, make the harness invalidate context access after awaiting shutdown handlers.
+
+## Headless child sessions
+
+A child agent session (`subagent`, `PI_SUBAGENT_CHILD=1`) runs `pi --mode rpc`, so inside it `ctx.hasUI` is `true` and `ctx.mode` is `"rpc"`. Dialog calls do not throw there: `ctx.ui.select` / `confirm` / `input` / `editor` emit an `extension_ui_request` line on the child's stdout and wait for an `extension_ui_response` on its stdin. Only the launcher can answer, and Pi's RPC mode keeps an unanswered dialog pending until an abort signal or the dialog's own timeout settles it. A dialog always sits inside a tool call, and a run's stall watchdog is paused while a tool call is pending, so one unanswered dialog blocks the child until a wall-clock budget ends the run — or forever without one. `--mode json` binds no UI context, so `ctx.hasUI` is `false` there and a `!ctx.hasUI` guard fires instead, but the tool is still exposed.
+
+Hosts that do answer dialogs also run `--mode rpc`, so `ctx.mode` cannot tell a headless child from a live host, and the extension API has no mode or context at registration time.
+
+- Detect a child through the environment: `process.env.PI_SUBAGENT_CHILD === "1"`. A tool that must not run in a child returns before `pi.registerTool` (ask-user does), and an execute path that can still be reached answers with an error result instead of opening a dialog.
+- Fire-and-forget UI methods (`notify`, `setStatus`, `setWidget`, `setTitle`, `set_editor_text`) are emitted as `extension_ui_request` events with an id as well; `ctx.ui.custom()` returns `undefined` in RPC.
+- A launcher that drives a child over RPC has to answer every `extension_ui_request` with `{"type":"extension_ui_response","id":<id>,"cancelled":true}`. `cancelled` settles `select` / `input` / `editor` with `undefined` and `confirm` with `false`, and Pi drops a response to an id it is not waiting on. `subagent` dismisses every request from its children (`dismissExtensionUiRequest` in `subagent/subagent.ts`).

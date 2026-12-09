@@ -1,5 +1,5 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import piGoalExtension, {
   BOOT_ID,
   CONTINUE_MESSAGE,
@@ -649,6 +649,24 @@ describe("completion audit guidance", () => {
       expect(guidance).toContain("current worktree, tool results, or external state");
       expect(guidance).toContain("Plans, intentions, and memory alone are not evidence");
     }
+  });
+});
+
+describe("subagent child sessions", () => {
+  afterEach(() => {
+    vi.unstubAllEnvs();
+  });
+
+  it("drops the ask_user hint where ask_user is not registered", () => {
+    vi.stubEnv("PI_SUBAGENT_CHILD", "1");
+    const section = goalSection(goal({ objective: "Ship the release" }));
+    expect(section).toContain("ask it in your reply text");
+    expect(section).not.toContain("ask_user");
+  });
+
+  it("keeps the ask_user hint in every other session", () => {
+    vi.stubEnv("PI_SUBAGENT_CHILD", undefined);
+    expect(goalSection(goal({ objective: "Ship the release" }))).toContain("ask it with ask_user");
   });
 });
 
