@@ -9,6 +9,7 @@
     "auto-compact",
     "background-terminal",
     "bash-timeout",
+    "compacted-history",
     "goal",
     "subagent"
   ],
@@ -18,6 +19,7 @@
       "./auto-compact/auto-compact.ts",
       "./background-terminal/background-terminal.ts",
       "./bash-timeout/bash-timeout.ts",
+      "./compacted-history/compacted-history.ts",
       "./goal/goal.ts",
       "./subagent/subagent.ts"
     ]

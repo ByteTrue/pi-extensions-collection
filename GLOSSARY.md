@@ -27,3 +27,11 @@ _Avoid_: Daemon job, BySpace terminal
 **Background Work**:
 Any in-flight **Background Task** or **Subagent Task** registered in the shared process-global registry so `goal` can hold continuations and completion notices can report still-running work.
 _Avoid_: Background job
+
+**Compacted History**:
+The part of a session's transcript that compaction has replaced with a summary, so the model no longer receives it. The original entries remain in the session tree.
+_Avoid_: Memory, forgotten context, archived chat
+
+**History Hit**:
+One passage of **Compacted History** returned for a query, labeled as either a keyword match or a semantic match.
+_Avoid_: Memory, note, search result
