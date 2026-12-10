@@ -6,15 +6,28 @@ export interface TranscriptEntry {
 }
 
 export interface HistoryHit {
-  group: "keyword";
+  group: "keyword" | "semantic";
   text: string;
+}
+
+export interface Embedder {
+  embed(text: string): readonly number[];
 }
 
 /** Characters of original text kept on either side of a keyword match. */
 const SURROUNDING = 40;
 
-/** A keyword group never returns more than this many hits. */
-const KEYWORD_CAP = 4;
+/** A group never returns more than this many hits. */
+const GROUP_CAP = 4;
+
+/** Cosine similarity at or above this counts as a semantic match. */
+const SEMANTIC_MIN = 0.5;
+
+/** Characters per embedded chunk. Short enough for the embedding model's input. */
+const CHUNK_CHARS = 200;
+
+/** Overlap so a phrase on a chunk boundary is still embedded whole in one chunk. */
+const CHUNK_OVERLAP = 40;
 
 const REGEXP_SPECIALS = "\\^$.*+?()[]{}|";
 
@@ -27,11 +40,11 @@ function escapeRegExp(value: string): string {
 }
 
 /** Keyword matches are equally strong, so open slots stay with the earlier matches and the latest is always kept. */
-function capKeywordHits(hits: HistoryHit[]): HistoryHit[] {
-  if (hits.length <= KEYWORD_CAP) return hits;
+function capHits(hits: HistoryHit[]): HistoryHit[] {
+  if (hits.length <= GROUP_CAP) return hits;
   const earliest = hits[0]!;
   const latest = hits[hits.length - 1]!;
-  const middle = hits.slice(1, -1).slice(0, KEYWORD_CAP - 2);
+  const middle = hits.slice(1, -1).slice(0, GROUP_CAP - 2);
   return [earliest, ...middle, latest];
 }
 
@@ -49,16 +62,64 @@ function windows(text: string, query: string): string[] {
   return found;
 }
 
-/** One hit per match, using the original text around that match. */
+function cosine(left: readonly number[], right: readonly number[]): number {
+  const length = Math.min(left.length, right.length);
+  let dot = 0;
+  let leftNorm = 0;
+  let rightNorm = 0;
+  for (let index = 0; index < length; index++) {
+    const a = left[index] ?? 0;
+    const b = right[index] ?? 0;
+    dot += a * b;
+    leftNorm += a * a;
+    rightNorm += b * b;
+  }
+  if (leftNorm === 0 || rightNorm === 0) return 0;
+  return dot / Math.sqrt(leftNorm * rightNorm);
+}
+
+function isSpoken(entry: TranscriptEntry): boolean {
+  return entry.compacted && (entry.role === "user" || entry.role === "assistant");
+}
+
+function chunks(text: string): string[] {
+  if (text.length <= CHUNK_CHARS) return [text];
+  const parts: string[] = [];
+  const step = CHUNK_CHARS - CHUNK_OVERLAP;
+  for (let start = 0; start < text.length; start += step) {
+    parts.push(text.slice(start, start + CHUNK_CHARS));
+    if (start + CHUNK_CHARS >= text.length) break;
+  }
+  return parts;
+}
+
+function semanticHits(entries: TranscriptEntry[], query: string, embedder: Embedder): HistoryHit[] {
+  const queryVector = embedder.embed(query);
+  const hits: HistoryHit[] = [];
+  for (const entry of entries) {
+    if (!isSpoken(entry)) continue;
+    for (const chunk of chunks(entry.text)) {
+      if (cosine(queryVector, embedder.embed(chunk)) < SEMANTIC_MIN) continue;
+      hits.push({ group: "semantic", text: chunk });
+    }
+  }
+  return capHits(hits);
+}
+
+/** One keyword hit per match, plus semantic hits for passages the embedder places near the query. */
 export function searchCompactedHistory(
   entries: TranscriptEntry[],
   query: string,
-): { keyword: HistoryHit[] } {
-  if (query.trim().length === 0) return { keyword: [] };
+  embedder?: Embedder,
+): { keyword: HistoryHit[]; semantic: HistoryHit[] } {
+  if (query.trim().length === 0) return { keyword: [], semantic: [] };
   const keyword: HistoryHit[] = [];
   for (const entry of entries) {
-    if (!entry.compacted || (entry.role !== "user" && entry.role !== "assistant")) continue;
+    if (!isSpoken(entry)) continue;
     for (const text of windows(entry.text, query)) keyword.push({ group: "keyword", text });
   }
-  return { keyword: capKeywordHits(keyword) };
+  return {
+    keyword: capHits(keyword),
+    semantic: embedder ? semanticHits(entries, query, embedder) : [],
+  };
 }

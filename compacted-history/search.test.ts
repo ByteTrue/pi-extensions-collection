@@ -80,6 +80,7 @@ describe("searchCompactedHistory keyword", () => {
     );
 
     expect(result.keyword).toEqual([]);
+    expect(result.semantic).toEqual([]);
   });
 
   it("returns an empty keyword group for a blank query", () => {
@@ -89,5 +90,64 @@ describe("searchCompactedHistory keyword", () => {
     );
 
     expect(result.keyword).toEqual([]);
+  });
+
+  it("returns a close passage in the semantic group when the query shares no words", () => {
+    const embedder = {
+      embed(text: string): number[] {
+        if (text === "没有 Linux" || text.includes("沙盒")) return [1, 0];
+        return [0, 1];
+      },
+    };
+    const result = searchCompactedHistory(
+      [{ role: "user", text: "可以用沙盒", compacted: true }],
+      "没有 Linux",
+      embedder,
+    );
+
+    expect(result.keyword).toEqual([]);
+    expect(result.semantic).toEqual([{ group: "semantic", text: "可以用沙盒" }]);
+  });
+
+  it("returns the matching chunk from the second half of a long message", () => {
+    const embedder = {
+      embed(text: string): number[] {
+        if (text === "运行端到端" || text.includes("第二段标记")) return [1, 0];
+        return [0, 1];
+      },
+    };
+    const text = "开头标记" + "甲".repeat(800) + "第二段标记" + "乙".repeat(100);
+    const result = searchCompactedHistory(
+      [{ role: "user", text, compacted: true }],
+      "运行端到端",
+      embedder,
+    );
+
+    expect(result.keyword).toEqual([]);
+    expect(result.semantic.length).toBeGreaterThan(0);
+    for (const hit of result.semantic) {
+      expect(hit.group).toBe("semantic");
+      expect(hit.text).toContain("第二段标记");
+      expect(hit.text).not.toContain("开头标记");
+      expect(hit.text.length).toBeLessThan(text.length);
+    }
+  });
+
+  it("keeps the earliest and latest semantic matches when more are close than the cap", () => {
+    const texts = ["S0", "S1", "S2", "S3", "S4", "S5"].map((label) => label + " 隔离");
+    const embedder = {
+      embed(text: string): number[] {
+        if (text === "找环境" || text.includes("隔离")) return [1, 0];
+        return [0, 1];
+      },
+    };
+    const result = searchCompactedHistory(
+      texts.map((text) => ({ role: "user", text, compacted: true })),
+      "找环境",
+      embedder,
+    );
+
+    expect(result.keyword).toEqual([]);
+    expect(result.semantic.map((hit) => hit.text)).toEqual(["S0 隔离", "S1 隔离", "S2 隔离", "S5 隔离"]);
   });
 });

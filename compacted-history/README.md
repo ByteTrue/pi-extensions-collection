@@ -2,9 +2,13 @@
 
 Search **Compacted History**: the original user and assistant text a compaction replaced with a summary.
 
-`searchCompactedHistory` takes that text plus a query and returns the keyword group of **History Hits**. Each match is its own hit: the matching passage plus a little of the original text around it. Matching is a case-insensitive substring. The group is capped at four. Keyword matches are equally strong, so past the cap the earliest matches fill the open slots and the latest match is always kept. Tool output, thinking blocks, and text still in the live context are not searched.
+`searchCompactedHistory` takes that text plus a query and returns two groups of **History Hits**.
 
-The extension entry loads and registers nothing yet. The tool, the post-compaction reminder, and the semantic group are later tickets.
+The keyword group matches a case-insensitive substring. Each match is its own hit, with a little of the original text around it. The semantic group is empty unless the caller supplies an embedder. A message longer than 200 characters is split into overlapping chunks first, and a hit is the chunk the embedder places near the query, not the whole message. Passages whose cosine similarity is below 0.5 are left out. Tests pass a fake embedder and never load a model.
+
+Each group is capped at four. Matches in a group are equally treated, so past the cap the earliest matches fill the open slots and the latest match is always kept. Tool output, thinking blocks, and text still in the live context are not searched.
+
+The extension entry loads and registers nothing yet. The tool, the post-compaction reminder, and the local embedding model are later tickets.
 
 ## Install
 
