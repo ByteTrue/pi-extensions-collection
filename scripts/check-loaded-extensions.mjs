@@ -30,7 +30,7 @@ try {
     "ask_user", "background_kill", "background_run", "background_status",
     "goal_done", "search_compacted_history", "subagent", "subagent_status", "subagent_steer", "subagent_stop",
   ]);
-  assert.deepEqual(names(extensions, "commands"), ["background", "goal", "subagent", "subagent-config"]);
+  assert.deepEqual(names(extensions, "commands"), ["background", "compacted-history-setup", "goal", "subagent", "subagent-config"]);
 
   // A subagent child session loads the same package but exposes neither a dialog tool
   // nobody can answer nor a second level of subagents.
@@ -40,7 +40,7 @@ try {
   assert.deepEqual(names(childExtensions, "tools"), [
     "background_kill", "background_run", "background_status", "goal_done", "search_compacted_history",
   ]);
-  assert.deepEqual(names(childExtensions, "commands"), ["background", "goal"]);
+  assert.deepEqual(names(childExtensions, "commands"), ["background", "compacted-history-setup", "goal"]);
 
   console.log(`${version}: loaded ${extensions.length} extensions, child session exposes ${names(childExtensions, "tools").length} tools`);
 } finally {

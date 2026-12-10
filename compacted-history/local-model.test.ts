@@ -1,7 +1,16 @@
-import { readdirSync, statSync } from "node:fs";
+import { mkdtempSync, readdirSync, rmSync, statSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
-import { MODEL_DTYPE, MODEL_ID, createDeferredEmbedder, quantizedLoad, type VectorFn } from "./local-model.js";
+import {
+  MODEL_DTYPE,
+  MODEL_ID,
+  createDeferredEmbedder,
+  markSemanticModelInstalled,
+  quantizedLoad,
+  semanticModelInstalled,
+  type VectorFn,
+} from "./local-model.js";
 
 function walk(dir: string, found: string[]) {
   for (const name of readdirSync(dir)) {
@@ -57,5 +66,37 @@ describe("local embedding model", () => {
     expect(embedder.embed("环境")).toBeUndefined();
     embedder.ensure();
     expect(loads).toBe(1);
+  });
+
+  it("does not load until setup has installed the model", () => {
+    let loads = 0;
+    let installed = false;
+    const embedder = createDeferredEmbedder(
+      async () => {
+        loads += 1;
+        return async () => [1, 0];
+      },
+      { installed: () => installed },
+    );
+    embedder.ensure();
+    expect(loads).toBe(0);
+    installed = true;
+    embedder.ensure();
+    expect(loads).toBe(1);
+  });
+
+  it("records setup in the agent directory", () => {
+    const dir = mkdtempSync(join(tmpdir(), "compacted-history-model-"));
+    const previous = process.env.PI_CODING_AGENT_DIR;
+    process.env.PI_CODING_AGENT_DIR = dir;
+    try {
+      expect(semanticModelInstalled()).toBe(false);
+      markSemanticModelInstalled();
+      expect(semanticModelInstalled()).toBe(true);
+    } finally {
+      if (previous === undefined) delete process.env.PI_CODING_AGENT_DIR;
+      else process.env.PI_CODING_AGENT_DIR = previous;
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

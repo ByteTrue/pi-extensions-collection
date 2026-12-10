@@ -1,7 +1,13 @@
 import { readFileSync, writeFileSync } from "node:fs";
 import type { ExtensionAPI, ExtensionContext, SessionBeforeCompactEvent } from "@earendil-works/pi-coding-agent";
 import type { TSchema } from "typebox";
-import { createDeferredEmbedder, loadQuantizedEmbedder, type DeferredEmbedder } from "./local-model.js";
+import {
+  createDeferredEmbedder,
+  loadQuantizedEmbedder,
+  markSemanticModelInstalled,
+  semanticModelInstalled,
+  type DeferredEmbedder,
+} from "./local-model.js";
 import {
   createHistoryIndex,
   type Embedder,
@@ -11,6 +17,7 @@ import {
 } from "./search.js";
 
 export const SEARCH_TOOL = "search_compacted_history";
+export const SETUP_COMMAND = "compacted-history-setup";
 export const REMINDER_SECTION = "compacted-history";
 
 const REMINDER = "Earlier original text is still available through search_compacted_history.";
@@ -112,7 +119,7 @@ export function registerCompactedHistory(pi: ExtensionAPI, deps: CompactedHistor
     name: SEARCH_TOOL,
     label: "Search Compacted History",
     description:
-      "Search the original user and assistant text that compaction replaced with a summary. Use this when you are unsure what was said earlier. Returns a keyword group and a semantic group.",
+      "Search the original user and assistant text that compaction replaced with a summary. Returns keyword matches. Semantic matches are included only after /compacted-history-setup has downloaded the local model.",
     promptSnippet: "Search original text that compaction replaced.",
     parameters: {
       type: "object",
@@ -125,18 +132,21 @@ export function registerCompactedHistory(pi: ExtensionAPI, deps: CompactedHistor
     async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
       bind(ctx);
       const query = typeof (params as { query?: unknown }).query === "string" ? (params as { query: string }).query : "";
+      const deferred = isDeferred(embedder) ? embedder : undefined;
+      const semanticOn = deferred ? deferred.installed() : Boolean(embedder);
       let queryVector: readonly number[] | undefined;
-      if (isDeferred(embedder)) {
-        if (embedder.ready()) queryVector = await embedder.store(query, "query");
-        else embedder.ensure();
+      if (deferred && semanticOn) {
+        if (deferred.ready()) queryVector = await deferred.store(query, "query");
+        else deferred.ensure();
       }
       const found = index.search(sessionId, query, queryVector);
+      const keyword = found.keyword.map((hit) => hit.text);
+      const text = semanticOn
+        ? formatGroup("Keyword", found.keyword) + "\n\n" + formatGroup("Semantic", found.semantic)
+        : formatGroup("Keyword", found.keyword);
       return {
-        content: [{ type: "text" as const, text: formatGroup("Keyword", found.keyword) + "\n\n" + formatGroup("Semantic", found.semantic) }],
-        details: {
-          keyword: found.keyword.map((hit) => hit.text),
-          semantic: found.semantic.map((hit) => hit.text),
-        },
+        content: [{ type: "text" as const, text }],
+        details: semanticOn ? { keyword, semantic: found.semantic.map((hit) => hit.text) } : { keyword },
       };
     },
   });
@@ -145,7 +155,7 @@ export function registerCompactedHistory(pi: ExtensionAPI, deps: CompactedHistor
     bind(ctx);
     remind = false;
     load();
-    if (isDeferred(embedder) && index.snapshot().branches.some((branch) => branch.chunks.length > 0)) {
+    if (isDeferred(embedder) && embedder.installed() && index.snapshot().branches.some((branch) => branch.chunks.length > 0)) {
       embedder.ensure();
     }
   });
@@ -165,7 +175,7 @@ export function registerCompactedHistory(pi: ExtensionAPI, deps: CompactedHistor
     if (added.length > 0) index.add(sessionId, added);
     remind = true;
     persist();
-    if (!isDeferred(embedder) || added.length === 0) return;
+    if (!isDeferred(embedder) || !embedder.installed() || added.length === 0) return;
     embedder.ensure();
     const work = embedder.settled().then(async () => {
       if (!embedder.ready()) return;
@@ -177,6 +187,27 @@ export function registerCompactedHistory(pi: ExtensionAPI, deps: CompactedHistor
 
   pi.on("session_compact_failed", () => {
     pending = [];
+  });
+
+  pi.registerCommand(SETUP_COMMAND, {
+    description: "Download the local semantic model for Compacted History. Until this is done, search is keyword only.",
+    handler: async (_args, ctx) => {
+      if (semanticModelInstalled()) {
+        ctx.ui.notify("Semantic model is already installed.", "info");
+        if (isDeferred(embedder)) embedder.ensure();
+        return;
+      }
+      ctx.ui.notify("Downloading the semantic model. This can take a few minutes.", "info");
+      try {
+        await loadQuantizedEmbedder(true);
+        markSemanticModelInstalled();
+        if (isDeferred(embedder)) embedder.ensure();
+        ctx.ui.notify("Semantic model is ready. Later searches can use meaning as well as keywords.", "info");
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        ctx.ui.notify(`Could not download the semantic model: ${message}`, "error");
+      }
+    },
   });
 
   pi.on("before_agent_start", (event) => {
@@ -191,5 +222,7 @@ export function registerCompactedHistory(pi: ExtensionAPI, deps: CompactedHistor
 }
 
 export default function compactedHistory(pi: ExtensionAPI): void {
-  registerCompactedHistory(pi, { embedder: createDeferredEmbedder(loadQuantizedEmbedder) });
+  registerCompactedHistory(pi, {
+    embedder: createDeferredEmbedder(() => loadQuantizedEmbedder(false), { installed: semanticModelInstalled }),
+  });
 }

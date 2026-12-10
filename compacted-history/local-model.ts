@@ -1,3 +1,7 @@
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { homedir } from "node:os";
+import { dirname, join } from "node:path";
+
 /** Quantized multilingual-e5-small, loaded in process. The weights are not in the repository. */
 export const MODEL_ID = "Xenova/multilingual-e5-small";
 export const MODEL_DTYPE = "q8" as const;
@@ -20,11 +24,33 @@ export function quantizedLoad(): QuantizedLoad {
   return { task: "feature-extraction", model: MODEL_ID, dtype: MODEL_DTYPE };
 }
 
+export function modelMarkerPath(): string {
+  const root = process.env.PI_CODING_AGENT_DIR || join(homedir(), ".pi", "agent");
+  return join(root, "compacted-history-model.json");
+}
+
+export function semanticModelInstalled(): boolean {
+  try {
+    readFileSync(modelMarkerPath(), "utf8");
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function markSemanticModelInstalled(): void {
+  const path = modelMarkerPath();
+  mkdirSync(dirname(path), { recursive: true });
+  writeFileSync(path, JSON.stringify({ model: MODEL_ID, dtype: MODEL_DTYPE }));
+}
+
 export type VectorFn = (text: string) => Promise<readonly number[]>;
 
 export interface DeferredEmbedder {
   embed(text: string): readonly number[] | undefined;
-  /** Start loading once. Does not wait, and a second call does not load again. */
+  /** True after setup has recorded that the weights were downloaded. */
+  installed(): boolean;
+  /** Start loading from the local cache. Does nothing until setup has installed the model, and a second call does not load again. */
   ensure(): void;
   ready(): boolean;
   settled(): Promise<void>;
@@ -32,7 +58,11 @@ export interface DeferredEmbedder {
   store(text: string, kind: "query" | "passage"): Promise<readonly number[] | undefined>;
 }
 
-export function createDeferredEmbedder(load: () => Promise<VectorFn>): DeferredEmbedder {
+export function createDeferredEmbedder(
+  load: () => Promise<VectorFn>,
+  options?: { installed?: () => boolean },
+): DeferredEmbedder {
+  const installed = options?.installed ?? (() => true);
   let embedFn: VectorFn | undefined;
   let pending: Promise<void> | undefined;
   const cache = new Map<string, readonly number[]>();
@@ -40,11 +70,14 @@ export function createDeferredEmbedder(load: () => Promise<VectorFn>): DeferredE
     embed() {
       return undefined;
     },
+    installed() {
+      return installed();
+    },
     ready() {
       return embedFn !== undefined;
     },
     ensure() {
-      if (pending) return;
+      if (!installed() || pending || embedFn) return;
       pending = load()
         .then((fn) => {
           embedFn = fn;
@@ -70,8 +103,9 @@ export function createDeferredEmbedder(load: () => Promise<VectorFn>): DeferredE
 }
 
 /** Loads the quantized model. Not called from tests. */
-export async function loadQuantizedEmbedder(): Promise<VectorFn> {
-  const { pipeline } = await import("@huggingface/transformers");
+export async function loadQuantizedEmbedder(allowDownload = false): Promise<VectorFn> {
+  const { pipeline, env } = await import("@huggingface/transformers");
+  env.allowRemoteModels = allowDownload;
   const spec = quantizedLoad();
   const extractor = await pipeline(spec.task, spec.model, { dtype: MODEL_DTYPE });
   return async (text) => {

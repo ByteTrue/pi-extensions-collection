@@ -16,6 +16,7 @@ function harness(files: Map<string, string>, sessionFile: string, sessionId: str
     registerTool(tool: any) {
       tools[tool.name] = tool;
     },
+    registerCommand() {},
   };
   const ctx = {
     sessionManager: {
@@ -151,17 +152,19 @@ describe("session wiring", () => {
     expect(result.details.semantic).toEqual([]);
   });
 
-  it("keeps compaction moving while the model is still downloading", async () => {
+  it("does not download the semantic model or return that group until setup", async () => {
     const files = new Map<string, string>();
     const background: Promise<void>[] = [];
     let loads = 0;
     let release: (fn: VectorFn) => void = () => {};
+    let installed = false;
     const embedder = createDeferredEmbedder(
       () =>
         new Promise((resolve) => {
           loads += 1;
           release = resolve;
         }),
+      { installed: () => installed },
     );
     const handlers: Record<string, Handler> = {};
     const tools: Record<string, any> = {};
@@ -179,6 +182,7 @@ describe("session wiring", () => {
         registerTool(tool: any) {
           tools[tool.name] = tool;
         },
+        registerCommand() {},
       } as any,
       {
         embedder,
@@ -193,16 +197,18 @@ describe("session wiring", () => {
     await handlers.session_compact!({}, ctx);
     const early = await tools[SEARCH_TOOL].execute("call", { query: "沙盒" }, undefined, undefined, ctx);
     expect(early.details.keyword.join("\n")).toContain("可以用沙盒");
-    expect(early.details.semantic).toEqual([]);
-    expect(loads).toBe(1);
+    expect(early.details.semantic).toBeUndefined();
+    expect(early.content[0].text).not.toContain("Semantic");
+    expect(loads).toBe(0);
 
+    installed = true;
+    await handlers.session_before_compact!(covered(), ctx);
+    await handlers.session_compact!({}, ctx);
+    expect(loads).toBe(1);
     release(async () => [1, 0]);
     await Promise.all(background);
     const later = await tools[SEARCH_TOOL].execute("call", { query: "沙盒" }, undefined, undefined, ctx);
     expect(later.details.semantic.join("\n")).toContain("可以用沙盒");
-    await handlers.session_before_compact!(covered(), ctx);
-    await handlers.session_compact!({}, ctx);
-    expect(loads).toBe(1);
   });
 
   it("loads the cached model when a resumed session already has vectors", async () => {
@@ -224,6 +230,7 @@ describe("session wiring", () => {
         handlers[event] = handler;
       },
       registerTool() {},
+      registerCommand() {},
     };
     registerCompactedHistory(pi as any, {
       embedder: first,
@@ -255,6 +262,7 @@ describe("session wiring", () => {
         registerTool(tool: any) {
           tools[tool.name] = tool;
         },
+        registerCommand() {},
       } as any,
       {
         embedder: second,
