@@ -1,24 +1,14 @@
 import { describe, it, expect } from "vitest";
-import { execFileSync } from "node:child_process";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import { tmpdir } from "node:os";
-import { cleanupWorktree, createWorktree, type WorktreeInfo } from "./worktree.js";
+import { cleanupWorktree, createWorktree, describeWorktreeOutcome, pruneWorktrees, type WorktreeCleanupResult, type WorktreeInfo } from "./worktree.js";
+import { gitSync, makeRepo } from "./test-helpers/git-repo.js";
 
-function gitSync(cwd: string, ...args: string[]): string {
-  return execFileSync("git", args, { cwd, encoding: "utf8", windowsHide: true }).trim();
-}
-
-/** A repository with one commit on `main`, so HEAD exists and every later assertion has a base. */
-function makeRepo(): string {
-  const dir = mkdtempSync(join(tmpdir(), "subagent-worktree-"));
-  gitSync(dir, "init", "-q", "-b", "main");
-  gitSync(dir, "config", "user.email", "test@example.com");
-  gitSync(dir, "config", "user.name", "Test");
-  writeFileSync(join(dir, "README.md"), "base\n");
-  gitSync(dir, "add", "-A");
-  gitSync(dir, "commit", "-q", "-m", "base");
-  return dir;
+/** Asserts that settling preserved the work on a branch, and narrows the result to that case. */
+function expectBranch(result: WorktreeCleanupResult): Extract<WorktreeCleanupResult, { kind: "branch" }> {
+  if (result.kind !== "branch") throw new Error(`expected the work to be preserved on a branch, got ${JSON.stringify(result)}`);
+  return result;
 }
 
 describe("createWorktree", () => {
@@ -34,7 +24,7 @@ describe("createWorktree", () => {
   it("refuses a repository that has no commits", async () => {
     const dir = mkdtempSync(join(tmpdir(), "subagent-worktree-"));
     try {
-      execFileSync("git", ["init", "-q"], { cwd: dir, windowsHide: true });
+      gitSync(dir, "init", "-q");
       await expect(createWorktree(dir, "sub_000000000000")).rejects.toThrow(/no commits/i);
     } finally {
       rmSync(dir, { recursive: true, force: true });
@@ -79,8 +69,7 @@ describe("cleanupWorktree", () => {
     try {
       const result = await cleanupWorktree(repo, info, "clean run");
 
-      expect(result.hasChanges).toBe(false);
-      expect(result.branch).toBeUndefined();
+      expect(result).toEqual({ kind: "clean" });
       expect(existsSync(info.path)).toBe(false);
       expect(gitSync(repo, "branch", "--list", "pi-agent-sub_clean")).toBe("");
       expect(gitSync(repo, "worktree", "list", "--porcelain")).not.toContain("pi-agent-sub_clean");
@@ -104,10 +93,8 @@ describe("cleanupWorktree", () => {
       gitSync(info.path, "add", "README.md");
       writeFileSync(join(info.path, "feature.txt"), "new\n");
 
-      const result = await cleanupWorktree(repo, info, "Add the feature");
+      const result = expectBranch(await cleanupWorktree(repo, info, "Add the feature"));
 
-      expect(result.hasChanges).toBe(true);
-      expect(result.error).toBeUndefined();
       expect(result.branch).toBe("pi-agent-sub_dirty");
       expect(result.mergeCommand).toBe("git merge pi-agent-sub_dirty");
       expect(existsSync(info.path)).toBe(false);
@@ -135,9 +122,8 @@ describe("cleanupWorktree", () => {
       gitSync(info.path, "commit", "-q", "-m", "feat: the task's own commit");
       const taskHead = gitSync(info.path, "rev-parse", "HEAD");
 
-      const result = await cleanupWorktree(repo, info, "Add the feature");
+      const result = expectBranch(await cleanupWorktree(repo, info, "Add the feature"));
 
-      expect(result.hasChanges).toBe(true);
       expect(result.branch).toBe("pi-agent-sub_committed");
       expect(gitSync(repo, "rev-parse", "pi-agent-sub_committed")).toBe(taskHead);
       expect(gitSync(repo, "log", "-1", "--format=%s", "pi-agent-sub_committed")).toBe("feat: the task's own commit");
@@ -156,9 +142,8 @@ describe("cleanupWorktree", () => {
     try {
       writeFileSync(join(info.path, "feature.txt"), "new\n");
 
-      const result = await cleanupWorktree(repo, info, "Second run");
+      const result = expectBranch(await cleanupWorktree(repo, info, "Second run"));
 
-      expect(result.hasChanges).toBe(true);
       expect(result.branch).toMatch(/^pi-agent-sub_taken-\d+$/);
       expect(result.mergeCommand).toBe(`git merge ${result.branch}`);
       expect(gitSync(repo, "show", `${result.branch}:feature.txt`)).toBe("new");
@@ -189,11 +174,11 @@ describe("cleanupWorktree", () => {
 
       const result = await cleanupWorktree(repo, info, "Add the feature");
 
-      expect(result.hasChanges).toBe(true);
-      expect(result.branch).toBeUndefined();
-      expect(result.mergeCommand).toBeUndefined();
-      expect(result.error).toMatch(/could not be preserved/i);
-      expect(result.path).toBe(info.path);
+      expect(result).toEqual({
+        kind: "kept",
+        path: info.path,
+        error: expect.stringMatching(/could not be preserved/i),
+      });
       // The work is still on disk and no branch claims it.
       expect(existsSync(join(info.path, "feature.txt"))).toBe(true);
       expect(gitSync(repo, "branch", "--list", "pi-agent-sub_noid")).toBe("");
@@ -206,5 +191,115 @@ describe("cleanupWorktree", () => {
       rmSync(info.path, { recursive: true, force: true });
       rmSync(repo, { recursive: true, force: true });
     }
+  });
+
+  it("keeps the worktree and still names the branch when git refuses to remove it", async () => {
+    const repo = makeRepo();
+    const info = await createWorktree(repo, "sub_locked");
+    try {
+      writeFileSync(join(info.path, "feature.txt"), "new\n");
+      // A locked worktree can be read and committed to, but git will not remove it.
+      gitSync(repo, "worktree", "lock", info.path);
+
+      const result = await cleanupWorktree(repo, info, "Add the feature");
+
+      expect(result).toEqual({
+        kind: "kept",
+        path: info.path,
+        error: expect.stringMatching(/could not be removed/i),
+        branch: "pi-agent-sub_locked",
+        mergeCommand: "git merge pi-agent-sub_locked",
+      });
+      // The work is on the branch all the same, and the directory is where the result says.
+      expect(gitSync(repo, "show", "pi-agent-sub_locked:feature.txt")).toBe("new");
+      expect(existsSync(join(info.path, "feature.txt"))).toBe(true);
+    } finally {
+      try {
+        gitSync(repo, "worktree", "unlock", info.path);
+      } catch {}
+      rmSync(info.path, { recursive: true, force: true });
+      rmSync(repo, { recursive: true, force: true });
+    }
+  });
+
+  it("keeps a clean worktree and says so when git refuses to remove it", async () => {
+    const repo = makeRepo();
+    const info = await createWorktree(repo, "sub_locked_clean");
+    try {
+      gitSync(repo, "worktree", "lock", info.path);
+
+      const result = await cleanupWorktree(repo, info, "Look around");
+
+      expect(result).toEqual({
+        kind: "kept",
+        path: info.path,
+        error: expect.stringMatching(/could not be removed/i),
+      });
+      expect(existsSync(info.path)).toBe(true);
+      expect(gitSync(repo, "branch", "--list", "pi-agent-sub_locked_clean")).toBe("");
+    } finally {
+      try {
+        gitSync(repo, "worktree", "unlock", info.path);
+      } catch {}
+      rmSync(info.path, { recursive: true, force: true });
+      rmSync(repo, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("pruneWorktrees", () => {
+  it("drops the entry of a worktree whose directory is gone and leaves a live one alone", async () => {
+    const repo = makeRepo();
+    const gone = join(repo, "gone");
+    const live = await createWorktree(repo, "sub_live");
+    try {
+      // What a process that died between `git worktree add` and its cleanup leaves behind.
+      gitSync(repo, "worktree", "add", "--detach", gone, "HEAD");
+      rmSync(gone, { recursive: true, force: true });
+      expect(gitSync(repo, "worktree", "list", "--porcelain")).toContain("gone");
+
+      await pruneWorktrees(repo);
+
+      const listed = gitSync(repo, "worktree", "list", "--porcelain");
+      expect(listed).not.toContain("gone");
+      expect(listed).toContain("sub_live");
+      expect(existsSync(live.path)).toBe(true);
+    } finally {
+      rmSync(live.path, { recursive: true, force: true });
+      rmSync(repo, { recursive: true, force: true });
+    }
+  });
+
+  it("does nothing outside a repository", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "subagent-worktree-"));
+    try {
+      await expect(pruneWorktrees(dir)).resolves.toBeUndefined();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("describeWorktreeOutcome", () => {
+  it("names the branch and the merge command when the work was preserved", () => {
+    const line = describeWorktreeOutcome({ kind: "branch", branch: "pi-agent-sub_x", mergeCommand: "git merge pi-agent-sub_x" });
+    expect(line).toBe("Worktree removed. The task's work is on branch `pi-agent-sub_x`; land it with `git merge pi-agent-sub_x`.");
+  });
+
+  it("says where a kept worktree is, why, and where the work went", () => {
+    const line = describeWorktreeOutcome({
+      kind: "kept",
+      path: "/tmp/pi-agent-sub_x-1234abcd",
+      error: "the worktree could not be removed: busy",
+      branch: "pi-agent-sub_x",
+      mergeCommand: "git merge pi-agent-sub_x",
+    });
+    expect(line).toBe(
+      "Worktree kept at /tmp/pi-agent-sub_x-1234abcd: the worktree could not be removed: busy The task's work is on branch `pi-agent-sub_x`; land it with `git merge pi-agent-sub_x`.",
+    );
+  });
+
+  it("reports a clean worktree as leaving nothing", () => {
+    expect(describeWorktreeOutcome({ kind: "clean" })).toBe("Worktree removed; the task left no changes.");
   });
 });

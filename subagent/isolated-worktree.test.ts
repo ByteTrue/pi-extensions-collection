@@ -36,19 +36,28 @@ type ToolExecute = (
   ctx: Record<string, unknown>,
 ) => Promise<{ content: { type: "text"; text: string }[]; details?: Record<string, unknown> }>;
 
-/** Registers the extension the way the host does and returns the two tool entry points. */
-function registerTools(): { subagent: ToolExecute; steer: ToolExecute } {
+type HostApi = Parameters<typeof subagentExtension>[0];
+type EventHandler = Parameters<NonNullable<HostApi["on"]>>[1];
+
+/** Registers the extension the way the host does and returns the two tool entry points and its event handlers. */
+function registerTools(): { subagent: ToolExecute; steer: ToolExecute; handlers: Map<string, EventHandler> } {
   const registered = new Map<string, JsonObject>();
+  const handlers = new Map<string, EventHandler>();
   const prevChildEnv = process.env.PI_SUBAGENT_CHILD;
   delete process.env.PI_SUBAGENT_CHILD;
   try {
-    subagentExtension({ registerTool: (tool: JsonObject) => registered.set(String(tool.name), tool) });
+    subagentExtension({
+      registerTool: (tool: JsonObject) => registered.set(String(tool.name), tool),
+      on: (name: string, handler: EventHandler) => void handlers.set(name, handler),
+      sendMessage: () => {},
+    });
   } finally {
     if (prevChildEnv !== undefined) process.env.PI_SUBAGENT_CHILD = prevChildEnv;
   }
   return {
     subagent: registered.get("subagent")!.execute as ToolExecute,
     steer: registered.get("subagent_steer")!.execute as ToolExecute,
+    handlers,
   };
 }
 
@@ -105,10 +114,8 @@ describe("subagent isolation: worktree (ADR 0005)", () => {
       const branch = `pi-agent-${String(details.id)}`;
 
       // The launch result points at the worktree, not the parent's checkout.
-      expect(details.isolation).toBe("worktree");
       expect(details.cwd).not.toBe(resolve(repo));
       expect(String(details.cwd)).toMatch(/pi-agent-sub_[0-9a-f]{12}-[0-9a-f]{8}/);
-      expect(result.content[0]?.text).toMatch(/isolation: worktree/);
 
       const task = subagentManager.get(String(details.id))!;
       await task.done;
@@ -190,6 +197,60 @@ describe("subagent isolation: worktree (ADR 0005)", () => {
     }
   }, 20000);
 
+  it("discards the worktree when the launch fails before the child starts", async () => {
+    const repo = makeRepo();
+    const scratch = makeScratch();
+    // A file where the agent directory should be makes the session lock fail, after the worktree exists.
+    const blocked = join(scratch, "agent-dir-is-a-file");
+    writeFileSync(blocked, "not a directory\n");
+    process.env.PI_CODING_AGENT_DIR = blocked;
+    const { subagent } = registerTools();
+    try {
+      await expect(
+        subagent("call_lock", { task: "x", agent: "explore", description: "x", cwd: repo, isolation: "worktree" }, undefined, undefined, CTX),
+      ).rejects.toThrow(/Cannot create private subagent session state/);
+
+      // Nothing ran in it, so nothing would ever settle it. Git removed it, so the
+      // repository no longer knows about it and its directory is gone with it.
+      expect(gitSync(repo, "worktree", "list", "--porcelain")).not.toContain("pi-agent-");
+    } finally {
+      removeDir(repo);
+      removeDir(scratch);
+    }
+  }, 20000);
+
+  it("prunes the entries of worktrees whose directory is gone when the session shuts down", async () => {
+    const repo = makeRepo();
+    const scratch = makeScratch();
+    process.env.FAKE_LOG = join(scratch, "child.log");
+    process.env.PI_CLI_JS = writeFakePiScript(scratch, DONE_EVENTS);
+    const { subagent, handlers } = registerTools();
+    try {
+      const result = await subagent(
+        "call_prune",
+        { task: "look around", agent: "explore", description: "look around", cwd: repo, isolation: "worktree" },
+        undefined,
+        undefined,
+        CTX,
+      );
+      await subagentManager.get(String(result.details?.id))!.done;
+
+      // What a process that died between `git worktree add` and its cleanup leaves behind.
+      const stale = join(scratch, "stale-worktree");
+      gitSync(repo, "worktree", "add", "--detach", stale, "HEAD");
+      removeDir(stale);
+      expect(gitSync(repo, "worktree", "list", "--porcelain")).toContain("stale-worktree");
+
+      await handlers.get("session_shutdown")?.({ reason: "quit" }, CTX as Parameters<EventHandler>[1]);
+
+      expect(gitSync(repo, "worktree", "list", "--porcelain")).not.toContain("stale-worktree");
+    } finally {
+      delete process.env.FAKE_LOG;
+      removeDir(repo);
+      removeDir(scratch);
+    }
+  }, 20000);
+
   it("preserves uncommitted work on the branch when the child fails", async () => {
     const repo = makeRepo();
     const scratch = makeScratch();
@@ -228,6 +289,61 @@ describe("subagent isolation: worktree (ADR 0005)", () => {
 });
 
 describe("subagent isolation: continuation (ADR 0005)", () => {
+  it("refuses to continue a task whose worktree was kept because the work could not be preserved", async () => {
+    const repo = makeRepo();
+    const scratch = makeScratch();
+    // No commit identity anywhere, so the preservation commit cannot be created.
+    gitSync(repo, "config", "--unset", "user.email");
+    gitSync(repo, "config", "--unset", "user.name");
+    gitSync(repo, "config", "user.useConfigOnly", "true");
+    const emptyGlobal = join(scratch, "empty-gitconfig");
+    writeFileSync(emptyGlobal, "");
+    const prevGlobal = process.env.GIT_CONFIG_GLOBAL;
+    const prevNoSystem = process.env.GIT_CONFIG_NOSYSTEM;
+    process.env.GIT_CONFIG_GLOBAL = emptyGlobal;
+    process.env.GIT_CONFIG_NOSYSTEM = "1";
+    process.env.FAKE_LOG = join(scratch, "child.log");
+    process.env.PI_CLI_JS = writeFakePiScript(scratch, [
+      'fs.writeFileSync(require("node:path").join(process.cwd(), "feature.txt"), "half done\\n");',
+      ...DONE_EVENTS,
+    ]);
+    const { subagent, steer } = registerTools();
+    let worktreePath: string | undefined;
+    try {
+      const result = await subagent(
+        "call_kept",
+        { task: "add the feature", agent: "explore", description: "add the feature", cwd: repo, isolation: "worktree" },
+        undefined,
+        undefined,
+        CTX,
+      );
+      const details = result.details ?? {};
+      worktreePath = String(details.cwd);
+      const task = subagentManager.get(String(details.id))!;
+      await task.done;
+
+      // The work is still on disk, no branch claims it, and the notice says where it is.
+      expect(existsSync(join(worktreePath, "feature.txt"))).toBe(true);
+      expect(gitSync(repo, "branch", "--list", `pi-agent-${details.id}`)).toBe("");
+      expect(task.output).toContain(`Worktree kept at ${worktreePath}`);
+      expect(task.output).toContain("could not be preserved");
+
+      // The refusal names the worktree and why it was kept, not a branch that does not exist.
+      await expect(steer("st_kept", { id: details.id, message: "keep going" }, undefined, undefined, CTX)).rejects.toThrow(
+        `its worktree at ${worktreePath} was kept because the task's work could not be preserved`,
+      );
+    } finally {
+      if (prevGlobal === undefined) delete process.env.GIT_CONFIG_GLOBAL;
+      else process.env.GIT_CONFIG_GLOBAL = prevGlobal;
+      if (prevNoSystem === undefined) delete process.env.GIT_CONFIG_NOSYSTEM;
+      else process.env.GIT_CONFIG_NOSYSTEM = prevNoSystem;
+      delete process.env.FAKE_LOG;
+      if (worktreePath) removeDir(worktreePath);
+      removeDir(repo);
+      removeDir(scratch);
+    }
+  }, 20000);
+
   it("refuses to continue a task whose worktree held work", async () => {
     const repo = makeRepo();
     const scratch = makeScratch();
@@ -290,7 +406,6 @@ describe("subagent isolation: continuation (ADR 0005)", () => {
 
       // No worktree this time: the child session resumes in the parent's checkout.
       expect(continuedDetails.cwd).toBe(resolve(repo));
-      expect(continuedDetails.isolation).toBeUndefined();
       expect(continuedDetails.revivedFrom).toBe(firstDetails.id);
       await subagentManager.get(String(continuedDetails.id))!.done;
 

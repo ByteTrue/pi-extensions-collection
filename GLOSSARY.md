@@ -37,5 +37,5 @@ One passage of **Compacted History** returned for a query, labeled as either a k
 _Avoid_: Memory, note, search result
 
 **Isolated Worktree**:
-A git worktree created for one **Subagent Task** so that concurrent writers do not share a HEAD, index or working tree. It is temporary: when the task settles, its work is preserved on a branch and the worktree is removed.
+A git worktree created for one **Subagent Task** so that concurrent writers do not share a HEAD, index or working tree. It is temporary: when the task settles, its work is preserved on a branch and the worktree is removed, unless the work could not be preserved or removed, in which case it stays on disk and the result says where.
 _Avoid_: Sandbox, clone, worktree isolation
