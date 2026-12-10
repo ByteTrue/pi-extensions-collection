@@ -1,4 +1,5 @@
 import { execFile, spawn } from "node:child_process";
+import { cleanupWorktree, createWorktree, type WorktreeCleanupResult } from "./worktree.js";
 import { chmodSync, readdirSync, readFileSync, realpathSync, mkdirSync, mkdtempSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { randomBytes } from "node:crypto";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
@@ -253,6 +254,8 @@ export interface SubagentInput {
   maxTurns?: number;
   /** Stall watchdog window in ms; 0 disables it. Default: DEFAULT_STALL_TIMEOUT_MS. */
   stallTimeoutMs?: number;
+  /** `"worktree"` runs the child in an **Isolated Worktree**; `"off"` or omitted runs it in the parent's working directory. */
+  isolation?: "off" | "worktree";
 }
 
 /** Normalized task: agent and description are guaranteed by normalizeTask. */
@@ -268,6 +271,7 @@ export interface SubagentTaskItem {
   timeoutMs?: number;
   maxTurns?: number;
   stallTimeoutMs?: number;
+  isolation?: "off" | "worktree";
 }
 
 export interface PiRunConfig {
@@ -1246,7 +1250,7 @@ export function reapSubagentOrphans(orphanDir = SUBAGENT_ORPHAN_DIR): Promise<vo
  */
 type ContinuationRecord = Pick<
   SubagentTaskRecord,
-  "parentSessionId" | "sessionId" | "cwd" | "description" | "agent" | "budget" | "tools" | "startedAt"
+  "parentSessionId" | "sessionId" | "cwd" | "description" | "agent" | "budget" | "tools" | "startedAt" | "isolation" | "transcriptCwd"
 > & { taskId: string };
 
 function continuationRecordPath(runDir: string): string {
@@ -1264,6 +1268,8 @@ function writeContinuationRecord(runDir: string, task: SubagentTaskRecord): void
     budget: task.budget,
     tools: task.tools,
     startedAt: task.startedAt,
+    isolation: task.isolation,
+    transcriptCwd: task.transcriptCwd,
   };
   writeJsonAtomic(continuationRecordPath(runDir), record);
 }
@@ -1311,6 +1317,12 @@ function rehydrateInterruptedTask(id: string, parentSessionId: string): Subagent
       partial: true,
       budget: sidecar.budget,
       tools: Array.isArray(sidecar.tools) ? sidecar.tools.filter((t): t is string => typeof t === "string") : undefined,
+      // An interrupted isolated run never settled its worktree, so its continuation is refused.
+      isolation:
+        isObj(sidecar.isolation) && typeof sidecar.isolation.repoCwd === "string" && typeof sidecar.isolation.worktreePath === "string"
+          ? { repoCwd: sidecar.isolation.repoCwd, worktreePath: sidecar.isolation.worktreePath }
+          : undefined,
+      transcriptCwd: typeof sidecar.transcriptCwd === "string" ? sidecar.transcriptCwd : undefined,
       asyncRun: { dir: runDir, settled: true },
     };
     subagentManager.register(record);
@@ -1936,6 +1948,8 @@ export function acquireSubagentSession(
   sessionId: string,
   parentSessionId: string,
   resume: boolean,
+  /** The child's original cwd when the continuation runs somewhere else; ownership and the transcript stay there. */
+  resumeFromCwd?: string,
 ): { release: () => void; sessionFile?: string } {
   assertSessionIdShape(sessionId, resume ? "continueSession" : "id");
   const dir = join(agentDir, "subagent-sessions");
@@ -1971,8 +1985,11 @@ export function acquireSubagentSession(
     if (!isObj(owner) || owner.parentSessionId !== parentSessionId) {
       throw new Error("Cannot resume a child belonging to another parent session.");
     }
-    if (owner.cwd !== resolve(cwd)) throw new Error("Resume must use the child's original cwd: " + String(owner.cwd));
-    const sessionFile = sessionLogPath({ cwd, sessionId, agentDir });
+    // A continuation of an isolated task deliberately runs in another directory
+    // (ADR 0005); the session still belongs to the cwd the child was created in.
+    const originalCwd = resumeFromCwd ?? cwd;
+    if (owner.cwd !== resolve(originalCwd)) throw new Error("Resume must use the child's original cwd: " + String(owner.cwd));
+    const sessionFile = sessionLogPath({ cwd: originalCwd, sessionId, agentDir });
     if (!sessionFile) throw new Error("The owned child session has no transcript to resume.");
     return { release, sessionFile };
   } catch (error) {
@@ -1998,6 +2015,21 @@ function assertSessionIdShape(value: string, field: "continueSession" | "id"): v
 }
 
 /** One call = one task (issue 095). Known fields only; model/thinking never pass through. */
+/** The tool's parameters, in schema order. */
+const TOOL_PARAMETERS = [
+  "task",
+  "agent",
+  "description",
+  "tools",
+  "cwd",
+  "timeoutMs",
+  "maxTurns",
+  "stallTimeoutMs",
+  "isolation",
+];
+/** Fields internal callers set; the tool schema never advertises them. */
+const KNOWN_INPUT_FIELDS = new Set([...TOOL_PARAMETERS, "continueSession", "id"]);
+
 export function normalizeTask(input: SubagentInput): SubagentTaskItem {
   const task = String(input.task || "").trim();
   if (!task)
@@ -2014,10 +2046,32 @@ export function normalizeTask(input: SubagentInput): SubagentTaskItem {
     throw new Error(
       "'description' is required: pass a short 3-5 word label for the task.",
     );
-  if ("resume" in input) {
+  // A parameter this tool does not have fails loudly. Dropping it silently is
+  // what let a hallucinated `worktree: true` pass for isolation (ADR 0005).
+  const unknown = Object.keys(input).filter((key) => !KNOWN_INPUT_FIELDS.has(key));
+  if (unknown.length > 0) {
+    if (unknown.includes("resume")) {
+      throw new Error(
+        '"resume" is not a parameter of this tool: to continue a settled task, send a Continuation Message with subagent_steer({ id, message }).',
+      );
+    }
+    if (unknown.includes("worktree")) {
+      throw new Error(
+        '"worktree" is not a parameter of this tool: pass isolation: "worktree" to run the child in an isolated git worktree.',
+      );
+    }
     throw new Error(
-      '"resume" is not a parameter of this tool: to continue a settled task, send a Continuation Message with subagent_steer({ id, message }).',
+      `Unknown parameter${unknown.length > 1 ? "s" : ""}: ${unknown.join(", ")}. Valid parameters: ${TOOL_PARAMETERS.join(", ")}.`,
     );
+  }
+  let isolation: SubagentTaskItem["isolation"];
+  if (input.isolation !== undefined) {
+    if (input.isolation !== "off" && input.isolation !== "worktree") {
+      throw new Error(
+        `'isolation' accepts "off" or "worktree", not ${JSON.stringify(input.isolation)}.`,
+      );
+    }
+    isolation = input.isolation;
   }
   const continueSession = input.continueSession !== undefined ? (str(input.continueSession) ?? "") : "";
   if (continueSession) {
@@ -2052,6 +2106,7 @@ export function normalizeTask(input: SubagentInput): SubagentTaskItem {
         ? input.maxTurns
         : undefined,
     stallTimeoutMs: parseNonNegativeInt(input.stallTimeoutMs),
+    isolation,
   };
 }
 
@@ -2086,6 +2141,19 @@ export interface SubagentTaskRecord {
   budget?: SubagentBudget;
   /** The call-level tool restriction (undefined = the role's tools); kept by a Continuation Message. */
   tools?: string[];
+  /** Where the child session's transcript lives, when that is not `cwd` (an isolated task continued after its worktree was removed). */
+  transcriptCwd?: string;
+  /** Set on a task launched with `isolation: "worktree"` (ADR 0005). */
+  isolation?: {
+    /** The parent's checkout the worktree was created from. */
+    repoCwd: string;
+    /** Where the worktree was. */
+    worktreePath: string;
+    /** Whether settling found work to preserve. Undefined until the task settles; an interrupted run never settles. */
+    heldWork?: boolean;
+    /** Branch the work was preserved on, when there was any. */
+    branch?: string;
+  };
   /** Latest streamed progress; the single source for status bar and menu views. */
   progress?: ProgressDetails;
   notificationPending?: boolean;
@@ -2499,6 +2567,26 @@ registerBackgroundWork("subagent", (sessionId) =>
     })),
 );
 
+/** What a child is told before its task when it runs in an **Isolated Worktree** (ADR 0005). */
+function isolationNote(repoCwd: string, workPath: string): string {
+  return [
+    `You are working in an isolated git worktree at ${workPath}, a temporary copy of the repository made for this task.`,
+    `Other agents may be editing the main checkout at ${repoCwd} at the same time, so work only inside the worktree, even if other instructions name the main checkout.`,
+    "The worktree is removed when you finish: commit what you want kept; anything left uncommitted is preserved on a branch.",
+  ].join("\n");
+}
+
+/** Appends the worktree's outcome to a settled run's output, which is what the completion notice carries. */
+function withWorktreeOutcome(output: string, cleanup: WorktreeCleanupResult | undefined): string {
+  if (!cleanup) return output;
+  const line = cleanup.branch
+    ? `Worktree removed. The task's work is on branch \`${cleanup.branch}\`; land it with \`${cleanup.mergeCommand}\`.`
+    : cleanup.error
+      ? `Worktree kept at ${cleanup.path}: ${cleanup.error}`
+      : "Worktree removed; the task left no changes.";
+  return `${output}\n\n${line}`;
+}
+
 // ── Orchestrator ──────────────────────────────────────────────────────
 export async function runSubagent(
   cwd: string,
@@ -2870,7 +2958,7 @@ export default function subagentExtension(pi: {
   pi.registerTool?.({
     name: "subagent",
     label: "Subagent",
-    description: `Delegate ONE self-contained task to an isolated child agent session. 'agent' is required: pass the name of a role from the roster below, matching its trigger description to the job; roles from .pi/agents/ (project or user) are picked up automatically; project documents load only when the project is trusted. 'description' is a short 3-5 word label shown to the user.\n\n${roster}\n\nThe call returns at once with a task id and child sessionID; the full result arrives later as a new message that starts your next turn — until then, continue with other work or end your turn. Do not sleep, poll, or ask the child for status, and work on tasks that do not overlap with the child's files. To run several tasks at once, make multiple subagent calls in the same message; use subagent_status to check one, subagent_steer to add mid-run guidance or to continue a task that stopped at a budget limit (a Continuation Message: a new run of the same child session with a fresh budget), and subagent_stop to stop one.`,
+    description: `Delegate ONE self-contained task to an isolated child agent session. 'agent' is required: pass the name of a role from the roster below, matching its trigger description to the job; roles from .pi/agents/ (project or user) are picked up automatically; project documents load only when the project is trusted. 'description' is a short 3-5 word label shown to the user.\n\n${roster}\n\nThe call returns at once with a task id and child sessionID; the full result arrives later as a new message that starts your next turn — until then, continue with other work or end your turn. Do not sleep, poll, or ask the child for status, and work on tasks that do not overlap with the child's files. Children share your working directory unless 'cwd' or 'isolation' says otherwise: when several children will write to one repository, pass isolation: "worktree" so each works in its own git worktree. To run several tasks at once, make multiple subagent calls in the same message; use subagent_status to check one, subagent_steer to add mid-run guidance or to continue a task that stopped at a budget limit (a Continuation Message: a new run of the same child session with a fresh budget), and subagent_stop to stop one.`,
     promptSnippet:
       "Delegate a self-contained job to a roster role in an isolated child session; the call returns at once and the result arrives later as a new message.",
     // Positive-first wording (decision 001): state the wait model instead of only forbidding polling.
@@ -2907,6 +2995,12 @@ export default function subagentExtension(pi: {
           type: "string",
           description: "Optional working directory, resolved relative to the parent session workspace.",
         },
+        isolation: {
+          type: "string",
+          enum: ["off", "worktree"],
+          description:
+            'Optional worktree isolation. "worktree" runs the child in a temporary git worktree created from the parent session\'s HEAD, so parallel writers do not share a checkout; the worktree is removed when the task settles, and any work is preserved on a branch named in the result. "off", or omitting it, runs the child in the parent\'s working directory.',
+        },
 
         timeoutMs: {
           type: "number",
@@ -2925,6 +3019,8 @@ export default function subagentExtension(pi: {
         },
       },
       required: ["task", "agent", "description"],
+      // Unknown parameters are refused at the boundary too, not only in normalizeTask.
+      additionalProperties: false,
     },
     execute: executeSubagent,
   });
@@ -2954,19 +3050,29 @@ export default function subagentExtension(pi: {
       resolveAgentRole(cwd, item.agent, projectTrusted);
 
       const childSessionId = item.continueSession || item.id || `sub_${randomBytes(6).toString("hex")}`;
+      const launchCwd = item.cwd ? resolve(cwd, item.cwd) : cwd;
+      const taskId = `sub_${randomBytes(6).toString("hex")}`;
+
+      // Isolation is a strict guarantee: a worktree that cannot be created fails
+      // the call, and the child never runs unisolated (ADR 0005).
+      const worktree = item.isolation === "worktree" ? await createWorktree(launchCwd, taskId) : undefined;
+      const childCwd = worktree ? worktree.workPath : launchCwd;
       const runInput: SubagentInput = item.continueSession
         ? cleanInput
-        : { ...cleanInput, id: childSessionId };
-      const launchCwd = item.cwd ? resolve(cwd, item.cwd) : cwd;
+        : {
+            ...cleanInput,
+            id: childSessionId,
+            ...(worktree && { cwd: childCwd, task: `${isolationNote(launchCwd, childCwd)}\n\n${item.task}` }),
+          };
 
       syncContext(ctx);
-      const taskId = `sub_${randomBytes(6).toString("hex")}`;
       const sessionId =
         ctx?.sessionManager?.getSessionId?.() ?? currentSessionId ?? "default";
       if (item.continueSession && !ctx?.sessionManager?.getSessionId?.() && !currentSessionId) {
         throw new Error("Cannot verify resume ownership without a parent session id.");
       }
-      const lease = acquireSubagentSession(launchCwd, resolveChildAgentDir(launchCwd), childSessionId, sessionId, Boolean(item.continueSession));
+      const resumeFromCwd = continuationOf?.transcriptCwd;
+      const lease = acquireSubagentSession(childCwd, resolveChildAgentDir(childCwd), childSessionId, sessionId, Boolean(item.continueSession), resumeFromCwd);
       const controller = new AbortController();
 
       const record: SubagentTaskRecord = {
@@ -2992,10 +3098,33 @@ export default function subagentExtension(pi: {
         }
       };
 
-      record.cwd = launchCwd;
+      record.cwd = childCwd;
+      if (worktree) {
+        record.isolation = { repoCwd: launchCwd, worktreePath: worktree.path };
+        record.transcriptCwd = childCwd;
+      }
+      if (resumeFromCwd) record.transcriptCwd = resumeFromCwd;
       record.revivedFrom = continuationOf?.id;
       record.budget = { maxTurns: item.maxTurns, timeoutMs: item.timeoutMs, stallTimeoutMs: item.stallTimeoutMs };
       record.tools = item.tools;
+      // Every exit path settles the worktree before the task is completed, so the
+      // completion notice can name the branch the work was preserved on.
+      const settleWorktree = async (): Promise<WorktreeCleanupResult | undefined> => {
+        if (!worktree || !record.isolation) return undefined;
+        let cleanup: WorktreeCleanupResult;
+        try {
+          cleanup = await cleanupWorktree(launchCwd, worktree, describeTask(item));
+        } catch (error) {
+          cleanup = {
+            hasChanges: true,
+            path: worktree.path,
+            error: `the task's work could not be preserved on a branch: ${error instanceof Error ? error.message : String(error)}`,
+          };
+        }
+        record.isolation.heldWork = cleanup.hasChanges;
+        record.isolation.branch = cleanup.branch;
+        return cleanup;
+      };
       try {
         if (ensureSubagentOrphanDir(SUBAGENT_ORPHAN_DIR)) {
           const dir = mkdtempSync(join(SUBAGENT_ORPHAN_DIR, `run-${process.pid}-`));
@@ -3020,21 +3149,23 @@ export default function subagentExtension(pi: {
         lease.sessionFile,
         (control) => { record.control = control; },
       )
-        .then((res) => {
+        .then(async (res) => {
+          const cleanup = await settleWorktree();
           subagentManager.complete(
             taskId,
-            res.output,
+            withWorktreeOutcome(res.output, cleanup),
             res.failed,
             controller.signal.aborted,
             res.limit,
             res.details,
           );
         })
-        .catch((err) => {
+        .catch(async (err) => {
           const msg = err instanceof Error ? err.message : String(err);
+          const cleanup = await settleWorktree();
           subagentManager.complete(
             taskId,
-            msg,
+            withWorktreeOutcome(msg, cleanup),
             true,
             controller.signal.aborted,
           );
@@ -3053,6 +3184,9 @@ export default function subagentExtension(pi: {
                 ? `Continuation of settled task ${continuationOf.id} (new task ID: ${taskId}, sessionID: ${childSessionId}).`
                 : `Subagent started (task ID: ${taskId}, sessionID: ${childSessionId}).`),
               "status: running",
+              ...(worktree
+                ? ["isolation: worktree (a temporary copy of the repository; the child cannot see uncommitted changes in the main checkout)"]
+                : []),
               "Its full result will arrive as a new message. Do not sleep, poll, ask it for status, or duplicate its work; continue on non-overlapping tasks, or end your turn if there is nothing else to do.",
             ].join("\n"),
           },
@@ -3064,7 +3198,8 @@ export default function subagentExtension(pi: {
           id: taskId,
           status: "running",
           sessionId: childSessionId,
-          cwd: launchCwd,
+          cwd: childCwd,
+          ...(worktree && { isolation: "worktree" }),
           ...(record.asyncRun && { mode: "single", runId: taskId, asyncId: taskId, asyncDir: record.asyncRun.dir, results: [] }),
           ...(continuationOf && { revivedFrom: continuationOf.id }),
         },
@@ -3075,13 +3210,24 @@ export default function subagentExtension(pi: {
   // same child session with a fresh budget, linked to the settled task by revivedFrom. Shared by
   // the subagent_steer tool and the /subagent steer command.
   continueSettledTask = async (task, message, ctx) => {
+    // A continuation never gets a worktree (ADR 0005): a fresh copy would not hold
+    // the task's edits, so one that left work is refused and one that left none
+    // continues in the parent's checkout.
+    const isolation = task.isolation;
+    if (isolation && isolation.heldWork !== false) {
+      throw new Error(
+        isolation.heldWork
+          ? `Cannot continue task ${task.id}: its worktree no longer exists; its work is on branch ${isolation.branch}. Land the branch, then start a new task.`
+          : `Cannot continue task ${task.id}: its worktree at ${isolation.worktreePath} was never settled because the parent exited mid-run. Inspect it, then start a new task.`,
+      );
+    }
     const continued = await executeSubagent(
       "continuation",
       {
         agent: task.agent ?? FALLBACK_ROLE,
         task: message,
         description: `Continue ${task.description}`,
-        cwd: task.cwd,
+        cwd: isolation ? isolation.repoCwd : task.cwd,
         continueSession: task.sessionId,
         maxTurns: task.budget?.maxTurns,
         timeoutMs: task.budget?.timeoutMs,

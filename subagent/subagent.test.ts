@@ -602,20 +602,21 @@ You are an expert researcher. Read references carefully.
     }
   });
 
-  it("normalizes a single task input, dropping unknown fields (issue 095)", () => {
+  it("normalizes a single task input and refuses fields it does not know (issue 095, ADR 0005)", () => {
     const item = normalizeTask({ task: "  test task  ", agent: " explore ", description: "  label  " });
     expect(item).toEqual({ task: "test task", agent: "explore", description: "label" });
 
-    // model/thinking never pass through (082 invariant) — not in SubagentInput, but models send junk
-    const junk = normalizeTask({
-      task: "x",
-      agent: "explore",
-      description: "x",
-      model: "gpt-5",
-      thinking: "off",
-    } as unknown as SubagentInput);
-    expect(junk).not.toHaveProperty("model");
-    expect(junk).not.toHaveProperty("thinking");
+    // model/thinking never pass through (082 invariant): not in SubagentInput, and
+    // since ADR 0005 a model that sends them is told so instead of losing them silently.
+    expect(() =>
+      normalizeTask({
+        task: "x",
+        agent: "explore",
+        description: "x",
+        model: "gpt-5",
+        thinking: "off",
+      } as unknown as SubagentInput),
+    ).toThrow(/Unknown parameters: model, thinking/);
 
     expect(() => normalizeTask({ task: "   ", agent: "explore", description: "x" })).toThrow(/No task specified/);
     expect(() => normalizeTask({ task: "x", description: "x" })).toThrow(/'agent' is required/);
@@ -1688,4 +1689,50 @@ it("normalizeTask rejects continueSession + id together (issue 115 follow-up)", 
   expect(
     normalizeTask({ task: "x", agent: "explore", description: "x", id: "sub_2" }).id,
   ).toBe("sub_2");
+});
+
+describe("subagent tool parameters (ADR 0005)", () => {
+  const base = { task: "x", agent: "explore", description: "x" };
+
+  it("rejects a parameter the tool does not have and names the valid ones", () => {
+    // The parameter that caused the shared-checkout collision: it must fail loudly and teach the right one.
+    expect(() => normalizeTask({ ...base, worktree: true } as unknown as SubagentInput)).toThrow(
+      /"worktree" is not a parameter.*isolation: "worktree"/,
+    );
+    expect(() => normalizeTask({ ...base, model: "gpt-5", thinking: "off" } as unknown as SubagentInput)).toThrow(
+      /Unknown parameters: model, thinking\. Valid parameters: task, agent, description, tools, cwd, timeoutMs, maxTurns, stallTimeoutMs, isolation\./,
+    );
+  });
+
+  it("keeps the dedicated message for resume", () => {
+    expect(() => normalizeTask({ ...base, resume: "sub_abc12345" } as unknown as SubagentInput)).toThrow(
+      /"resume" is not a parameter.*subagent_steer/,
+    );
+  });
+
+  it("accepts isolation off and worktree, and nothing else", () => {
+    expect(normalizeTask({ ...base, isolation: "worktree" }).isolation).toBe("worktree");
+    expect(normalizeTask({ ...base, isolation: "off" }).isolation).toBe("off");
+    expect(normalizeTask(base).isolation).toBeUndefined();
+    expect(() => normalizeTask({ ...base, isolation: true } as unknown as SubagentInput)).toThrow(
+      /'isolation' accepts "off" or "worktree"/,
+    );
+  });
+
+  it("declares isolation as an enum and refuses unknown parameters in the tool schema", () => {
+    const registered = new Map<string, JsonObject>();
+    const prevChildEnv = process.env.PI_SUBAGENT_CHILD;
+    delete process.env.PI_SUBAGENT_CHILD;
+    try {
+      subagentExtension({ registerTool: (tool: JsonObject) => registered.set(String(tool.name), tool) });
+      const parameters = registered.get("subagent")!.parameters as {
+        additionalProperties?: boolean;
+        properties: Record<string, { enum?: string[] }>;
+      };
+      expect(parameters.additionalProperties).toBe(false);
+      expect(parameters.properties.isolation?.enum).toEqual(["off", "worktree"]);
+    } finally {
+      if (prevChildEnv !== undefined) process.env.PI_SUBAGENT_CHILD = prevChildEnv;
+    }
+  });
 });

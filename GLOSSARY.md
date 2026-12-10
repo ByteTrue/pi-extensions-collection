@@ -35,3 +35,7 @@ _Avoid_: Memory, forgotten context, archived chat
 **History Hit**:
 One passage of **Compacted History** returned for a query, labeled as either a keyword match or a semantic match.
 _Avoid_: Memory, note, search result
+
+**Isolated Worktree**:
+A git worktree created for one **Subagent Task** so that concurrent writers do not share a HEAD, index or working tree. It is temporary: when the task settles, its work is preserved on a branch and the worktree is removed.
+_Avoid_: Sandbox, clone, worktree isolation
