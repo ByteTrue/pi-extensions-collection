@@ -45,7 +45,7 @@ function covered() {
     preparation: {
       messagesToSummarize: [
         { role: "user", content: "可以用沙盒" },
-        { role: "assistant", content: [{ type: "text", text: "好，用沙盒验证" }, { type: "thinking", text: "先别说" }] },
+        { role: "assistant", content: [{ type: "text", text: "好，用沙盒验证" }, { type: "thinking", thinking: "先别说" }, { type: "toolCall", id: "1", name: "bash", arguments: { command: "secret-tool-call" } }] },
         { role: "toolResult", content: [{ type: "text", text: "tool says sandbox" }] },
       ],
       turnPrefixMessages: [],
@@ -65,13 +65,16 @@ describe("session wiring", () => {
     expect(result.content[0].text).toContain("好，用沙盒验证");
     expect(result.content[0].text).not.toContain("tool says sandbox");
     expect(result.content[0].text).not.toContain("先别说");
+    expect(result.content[0].text).not.toContain("secret-tool-call");
+    expect(host.tools[SEARCH_TOOL].promptGuidelines).toBeUndefined();
     expect(result.details.keyword.join("\n")).toContain("可以用沙盒");
     expect(result.details.semantic.join("\n")).toContain("可以用沙盒");
 
     const first = { systemPromptOptions: { sections: {} as Record<string, string> } };
     await host.handlers.before_agent_start!(first, host.ctx);
-    expect(first.systemPromptOptions.sections["compacted-history"]).toContain(SEARCH_TOOL);
-    expect(first.systemPromptOptions.sections["compacted-history"]).not.toContain("沙盒");
+    expect(first.systemPromptOptions.sections["compacted-history"]).toBe(
+      "Earlier original text is still available through search_compacted_history.",
+    );
     const second = {
       systemPromptOptions: { sections: { "compacted-history": "stale" } as Record<string, string> },
     };

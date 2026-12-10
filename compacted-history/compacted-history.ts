@@ -12,8 +12,7 @@ import {
 export const SEARCH_TOOL = "search_compacted_history";
 export const REMINDER_SECTION = "compacted-history";
 
-const REMINDER =
-  "Earlier original text is still available through search_compacted_history. Look it up when you are unsure, instead of assuming it was never said.";
+const REMINDER = "Earlier original text is still available through search_compacted_history.";
 
 export interface HistoryFiles {
   read(path: string): string | undefined;
@@ -78,13 +77,13 @@ export function registerCompactedHistory(pi: ExtensionAPI, deps: CompactedHistor
   const files = deps.files ?? nodeFiles;
   const embedder = deps.embedder;
   let index: HistoryIndex = createHistoryIndex(embedder);
-  let branch = "";
+  let sessionId = "";
   let sessionFile: string | undefined;
   let pending: TranscriptEntry[] = [];
   let remind = false;
 
   function bind(ctx: ExtensionContext) {
-    branch = ctx.sessionManager.getSessionId();
+    sessionId = ctx.sessionManager.getSessionId();
     sessionFile = ctx.sessionManager.getSessionFile();
   }
 
@@ -111,9 +110,6 @@ export function registerCompactedHistory(pi: ExtensionAPI, deps: CompactedHistor
     description:
       "Search the original user and assistant text that compaction replaced with a summary. Use this when you are unsure what was said earlier. Returns a keyword group and a semantic group.",
     promptSnippet: "Search original text that compaction replaced.",
-    promptGuidelines: [
-      "Call search_compacted_history when you are unsure about something said before compaction, instead of assuming it was never said.",
-    ],
     parameters: {
       type: "object",
       properties: {
@@ -125,7 +121,7 @@ export function registerCompactedHistory(pi: ExtensionAPI, deps: CompactedHistor
     async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
       bind(ctx);
       const query = typeof (params as { query?: unknown }).query === "string" ? (params as { query: string }).query : "";
-      const found = index.search(branch, query);
+      const found = index.search(sessionId, query);
       return {
         content: [{ type: "text" as const, text: formatGroup("Keyword", found.keyword) + "\n\n" + formatGroup("Semantic", found.semantic) }],
         details: {
@@ -150,7 +146,7 @@ export function registerCompactedHistory(pi: ExtensionAPI, deps: CompactedHistor
 
   pi.on("session_compact", (_event, ctx) => {
     bind(ctx);
-    if (pending.length > 0) index.add(branch, pending);
+    if (pending.length > 0) index.add(sessionId, pending);
     pending = [];
     remind = true;
     persist();
