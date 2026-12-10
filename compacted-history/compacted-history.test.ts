@@ -1,3 +1,4 @@
+import type { SessionBeforeCompactEvent } from "@earendil-works/pi-coding-agent";
 import { describe, expect, it } from "vitest";
 import { registerCompactedHistory, SEARCH_TOOL } from "./compacted-history.js";
 import { createDeferredEmbedder, type VectorFn } from "./local-model.js";
@@ -41,17 +42,46 @@ function harness(files: Map<string, string>, sessionFile: string, sessionId: str
   return { handlers, tools, embedded, ctx };
 }
 
-function covered() {
-  return {
-    preparation: {
-      messagesToSummarize: [
-        { role: "user", content: "可以用沙盒" },
-        { role: "assistant", content: [{ type: "text", text: "好，用沙盒验证" }, { type: "thinking", thinking: "先别说" }, { type: "toolCall", id: "1", name: "bash", arguments: { command: "secret-tool-call" } }] },
-        { role: "toolResult", content: [{ type: "text", text: "tool says sandbox" }] },
+const assistantShell = {
+  api: "openai-completions",
+  provider: "test",
+  model: "test",
+  usage: {
+    input: 0,
+    output: 0,
+    cacheRead: 0,
+    cacheWrite: 0,
+    totalTokens: 0,
+    cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+  },
+  stopReason: "stop" as const,
+  timestamp: 0,
+};
+
+type CoveredMessage = SessionBeforeCompactEvent["preparation"]["messagesToSummarize"][number];
+
+function covered(): { preparation: { messagesToSummarize: CoveredMessage[]; turnPrefixMessages: CoveredMessage[] } } {
+  const messagesToSummarize: CoveredMessage[] = [
+    { role: "user", content: "可以用沙盒", timestamp: 0 },
+    {
+      role: "assistant",
+      ...assistantShell,
+      content: [
+        { type: "text", text: "好，用沙盒验证" },
+        { type: "thinking", thinking: "先别说" },
+        { type: "toolCall", id: "1", name: "bash", arguments: { command: "secret-tool-call" } },
       ],
-      turnPrefixMessages: [],
     },
-  };
+    {
+      role: "toolResult",
+      toolCallId: "1",
+      toolName: "bash",
+      content: [{ type: "text", text: "tool says sandbox" }],
+      isError: false,
+      timestamp: 0,
+    },
+  ];
+  return { preparation: { messagesToSummarize, turnPrefixMessages: [] } };
 }
 
 describe("session wiring", () => {

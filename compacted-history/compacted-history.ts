@@ -1,5 +1,5 @@
 import { readFileSync, writeFileSync } from "node:fs";
-import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI, ExtensionContext, SessionBeforeCompactEvent } from "@earendil-works/pi-coding-agent";
 import type { TSchema } from "typebox";
 import { createDeferredEmbedder, loadQuantizedEmbedder, type DeferredEmbedder } from "./local-model.js";
 import {
@@ -48,29 +48,26 @@ function sidecar(sessionFile: string): string {
   return sessionFile + ".compacted-history.json";
 }
 
-function contentText(content: unknown): string {
-  if (typeof content === "string") return content;
-  if (!Array.isArray(content)) return "";
-  return content
-    .map((part) => {
-      if (!part || typeof part !== "object") return "";
-      const record = part as { type?: string; text?: string };
-      if (record.type === "thinking" || record.type === "toolCall") return "";
-      return typeof record.text === "string" ? record.text : "";
-    })
-    .join("");
+type CoveredMessage = SessionBeforeCompactEvent["preparation"]["messagesToSummarize"][number];
+
+/** Spoken text only. Thinking blocks and tool calls are different content types, so they cannot be read as text. */
+function spokenText(message: CoveredMessage): string {
+  if (message.role === "user") {
+    return typeof message.content === "string"
+      ? message.content
+      : message.content.filter((part) => part.type === "text").map((part) => part.text).join("");
+  }
+  if (message.role !== "assistant") return "";
+  return message.content.filter((part) => part.type === "text").map((part) => part.text).join("");
 }
 
-function entriesFrom(messages: unknown): TranscriptEntry[] {
-  if (!Array.isArray(messages)) return [];
+function entriesFrom(messages: readonly CoveredMessage[]): TranscriptEntry[] {
   const entries: TranscriptEntry[] = [];
   for (const message of messages) {
-    if (!message || typeof message !== "object") continue;
-    const record = message as { role?: string; content?: unknown };
-    if (record.role !== "user" && record.role !== "assistant") continue;
-    const text = contentText(record.content);
+    if (message.role !== "user" && message.role !== "assistant") continue;
+    const text = spokenText(message);
     if (text.trim().length === 0) continue;
-    entries.push({ role: record.role, text, compacted: true });
+    entries.push({ role: message.role, text, compacted: true });
   }
   return entries;
 }
@@ -155,8 +152,10 @@ export function registerCompactedHistory(pi: ExtensionAPI, deps: CompactedHistor
 
   pi.on("session_before_compact", (event, ctx) => {
     bind(ctx);
-    const preparation = event.preparation as { messagesToSummarize?: unknown; turnPrefixMessages?: unknown };
-    pending = [...entriesFrom(preparation.messagesToSummarize), ...entriesFrom(preparation.turnPrefixMessages)];
+    pending = [
+      ...entriesFrom(event.preparation.messagesToSummarize),
+      ...entriesFrom(event.preparation.turnPrefixMessages),
+    ];
   });
 
   pi.on("session_compact", (_event, ctx) => {
