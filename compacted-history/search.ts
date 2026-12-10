@@ -39,7 +39,7 @@ function escapeRegExp(value: string): string {
   return out;
 }
 
-/** Keyword matches are equally strong, so open slots stay with the earlier matches and the latest is always kept. */
+/** Open slots stay with the earlier matches, and the latest match is always kept. */
 function capHits(hits: HistoryHit[]): HistoryHit[] {
   if (hits.length <= GROUP_CAP) return hits;
   const earliest = hits[0]!;
@@ -78,7 +78,7 @@ function cosine(left: readonly number[], right: readonly number[]): number {
   return dot / Math.sqrt(leftNorm * rightNorm);
 }
 
-function isSpoken(entry: TranscriptEntry): boolean {
+function inCompactedHistory(entry: TranscriptEntry): boolean {
   return entry.compacted && (entry.role === "user" || entry.role === "assistant");
 }
 
@@ -97,7 +97,7 @@ function semanticHits(entries: TranscriptEntry[], query: string, embedder: Embed
   const queryVector = embedder.embed(query);
   const hits: HistoryHit[] = [];
   for (const entry of entries) {
-    if (!isSpoken(entry)) continue;
+    if (!inCompactedHistory(entry)) continue;
     for (const chunk of chunks(entry.text)) {
       if (cosine(queryVector, embedder.embed(chunk)) < SEMANTIC_MIN) continue;
       hits.push({ group: "semantic", text: chunk });
@@ -115,11 +115,56 @@ export function searchCompactedHistory(
   if (query.trim().length === 0) return { keyword: [], semantic: [] };
   const keyword: HistoryHit[] = [];
   for (const entry of entries) {
-    if (!isSpoken(entry)) continue;
+    if (!inCompactedHistory(entry)) continue;
     for (const text of windows(entry.text, query)) keyword.push({ group: "keyword", text });
   }
   return {
     keyword: capHits(keyword),
     semantic: embedder ? semanticHits(entries, query, embedder) : [],
+  };
+}
+
+export interface HistoryIndex {
+  add(branch: string, entries: TranscriptEntry[]): void;
+  search(branch: string, query: string): { keyword: HistoryHit[]; semantic: HistoryHit[] };
+}
+
+interface StoredChunk {
+  text: string;
+  vector: readonly number[];
+}
+
+function semanticFromStore(stored: readonly StoredChunk[], query: string, embedder: Embedder): HistoryHit[] {
+  const queryVector = embedder.embed(query);
+  const hits: HistoryHit[] = [];
+  for (const chunk of stored) {
+    if (cosine(queryVector, chunk.vector) < SEMANTIC_MIN) continue;
+    hits.push({ group: "semantic", text: chunk.text });
+  }
+  return capHits(hits);
+}
+
+/** Compacted History for one session: later compactions append, and search reads one branch. */
+export function createHistoryIndex(embedder?: Embedder): HistoryIndex {
+  const entries = new Map<string, TranscriptEntry[]>();
+  const chunksByBranch = new Map<string, StoredChunk[]>();
+  return {
+    add(branch, incoming) {
+      const stored = entries.get(branch) ?? [];
+      stored.push(...incoming);
+      entries.set(branch, stored);
+      if (!embedder) return;
+      const storedChunks = chunksByBranch.get(branch) ?? [];
+      for (const entry of incoming) {
+        if (!inCompactedHistory(entry)) continue;
+        for (const text of chunks(entry.text)) storedChunks.push({ text, vector: embedder.embed(text) });
+      }
+      chunksByBranch.set(branch, storedChunks);
+    },
+    search(branch, query) {
+      const keyword = searchCompactedHistory(entries.get(branch) ?? [], query).keyword;
+      const semantic = embedder ? semanticFromStore(chunksByBranch.get(branch) ?? [], query, embedder) : [];
+      return { keyword, semantic };
+    },
   };
 }

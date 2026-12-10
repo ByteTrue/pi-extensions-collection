@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
-import { searchCompactedHistory } from "./search.js";
+import { createHistoryIndex, searchCompactedHistory } from "./search.js";
 
-describe("searchCompactedHistory keyword", () => {
+describe("searchCompactedHistory", () => {
   it("returns the matching passage with its surroundings as a keyword hit", () => {
     const text =
       "FARSTART" + "x".repeat(80) + " NEARBEFORE sandbox NEARAFTER " + "y".repeat(80) + "FAREND";
@@ -149,5 +149,42 @@ describe("searchCompactedHistory keyword", () => {
 
     expect(result.keyword).toEqual([]);
     expect(result.semantic.map((hit) => hit.text)).toEqual(["S0 隔离", "S1 隔离", "S2 隔离", "S5 隔离"]);
+  });
+});
+
+describe("history index", () => {
+  it("keeps an earlier generation searchable after a later one is added", () => {
+    const index = createHistoryIndex();
+    index.add("main", [{ role: "user", text: "可以用沙盒", compacted: true }]);
+    index.add("main", [{ role: "user", text: "后来改用容器", compacted: true }]);
+
+    expect(index.search("main", "沙盒").keyword.map((hit) => hit.text)).toEqual(["可以用沙盒"]);
+    expect(index.search("main", "容器").keyword.map((hit) => hit.text)).toEqual(["后来改用容器"]);
+  });
+
+  it("does not return text that exists only on another branch", () => {
+    const index = createHistoryIndex();
+    index.add("main", [{ role: "user", text: "这条分支可以用沙盒", compacted: true }]);
+    index.add("other", [{ role: "user", text: "另一条分支禁止沙盒", compacted: true }]);
+
+    const result = index.search("main", "沙盒");
+    expect(result.keyword.map((hit) => hit.text)).toEqual(["这条分支可以用沙盒"]);
+  });
+
+  it("does not embed an earlier generation again when a later one is added", () => {
+    const embedded: string[] = [];
+    const embedder = {
+      embed(text: string): number[] {
+        embedded.push(text);
+        return text.includes("沙盒") ? [1, 0] : [0, 1];
+      },
+    };
+    const index = createHistoryIndex(embedder);
+    index.add("main", [{ role: "user", text: "可以用沙盒", compacted: true }]);
+    embedded.length = 0;
+    index.add("main", [{ role: "user", text: "后来改用容器", compacted: true }]);
+
+    expect(embedded).toEqual(["后来改用容器"]);
+    expect(index.search("main", "沙盒").semantic.map((hit) => hit.text)).toContain("可以用沙盒");
   });
 });

@@ -8,6 +8,8 @@ The keyword group matches a case-insensitive substring. Each match is its own hi
 
 Each group is capped at four. Matches in a group are equally treated, so past the cap the earliest matches fill the open slots and the latest match is always kept. Tool output, thinking blocks, and text still in the live context are not searched.
 
+`createHistoryIndex` keeps every generation. A later compaction appends text and does not embed the earlier generation again. Search reads only the branch it is given, so another branch's text is not returned.
+
 The extension entry loads and registers nothing yet. The tool, the post-compaction reminder, and the local embedding model are later tickets.
 
 ## Install
