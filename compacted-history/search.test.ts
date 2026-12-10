@@ -187,4 +187,20 @@ describe("history index", () => {
     expect(embedded).toEqual(["后来改用容器"]);
     expect(index.search("main", "沙盒").semantic.map((hit) => hit.text)).toContain("可以用沙盒");
   });
+
+  it("returns empty groups for a blank query and does not embed it", () => {
+    const embedded: string[] = [];
+    const index = createHistoryIndex({
+      embed(text: string): number[] {
+        embedded.push(text);
+        return [1, 0];
+      },
+    });
+    index.add("main", [{ role: "user", text: "可以用沙盒", compacted: true }]);
+    embedded.length = 0;
+
+    const result = index.search("main", "   ");
+    expect(result).toEqual({ keyword: [], semantic: [] });
+    expect(embedded).toEqual([]);
+  });
 });

@@ -163,8 +163,8 @@ export function createHistoryIndex(embedder?: Embedder): HistoryIndex {
     },
     search(branch, query) {
       const keyword = searchCompactedHistory(entries.get(branch) ?? [], query).keyword;
-      const semantic = embedder ? semanticFromStore(chunksByBranch.get(branch) ?? [], query, embedder) : [];
-      return { keyword, semantic };
+      if (query.trim().length === 0 || !embedder) return { keyword, semantic: [] };
+      return { keyword, semantic: semanticFromStore(chunksByBranch.get(branch) ?? [], query, embedder) };
     },
   };
 }
