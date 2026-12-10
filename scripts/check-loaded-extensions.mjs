@@ -28,7 +28,7 @@ try {
   assert.deepEqual(paths(extensions), expectedPaths);
   assert.deepEqual(names(extensions, "tools"), [
     "ask_user", "background_kill", "background_run", "background_status",
-    "goal_done", "subagent", "subagent_status", "subagent_steer", "subagent_stop",
+    "goal_done", "search_compacted_history", "subagent", "subagent_status", "subagent_steer", "subagent_stop",
   ]);
   assert.deepEqual(names(extensions, "commands"), ["background", "goal", "subagent", "subagent-config"]);
 
@@ -38,7 +38,7 @@ try {
   const childExtensions = await load();
   assert.deepEqual(paths(childExtensions), expectedPaths);
   assert.deepEqual(names(childExtensions, "tools"), [
-    "background_kill", "background_run", "background_status", "goal_done",
+    "background_kill", "background_run", "background_status", "goal_done", "search_compacted_history",
   ]);
   assert.deepEqual(names(childExtensions, "commands"), ["background", "goal"]);
 

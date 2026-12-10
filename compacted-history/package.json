@@ -4,6 +4,10 @@
   "private": true,
   "description": "Pi extension (never published to npm): search Compacted History. Installed with the repo's git package through the root pi manifest; kept as a workspace only so CI typecheck/test cover it.",
   "type": "module",
+  "peerDependencies": {
+    "@earendil-works/pi-coding-agent": "*",
+    "typebox": "*"
+  },
   "scripts": {
     "test": "vitest run",
     "typecheck": "tsc --noEmit"

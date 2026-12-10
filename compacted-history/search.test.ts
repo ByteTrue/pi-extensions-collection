@@ -203,4 +203,24 @@ describe("history index", () => {
     expect(result).toEqual({ keyword: [], semantic: [] });
     expect(embedded).toEqual([]);
   });
+
+  it("reloads a saved index without embedding the stored text again", () => {
+    const embedded: string[] = [];
+    const embedder = {
+      embed(text: string): number[] {
+        embedded.push(text);
+        return text.includes("沙盒") ? [1, 0] : [0, 1];
+      },
+    };
+    const index = createHistoryIndex(embedder);
+    index.add("main", [{ role: "user", text: "可以用沙盒", compacted: true }]);
+    const saved = index.snapshot();
+    embedded.length = 0;
+    const restored = createHistoryIndex(embedder);
+    restored.restore(saved);
+
+    expect(embedded).toEqual([]);
+    expect(restored.search("main", "沙盒").keyword.map((hit) => hit.text)).toEqual(["可以用沙盒"]);
+    expect(embedded).toEqual(["沙盒"]);
+  });
 });

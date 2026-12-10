@@ -1,0 +1,119 @@
+import { describe, expect, it } from "vitest";
+import { registerCompactedHistory, SEARCH_TOOL } from "./compacted-history.js";
+
+type Handler = (event: any, ctx: any) => any;
+
+function harness(files: Map<string, string>, sessionFile: string, sessionId: string) {
+  const handlers: Record<string, Handler> = {};
+  const tools: Record<string, any> = {};
+  const embedded: string[] = [];
+  const pi = {
+    on(event: string, handler: Handler) {
+      handlers[event] = handler;
+    },
+    registerTool(tool: any) {
+      tools[tool.name] = tool;
+    },
+  };
+  const ctx = {
+    sessionManager: {
+      getSessionFile: () => sessionFile,
+      getSessionId: () => sessionId,
+    },
+  };
+  registerCompactedHistory(pi as any, {
+    embedder: {
+      embed(text: string): number[] {
+        embedded.push(text);
+        return text.includes("沙盒") ? [1, 0] : [0, 1];
+      },
+    },
+    files: {
+      read(path: string) {
+        return files.get(path);
+      },
+      write(path: string, contents: string) {
+        files.set(path, contents);
+      },
+    },
+  });
+  return { handlers, tools, embedded, ctx };
+}
+
+function covered() {
+  return {
+    preparation: {
+      messagesToSummarize: [
+        { role: "user", content: "可以用沙盒" },
+        { role: "assistant", content: [{ type: "text", text: "好，用沙盒验证" }, { type: "thinking", text: "先别说" }] },
+        { role: "toolResult", content: [{ type: "text", text: "tool says sandbox" }] },
+      ],
+      turnPrefixMessages: [],
+    },
+  };
+}
+
+describe("session wiring", () => {
+  it("makes covered text searchable after compaction and reminds only the next turn", async () => {
+    const files = new Map<string, string>();
+    const host = harness(files, "/sessions/a.jsonl", "a");
+    await host.handlers.session_before_compact!(covered(), host.ctx);
+    await host.handlers.session_compact!({}, host.ctx);
+
+    const result = await host.tools[SEARCH_TOOL].execute("call", { query: "沙盒" }, undefined, undefined, host.ctx);
+    expect(result.content[0].text).toContain("可以用沙盒");
+    expect(result.content[0].text).toContain("好，用沙盒验证");
+    expect(result.content[0].text).not.toContain("tool says sandbox");
+    expect(result.content[0].text).not.toContain("先别说");
+    expect(result.details.keyword.join("\n")).toContain("可以用沙盒");
+    expect(result.details.semantic.join("\n")).toContain("可以用沙盒");
+
+    const first = { systemPromptOptions: { sections: {} as Record<string, string> } };
+    await host.handlers.before_agent_start!(first, host.ctx);
+    expect(first.systemPromptOptions.sections["compacted-history"]).toContain(SEARCH_TOOL);
+    expect(first.systemPromptOptions.sections["compacted-history"]).not.toContain("沙盒");
+    const second = {
+      systemPromptOptions: { sections: { "compacted-history": "stale" } as Record<string, string> },
+    };
+    await host.handlers.before_agent_start!(second, host.ctx);
+    expect(second.systemPromptOptions.sections["compacted-history"]).toBeUndefined();
+  });
+
+  it("resumes a session without embedding the stored text again", async () => {
+    const files = new Map<string, string>();
+    const first = harness(files, "/sessions/a.jsonl", "a");
+    await first.handlers.session_before_compact!(covered(), first.ctx);
+    await first.handlers.session_compact!({}, first.ctx);
+    const second = harness(files, "/sessions/a.jsonl", "a");
+    second.embedded.length = 0;
+    await second.handlers.session_start!({ reason: "resume" }, second.ctx);
+
+    expect(second.embedded).toEqual([]);
+    const result = await second.tools[SEARCH_TOOL].execute("call", { query: "沙盒" }, undefined, undefined, second.ctx);
+    expect(result.details.keyword.join("\n")).toContain("可以用沙盒");
+    expect(second.embedded).toEqual(["沙盒"]);
+  });
+
+  it("does not reuse the index of a different session", async () => {
+    const files = new Map<string, string>();
+    const first = harness(files, "/sessions/a.jsonl", "a");
+    await first.handlers.session_before_compact!(covered(), first.ctx);
+    await first.handlers.session_compact!({}, first.ctx);
+    const other = harness(files, "/sessions/b.jsonl", "b");
+    await other.handlers.session_start!({ reason: "resume" }, other.ctx);
+    const result = await other.tools[SEARCH_TOOL].execute("call", { query: "沙盒" }, undefined, undefined, other.ctx);
+
+    expect(result.details.keyword).toEqual([]);
+    expect(result.details.semantic).toEqual([]);
+  });
+
+  it("does not keep covered text when compaction fails", async () => {
+    const host = harness(new Map(), "/sessions/a.jsonl", "a");
+    await host.handlers.session_before_compact!(covered(), host.ctx);
+    await host.handlers.session_compact_failed!({}, host.ctx);
+    const result = await host.tools[SEARCH_TOOL].execute("call", { query: "沙盒" }, undefined, undefined, host.ctx);
+
+    expect(result.details.keyword).toEqual([]);
+    expect(result.details.semantic).toEqual([]);
+  });
+});

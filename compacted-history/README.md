@@ -10,7 +10,7 @@ Each group is capped at four. Matches in a group are equally treated, so past th
 
 `createHistoryIndex` keeps every generation. A later compaction appends text and does not embed the earlier generation again. Search reads only the branch it is given, so another branch's text is not returned.
 
-The extension entry loads and registers nothing yet. The tool, the post-compaction reminder, and the local embedding model are later tickets.
+The `search_compacted_history` tool takes `query` and returns both groups. Its `details` payload is `{ keyword: string[], semantic: string[] }`. A successful compaction appends the covered user and assistant text and writes a snapshot beside the session file, so resuming that session reuses it. Another session file does not. The turn after compaction adds one system section, `compacted-history`, naming the tool and stating no facts; the following turn removes it. Until the local embedding model is wired, the semantic group is empty unless a caller supplies an embedder.
 
 ## Install
 

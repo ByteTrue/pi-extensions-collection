@@ -124,9 +124,27 @@ export function searchCompactedHistory(
   };
 }
 
+export interface StoredChunkSnapshot {
+  text: string;
+  vector: number[];
+}
+
+export interface HistoryBranchSnapshot {
+  branch: string;
+  entries: TranscriptEntry[];
+  chunks: StoredChunkSnapshot[];
+}
+
+export interface HistorySnapshot {
+  version: 1;
+  branches: HistoryBranchSnapshot[];
+}
+
 export interface HistoryIndex {
   add(branch: string, entries: TranscriptEntry[]): void;
   search(branch: string, query: string): { keyword: HistoryHit[]; semantic: HistoryHit[] };
+  snapshot(): HistorySnapshot;
+  restore(snapshot: HistorySnapshot): void;
 }
 
 interface StoredChunk {
@@ -165,6 +183,31 @@ export function createHistoryIndex(embedder?: Embedder): HistoryIndex {
       const keyword = searchCompactedHistory(entries.get(branch) ?? [], query).keyword;
       if (query.trim().length === 0 || !embedder) return { keyword, semantic: [] };
       return { keyword, semantic: semanticFromStore(chunksByBranch.get(branch) ?? [], query, embedder) };
+    },
+    snapshot() {
+      const names = new Set([...entries.keys(), ...chunksByBranch.keys()]);
+      return {
+        version: 1 as const,
+        branches: [...names].map((branch) => ({
+          branch,
+          entries: (entries.get(branch) ?? []).map((entry) => ({ ...entry })),
+          chunks: (chunksByBranch.get(branch) ?? []).map((chunk) => ({
+            text: chunk.text,
+            vector: [...chunk.vector],
+          })),
+        })),
+      };
+    },
+    restore(snapshot) {
+      entries.clear();
+      chunksByBranch.clear();
+      for (const branch of snapshot.branches) {
+        entries.set(branch.branch, branch.entries.map((entry) => ({ ...entry })));
+        chunksByBranch.set(
+          branch.branch,
+          branch.chunks.map((chunk) => ({ text: chunk.text, vector: [...chunk.vector] })),
+        );
+      }
     },
   };
 }
