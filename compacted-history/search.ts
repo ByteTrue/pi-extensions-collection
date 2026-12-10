@@ -145,7 +145,7 @@ export interface HistorySnapshot {
 
 export interface HistoryIndex {
   add(branch: string, entries: TranscriptEntry[]): void;
-  search(branch: string, query: string): { keyword: HistoryHit[]; semantic: HistoryHit[] };
+  search(branch: string, query: string, queryVector?: readonly number[]): { keyword: HistoryHit[]; semantic: HistoryHit[] };
   /** Embed stored text that does not yet have a vector. Stops if `embed` is not ready. */
   backfill(branch: string, embed: (text: string) => Promise<readonly number[] | undefined>): Promise<void>;
   snapshot(): HistorySnapshot;
@@ -157,9 +157,7 @@ interface StoredChunk {
   vector: readonly number[];
 }
 
-function semanticFromStore(stored: readonly StoredChunk[], query: string, embedder: Embedder): HistoryHit[] {
-  const queryVector = embedder.embed(query);
-  if (!queryVector) return [];
+function semanticFromVectors(stored: readonly StoredChunk[], queryVector: readonly number[]): HistoryHit[] {
   const hits: HistoryHit[] = [];
   for (const chunk of stored) {
     if (cosine(queryVector, chunk.vector) < SEMANTIC_MIN) continue;
@@ -188,10 +186,12 @@ export function createHistoryIndex(embedder?: Embedder): HistoryIndex {
       }
       chunksByBranch.set(branch, storedChunks);
     },
-    search(branch, query) {
+    search(branch, query, queryVector) {
       const keyword = searchCompactedHistory(entries.get(branch) ?? [], query).keyword;
-      if (query.trim().length === 0 || !embedder) return { keyword, semantic: [] };
-      return { keyword, semantic: semanticFromStore(chunksByBranch.get(branch) ?? [], query, embedder) };
+      if (query.trim().length === 0) return { keyword, semantic: [] };
+      const vector = queryVector ?? embedder?.embed(query);
+      if (!vector) return { keyword, semantic: [] };
+      return { keyword, semantic: semanticFromVectors(chunksByBranch.get(branch) ?? [], vector) };
     },
     async backfill(branch, embed) {
       const storedChunks = chunksByBranch.get(branch) ?? [];

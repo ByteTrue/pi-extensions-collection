@@ -128,8 +128,12 @@ export function registerCompactedHistory(pi: ExtensionAPI, deps: CompactedHistor
     async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
       bind(ctx);
       const query = typeof (params as { query?: unknown }).query === "string" ? (params as { query: string }).query : "";
-      if (isDeferred(embedder) && embedder.ready()) await embedder.store(query, "query");
-      const found = index.search(sessionId, query);
+      let queryVector: readonly number[] | undefined;
+      if (isDeferred(embedder)) {
+        if (embedder.ready()) queryVector = await embedder.store(query, "query");
+        else embedder.ensure();
+      }
+      const found = index.search(sessionId, query, queryVector);
       return {
         content: [{ type: "text" as const, text: formatGroup("Keyword", found.keyword) + "\n\n" + formatGroup("Semantic", found.semantic) }],
         details: {
@@ -144,6 +148,9 @@ export function registerCompactedHistory(pi: ExtensionAPI, deps: CompactedHistor
     bind(ctx);
     remind = false;
     load();
+    if (isDeferred(embedder) && index.snapshot().branches.some((branch) => branch.chunks.length > 0)) {
+      embedder.ensure();
+    }
   });
 
   pi.on("session_before_compact", (event, ctx) => {

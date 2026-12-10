@@ -174,4 +174,76 @@ describe("session wiring", () => {
     await handlers.session_compact!({}, ctx);
     expect(loads).toBe(1);
   });
+
+  it("loads the cached model when a resumed session already has vectors", async () => {
+    const files = new Map<string, string>();
+    const background: Promise<void>[] = [];
+    let release: (fn: VectorFn) => void = () => {};
+    const first = createDeferredEmbedder(
+      () =>
+        new Promise((resolve) => {
+          release = resolve;
+        }),
+    );
+    const handlers: Record<string, Handler> = {};
+    const ctx = {
+      sessionManager: { getSessionFile: () => "/sessions/a.jsonl", getSessionId: () => "a" },
+    };
+    const pi = {
+      on(event: string, handler: Handler) {
+        handlers[event] = handler;
+      },
+      registerTool() {},
+    };
+    registerCompactedHistory(pi as any, {
+      embedder: first,
+      files: { read: (path) => files.get(path), write: (path, contents) => files.set(path, contents) },
+      onBackground: (work) => background.push(work),
+    });
+    await handlers.session_before_compact!(covered(), ctx);
+    await handlers.session_compact!({}, ctx);
+    release(async () => [1, 0]);
+    await Promise.all(background);
+
+    const seen: string[] = [];
+    let loads = 0;
+    let releaseAgain: (fn: VectorFn) => void = () => {};
+    const second = createDeferredEmbedder(
+      () =>
+        new Promise((resolve) => {
+          loads += 1;
+          releaseAgain = resolve;
+        }),
+    );
+    const resumed: Record<string, Handler> = {};
+    const tools: Record<string, any> = {};
+    registerCompactedHistory(
+      {
+        on(event: string, handler: Handler) {
+          resumed[event] = handler;
+        },
+        registerTool(tool: any) {
+          tools[tool.name] = tool;
+        },
+      } as any,
+      {
+        embedder: second,
+        files: { read: (path) => files.get(path), write: (path, contents) => files.set(path, contents) },
+      },
+    );
+    await resumed.session_start!({ reason: "resume" }, ctx);
+    expect(loads).toBe(1);
+    const early = await tools[SEARCH_TOOL].execute("call", { query: "沙盒" }, undefined, undefined, ctx);
+    expect(early.details.keyword.join("\n")).toContain("可以用沙盒");
+    expect(early.details.semantic).toEqual([]);
+
+    releaseAgain(async (text) => {
+      seen.push(text);
+      return [1, 0];
+    });
+    await second.settled();
+    const later = await tools[SEARCH_TOOL].execute("call", { query: "沙盒" }, undefined, undefined, ctx);
+    expect(later.details.semantic.join("\n")).toContain("可以用沙盒");
+    expect(seen).toEqual(["query: 沙盒"]);
+  });
 });

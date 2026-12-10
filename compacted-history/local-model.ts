@@ -28,7 +28,7 @@ export interface DeferredEmbedder {
   ensure(): void;
   ready(): boolean;
   settled(): Promise<void>;
-  /** Embeds with the model prefix and caches the vector under the original text. Undefined while loading. */
+  /** Embeds with the model prefix. A query vector is not readable back through `embed`, so it cannot be stored as a passage. Undefined while loading. */
   store(text: string, kind: "query" | "passage"): Promise<readonly number[] | undefined>;
 }
 
@@ -37,8 +37,8 @@ export function createDeferredEmbedder(load: () => Promise<VectorFn>): DeferredE
   let pending: Promise<void> | undefined;
   const cache = new Map<string, readonly number[]>();
   return {
-    embed(text) {
-      return cache.get(text);
+    embed() {
+      return undefined;
     },
     ready() {
       return embedFn !== undefined;

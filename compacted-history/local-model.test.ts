@@ -54,7 +54,7 @@ describe("local embedding model", () => {
     expect(embedder.embed("沙盒")).toBeUndefined();
     expect(await embedder.store("环境", "query")).toEqual([1, 0]);
     expect(seen).toEqual(["passage: 沙盒", "query: 环境"]);
-    expect(embedder.embed("环境")).toEqual([1, 0]);
+    expect(embedder.embed("环境")).toBeUndefined();
     embedder.ensure();
     expect(loads).toBe(1);
   });

@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { createDeferredEmbedder, type VectorFn } from "./local-model.js";
 import { createHistoryIndex, searchCompactedHistory } from "./search.js";
 
 describe("searchCompactedHistory", () => {
@@ -222,5 +223,30 @@ describe("history index", () => {
     expect(embedded).toEqual([]);
     expect(restored.search("main", "沙盒").keyword.map((hit) => hit.text)).toEqual(["可以用沙盒"]);
     expect(embedded).toEqual(["沙盒"]);
+  });
+
+  it("does not keep a query vector as the passage vector", async () => {
+    const seen: string[] = [];
+    let release: (fn: VectorFn) => void = () => {};
+    const embedder = createDeferredEmbedder(
+      () =>
+        new Promise((resolve) => {
+          release = resolve;
+        }),
+    );
+    embedder.ensure();
+    release(async (text) => {
+      seen.push(text);
+      return text.startsWith("query:") ? [1, 0] : [0, 1];
+    });
+    await embedder.settled();
+    await embedder.store("可以用沙盒", "query");
+    const index = createHistoryIndex(embedder);
+    index.add("main", [{ role: "user", text: "可以用沙盒", compacted: true }]);
+
+    expect(index.snapshot().branches.flatMap((branch) => branch.chunks)).toEqual([]);
+    await index.backfill("main", (text) => embedder.store(text, "passage"));
+    expect(index.snapshot().branches[0]?.chunks.map((chunk) => chunk.vector)).toEqual([[0, 1]]);
+    expect(seen).toContain("passage: 可以用沙盒");
   });
 });
