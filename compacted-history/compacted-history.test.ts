@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { registerCompactedHistory, SEARCH_TOOL } from "./compacted-history.js";
+import { createDeferredEmbedder, type VectorFn } from "./local-model.js";
 
 type Handler = (event: any, ctx: any) => any;
 
@@ -118,5 +119,59 @@ describe("session wiring", () => {
 
     expect(result.details.keyword).toEqual([]);
     expect(result.details.semantic).toEqual([]);
+  });
+
+  it("keeps compaction moving while the model is still downloading", async () => {
+    const files = new Map<string, string>();
+    const background: Promise<void>[] = [];
+    let loads = 0;
+    let release: (fn: VectorFn) => void = () => {};
+    const embedder = createDeferredEmbedder(
+      () =>
+        new Promise((resolve) => {
+          loads += 1;
+          release = resolve;
+        }),
+    );
+    const handlers: Record<string, Handler> = {};
+    const tools: Record<string, any> = {};
+    const ctx = {
+      sessionManager: {
+        getSessionFile: () => "/sessions/a.jsonl",
+        getSessionId: () => "a",
+      },
+    };
+    registerCompactedHistory(
+      {
+        on(event: string, handler: Handler) {
+          handlers[event] = handler;
+        },
+        registerTool(tool: any) {
+          tools[tool.name] = tool;
+        },
+      } as any,
+      {
+        embedder,
+        files: {
+          read: (path) => files.get(path),
+          write: (path, contents) => files.set(path, contents),
+        },
+        onBackground: (work) => background.push(work),
+      },
+    );
+    await handlers.session_before_compact!(covered(), ctx);
+    await handlers.session_compact!({}, ctx);
+    const early = await tools[SEARCH_TOOL].execute("call", { query: "沙盒" }, undefined, undefined, ctx);
+    expect(early.details.keyword.join("\n")).toContain("可以用沙盒");
+    expect(early.details.semantic).toEqual([]);
+    expect(loads).toBe(1);
+
+    release(async () => [1, 0]);
+    await Promise.all(background);
+    const later = await tools[SEARCH_TOOL].execute("call", { query: "沙盒" }, undefined, undefined, ctx);
+    expect(later.details.semantic.join("\n")).toContain("可以用沙盒");
+    await handlers.session_before_compact!(covered(), ctx);
+    await handlers.session_compact!({}, ctx);
+    expect(loads).toBe(1);
   });
 });

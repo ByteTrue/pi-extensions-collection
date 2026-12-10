@@ -11,7 +11,8 @@ export interface HistoryHit {
 }
 
 export interface Embedder {
-  embed(text: string): readonly number[];
+  /** Undefined while a local model is not ready yet. */
+  embed(text: string): readonly number[] | undefined;
 }
 
 /** Characters of original text kept on either side of a keyword match. */
@@ -95,11 +96,13 @@ function chunks(text: string): string[] {
 
 function semanticHits(entries: TranscriptEntry[], query: string, embedder: Embedder): HistoryHit[] {
   const queryVector = embedder.embed(query);
+  if (!queryVector) return [];
   const hits: HistoryHit[] = [];
   for (const entry of entries) {
     if (!inCompactedHistory(entry)) continue;
     for (const chunk of chunks(entry.text)) {
-      if (cosine(queryVector, embedder.embed(chunk)) < SEMANTIC_MIN) continue;
+      const vector = embedder.embed(chunk);
+    if (!vector || cosine(queryVector, vector) < SEMANTIC_MIN) continue;
       hits.push({ group: "semantic", text: chunk });
     }
   }
@@ -143,6 +146,8 @@ export interface HistorySnapshot {
 export interface HistoryIndex {
   add(branch: string, entries: TranscriptEntry[]): void;
   search(branch: string, query: string): { keyword: HistoryHit[]; semantic: HistoryHit[] };
+  /** Embed stored text that does not yet have a vector. Stops if `embed` is not ready. */
+  backfill(branch: string, embed: (text: string) => Promise<readonly number[] | undefined>): Promise<void>;
   snapshot(): HistorySnapshot;
   restore(snapshot: HistorySnapshot): void;
 }
@@ -154,6 +159,7 @@ interface StoredChunk {
 
 function semanticFromStore(stored: readonly StoredChunk[], query: string, embedder: Embedder): HistoryHit[] {
   const queryVector = embedder.embed(query);
+  if (!queryVector) return [];
   const hits: HistoryHit[] = [];
   for (const chunk of stored) {
     if (cosine(queryVector, chunk.vector) < SEMANTIC_MIN) continue;
@@ -175,7 +181,10 @@ export function createHistoryIndex(embedder?: Embedder): HistoryIndex {
       const storedChunks = chunksByBranch.get(branch) ?? [];
       for (const entry of incoming) {
         if (!inCompactedHistory(entry)) continue;
-        for (const text of chunks(entry.text)) storedChunks.push({ text, vector: embedder.embed(text) });
+        for (const text of chunks(entry.text)) {
+          const vector = embedder.embed(text);
+          if (vector) storedChunks.push({ text, vector });
+        }
       }
       chunksByBranch.set(branch, storedChunks);
     },
@@ -183,6 +192,21 @@ export function createHistoryIndex(embedder?: Embedder): HistoryIndex {
       const keyword = searchCompactedHistory(entries.get(branch) ?? [], query).keyword;
       if (query.trim().length === 0 || !embedder) return { keyword, semantic: [] };
       return { keyword, semantic: semanticFromStore(chunksByBranch.get(branch) ?? [], query, embedder) };
+    },
+    async backfill(branch, embed) {
+      const storedChunks = chunksByBranch.get(branch) ?? [];
+      const have = new Set(storedChunks.map((chunk) => chunk.text));
+      for (const entry of entries.get(branch) ?? []) {
+        if (!inCompactedHistory(entry)) continue;
+        for (const text of chunks(entry.text)) {
+          if (have.has(text)) continue;
+          const vector = await embed(text);
+          if (!vector) return;
+          storedChunks.push({ text, vector });
+          have.add(text);
+        }
+      }
+      chunksByBranch.set(branch, storedChunks);
     },
     snapshot() {
       const names = new Set([...entries.keys(), ...chunksByBranch.keys()]);

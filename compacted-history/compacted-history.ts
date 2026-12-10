@@ -1,6 +1,7 @@
 import { readFileSync, writeFileSync } from "node:fs";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import type { TSchema } from "typebox";
+import { createDeferredEmbedder, loadQuantizedEmbedder, type DeferredEmbedder } from "./local-model.js";
 import {
   createHistoryIndex,
   type Embedder,
@@ -35,6 +36,12 @@ const nodeFiles: HistoryFiles = {
 export interface CompactedHistoryDeps {
   embedder?: Embedder;
   files?: HistoryFiles;
+  /** Observes work that continues after compaction, such as embedding once the model has loaded. */
+  onBackground?: (work: Promise<void>) => void;
+}
+
+function isDeferred(embedder: Embedder | undefined): embedder is DeferredEmbedder {
+  return !!embedder && typeof (embedder as DeferredEmbedder).ensure === "function";
 }
 
 function sidecar(sessionFile: string): string {
@@ -121,6 +128,7 @@ export function registerCompactedHistory(pi: ExtensionAPI, deps: CompactedHistor
     async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
       bind(ctx);
       const query = typeof (params as { query?: unknown }).query === "string" ? (params as { query: string }).query : "";
+      if (isDeferred(embedder) && embedder.ready()) await embedder.store(query, "query");
       const found = index.search(sessionId, query);
       return {
         content: [{ type: "text" as const, text: formatGroup("Keyword", found.keyword) + "\n\n" + formatGroup("Semantic", found.semantic) }],
@@ -146,10 +154,19 @@ export function registerCompactedHistory(pi: ExtensionAPI, deps: CompactedHistor
 
   pi.on("session_compact", (_event, ctx) => {
     bind(ctx);
-    if (pending.length > 0) index.add(sessionId, pending);
+    const added = pending;
     pending = [];
+    if (added.length > 0) index.add(sessionId, added);
     remind = true;
     persist();
+    if (!isDeferred(embedder) || added.length === 0) return;
+    embedder.ensure();
+    const work = embedder.settled().then(async () => {
+      if (!embedder.ready()) return;
+      await index.backfill(sessionId, (text) => embedder.store(text, "passage"));
+      persist();
+    });
+    deps.onBackground?.(work);
   });
 
   pi.on("session_compact_failed", () => {
@@ -168,5 +185,5 @@ export function registerCompactedHistory(pi: ExtensionAPI, deps: CompactedHistor
 }
 
 export default function compactedHistory(pi: ExtensionAPI): void {
-  registerCompactedHistory(pi);
+  registerCompactedHistory(pi, { embedder: createDeferredEmbedder(loadQuantizedEmbedder) });
 }
