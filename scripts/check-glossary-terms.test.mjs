@@ -15,8 +15,9 @@ function words(text) {
 /** The _Avoid_ terms in a glossary, each as lowercase words. */
 export function avoidTerms(glossary) {
   const terms = [];
-  for (const line of glossary.split("\n")) {
-    const match = line.match(/^_Avoid_:\s*(.*)$/);
+  // A Windows checkout ends its lines with \r\n.
+  for (const line of glossary.split(/\r?\n/)) {
+    const match = line.trim().match(/^_Avoid_:\s*(.*)$/);
     if (!match) continue;
     // A trailing sentence explains a kept name; it is not a term.
     for (const term of match[1].split(/\.\s/)[0].split(",")) {
@@ -73,6 +74,11 @@ test("flags a path that coins an avoided term", () => {
       'docs/adr/0005-subagent-worktree-isolation.md: coins "worktree isolation"',
     ],
   );
+});
+
+test("reads a glossary checked out with CRLF line endings", () => {
+  const terms = avoidTerms("**X**:\r\n_Avoid_: Sandbox, clone, worktree isolation\r\n");
+  assert.deepEqual(terms, [["sandbox"], ["clone"], ["worktree", "isolation"]]);
 });
 
 test("accepts a path that uses the defined term, and a word that merely starts with an avoided one", () => {
