@@ -439,7 +439,16 @@ describe("background-terminal extension", () => {
 
     expect(sent).toHaveLength(1);
     expect(sent[0]?.message.content?.length).toBeLessThanOrEqual(50_000);
-    expect(sent[0]?.message.details).toBeDefined();
+    // Summary details are the per-task records, never the output tails.
+    expect(sent[0]?.message.details).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          id: expect.any(String),
+          parentSessionId: sessionId,
+          outputPath: expect.any(String),
+        }),
+      ]),
+    );
     expect(JSON.stringify(sent[0]?.message.details)).not.toContain("xxxx");
     expect(manager.list(sessionId)).toHaveLength(101);
     expect(manager.get(running.id, sessionId)?.status).toBe("running");

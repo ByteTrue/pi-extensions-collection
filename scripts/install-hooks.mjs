@@ -4,27 +4,46 @@
 // dependency, where no hooks should be configured: npm run hooks
 import { execFileSync } from "node:child_process";
 import { chmodSync, statSync } from "node:fs";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
 const hooksPath = fileURLToPath(new URL("../.githooks", import.meta.url));
 const preCommit = fileURLToPath(new URL("../.githooks/pre-commit", import.meta.url));
 
-// A hook git cannot execute is worse than no hook: this script would report success and
-// nothing would ever run. The bit is kept here rather than trusted to the checkout.
-try {
-  if ((statSync(preCommit).mode & 0o111) === 0) chmodSync(preCommit, 0o755);
-} catch (error) {
-  console.error(`install-hooks: cannot make ${preCommit} executable (${error.message})`);
-  process.exit(1);
+/**
+ * Makes the hook executable and points git at it. Returns the process exit code and reports
+ * through the injected functions, so every failure can be reached from a test: a hook git
+ * cannot execute is worse than no hook, because this script would report success and nothing
+ * would ever run.
+ */
+export function installHooks({
+  hooksPath: path,
+  preCommit: hook,
+  chmod = chmodSync,
+  stat = statSync,
+  run = execFileSync,
+  log = console.log,
+  error = console.error,
+}) {
+  try {
+    if ((stat(hook).mode & 0o111) === 0) chmod(hook, 0o755);
+  } catch (failure) {
+    error(`install-hooks: cannot make ${hook} executable (${failure.message})`);
+    return 1;
+  }
+  try {
+    run("git", ["config", "core.hooksPath", path], { stdio: "inherit" });
+  } catch {
+    error("install-hooks: git config core.hooksPath failed (not a git checkout?)");
+    return 1;
+  }
+  if ((stat(hook).mode & 0o111) === 0) {
+    error(`install-hooks: ${hook} is still not executable; commits will skip it`);
+    return 1;
+  }
+  log("install-hooks: commits now run " + path + "/pre-commit (bypass once: git commit --no-verify)");
+  return 0;
 }
-try {
-  execFileSync("git", ["config", "core.hooksPath", hooksPath], { stdio: "inherit" });
-} catch {
-  console.error("install-hooks: git config core.hooksPath failed (not a git checkout?)");
-  process.exit(1);
+
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  process.exit(installHooks({ hooksPath, preCommit }));
 }
-if ((statSync(preCommit).mode & 0o111) === 0) {
-  console.error(`install-hooks: ${preCommit} is still not executable; commits will skip it`);
-  process.exit(1);
-}
-console.log("install-hooks: commits now run " + hooksPath + "/pre-commit (bypass once: git commit --no-verify)");

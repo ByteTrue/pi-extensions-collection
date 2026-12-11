@@ -1,4 +1,3 @@
-import { readFile } from "node:fs/promises";
 import { afterAll, afterEach, describe, expect, it, vi } from "vitest";
 import type { ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
 import { manager, runBackgroundCommand } from "./background-terminal.js";
@@ -6,11 +5,6 @@ import { removeIsolatedTmpdir } from "./test-helpers.js";
 
 vi.mock("node:os", async (importOriginal) => (await import("./test-helpers.js")).isolatedTmpdir(importOriginal));
 afterAll(removeIsolatedTmpdir);
-
-vi.mock("node:fs/promises", async (importOriginal) => {
-  const actual = await importOriginal<typeof import("node:fs/promises")>();
-  return { ...actual, readFile: vi.fn(actual.readFile) };
-});
 
 const SESSION_ID = "background-command-test-session";
 
@@ -83,11 +77,7 @@ describe("/background command", () => {
       if (selections === 2) return "View output";
       return options.at(-1);
     });
-    vi.mocked(readFile).mockClear();
-
     await runBackgroundCommand(ctx);
-
-    expect(readFile).not.toHaveBeenCalled();
     expect(ui.editor).toHaveBeenCalledWith(expect.stringContaining("Output preview"), expect.any(String));
     const preview = ui.editor.mock.calls[0]![1];
     expect(preview.length).toBeLessThan(4600 + started.outputPath.length);

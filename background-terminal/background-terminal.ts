@@ -1,7 +1,7 @@
 import { execFile, spawn, type ChildProcess } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { once } from "node:events";
-import { createWriteStream, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { createWriteStream, mkdirSync, readdirSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { access, rm } from "node:fs/promises";
 import { constants as osConstants, tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
@@ -304,18 +304,18 @@ export function createBackgroundBashOperations(
  *
  * background_run keeps no default lifetime: a background task ends when the
  * command exits, when an explicit timeout expires, when background_kill stops
- * it, or when the owning Pi session shuts down. There is also no second hard
- * cap above the explicit value. This mirrors opencode's background shell,
- * where background commands have no timeout by default.
+ * it, or when the owning Pi session shuts down. No default lifetime is applied;
+ * an explicit value above the provider's own ceiling is clamped to it, because
+ * the shell operation would otherwise reject the run outright. This mirrors
+ * opencode's background shell, where background commands have no timeout by
+ * default.
  */
 function explicitTimeout(value: unknown): number | undefined {
   if (typeof value !== "number" || !Number.isFinite(value) || value <= 0) return undefined;
   // Pi's shell operations reject anything above this (24.8 days). Clamp instead
   // of starting a task that immediately fails with "Invalid timeout".
-  return Math.min(value, PI_MAX_TIMEOUT_SECONDS);
+  return Math.min(value, MAX_TIMEOUT_SECONDS);
 }
-
-const PI_MAX_TIMEOUT_SECONDS = 2_147_483;
 
 // ---------------------------------------------------------------------------
 // background manager
@@ -410,9 +410,20 @@ export function sweepOrphanLogs(): void {
     return;
   }
   const live = new Set(manager.listAll(true).map((task) => task.outputPath));
-  const journaled = new Set(
-    entries.filter((entry) => entry.startsWith("bg_") && entry.endsWith(".journal.json")).map((entry) => entry.slice(0, -".journal.json".length)),
-  );
+  const journaled = new Set<string>();
+  for (const entry of entries) {
+    if (!entry.startsWith("bg_") || !entry.endsWith(".journal.json")) continue;
+    const taskId = entry.slice(0, -".journal.json".length);
+    // A journal that cannot be read is not a live owner and will never be reaped: treating it as
+    // one would shield its log from this sweep for good.
+    try {
+      const record = JSON.parse(readFileSync(join(OUTPUT_DIR, entry), "utf8")) as { taskId?: string };
+      if (record.taskId === taskId) journaled.add(taskId);
+      else rmSync(join(OUTPUT_DIR, entry), { force: true });
+    } catch {
+      rmSync(join(OUTPUT_DIR, entry), { force: true });
+    }
+  }
   const cutoff = Date.now() - ORPHAN_MAX_AGE_MS;
   for (const entry of entries) {
     if (!entry.startsWith("bg_") || !entry.endsWith(".log")) continue;
@@ -422,6 +433,28 @@ export function sweepOrphanLogs(): void {
     try {
       if (statSync(path).mtimeMs < cutoff) rmSync(path, { force: true });
     } catch {}
+  }
+}
+
+/** What a reaped task's log holds, read once and bounded by the same cap the writer applies. */
+export function describeOutput(outputPath: string): { lineCount: number; tail: string; missing: boolean } {
+  let text: string;
+  try {
+    text = readFileSync(outputPath, "utf8");
+  } catch {
+    return { lineCount: 0, tail: "", missing: true };
+  }
+  const lines = text.split("\n");
+  if (lines.at(-1) === "") lines.pop();
+  return { lineCount: lines.length, tail: lines.slice(-NOTIFICATION_TAIL_LINES).join("\n"), missing: false };
+}
+
+function touchLog(outputPath: string): void {
+  try {
+    const now = new Date();
+    utimesSync(outputPath, now, now);
+  } catch {
+    // The log is already gone; the notice says so.
   }
 }
 
@@ -564,6 +597,7 @@ async function reapOrphanPass(onOrphan?: (task: BackgroundTask) => boolean): Pro
         // gets to report, so the reaper reports for it to the session that started it.
         let reported = true;
         if (onOrphan && record.parentSessionId) {
+          const output = describeOutput(record.outputPath);
           try {
             reported = onOrphan({
             id: record.taskId,
@@ -574,10 +608,15 @@ async function reapOrphanPass(onOrphan?: (task: BackgroundTask) => boolean): Pro
             exitCode: null,
             createdAt: new Date(record.startedAt || Date.now()),
             outputPath: record.outputPath,
-            lineCount: 0,
-            tail: "",
-            error: "the session that started it exited before the command finished",
+            lineCount: output.lineCount,
+            tail: output.tail,
+            error: output.missing
+              ? "the session that started it exited before the command finished; its output log is gone"
+              : "the session that started it exited before the command finished",
             });
+            // The notice points at this log. Keep it from being swept as an old orphan before
+            // the user reads it.
+            if (reported) touchLog(record.outputPath);
           } catch {
             reported = false;
           }
@@ -1177,7 +1216,7 @@ async function runTaskMenu(ctx: ExtensionCommandContext, task: BackgroundTask, s
 async function showOutput(ctx: ExtensionCommandContext, task: BackgroundTask): Promise<void> {
   const output = [
     `Output file: ${task.outputPath}`,
-    "The log saves the first 50 MiB; any file truncation is marked in the log.",
+    `The log saves the first ${Math.round(OUTPUT_FILE_CAP_BYTES / 1024 / 1024)} MiB; any file truncation is marked in the log.`,
     `Recent output (last ${NOTIFICATION_TAIL_LINES} lines, up to ${TAIL_PREVIEW_CHARS} characters):`,
     formatNotificationOutput(task),
   ].join("\n\n");
@@ -1277,6 +1316,8 @@ export default function registerBackgroundTerminal(pi: ExtensionAPI): void {
     (task) => {
       enqueueExit(task);
       if (!currentSessionId || task.parentSessionId !== currentSessionId) return;
+      // While the agent is busy the completion waits for a turn boundary; sending it now would
+      // land a steer in the middle of a run.
       if (!agentBusy) delivery.schedule();
     },
     () => updateStatus?.(),

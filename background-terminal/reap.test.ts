@@ -1,9 +1,9 @@
 import { execFile } from "node:child_process";
-import { existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, describe, expect, it, vi } from "vitest";
-import { manager, reapOrphans } from "./background-terminal.js";
+import { manager, reapOrphans, sweepOrphanLogs } from "./background-terminal.js";
 import { removeIsolatedTmpdir } from "./test-helpers.js";
 
 vi.mock("node:os", async (importOriginal) => (await import("./test-helpers.js")).isolatedTmpdir(importOriginal));
@@ -101,9 +101,9 @@ describe("reapOrphans", () => {
     const id = "bg_0123456789abcdea";
     const journalPath = join(DIR, `${id}.journal.json`);
     const outputPath = join(DIR, `${id}.log`);
-    const seen: { id: string; parentSessionId: string; status: string; error?: string }[] = [];
+    const seen: { id: string; parentSessionId: string; status: string; error?: string; lineCount: number; tail: string }[] = [];
     try {
-      writeFileSync(outputPath, "line one\n");
+      writeFileSync(outputPath, "line one\nline two\nline three\n");
       writeFileSync(
         join(DIR, `${id}.pid`),
         "",
@@ -123,7 +123,14 @@ describe("reapOrphans", () => {
       );
 
       await reapOrphans((task) => {
-        seen.push({ id: task.id, parentSessionId: task.parentSessionId, status: task.status, error: task.error });
+        seen.push({
+          id: task.id,
+          parentSessionId: task.parentSessionId,
+          status: task.status,
+          error: task.error,
+          lineCount: task.lineCount,
+          tail: task.tail,
+        });
         return true;
       });
 
@@ -133,12 +140,138 @@ describe("reapOrphans", () => {
           parentSessionId: "reap-orphan-parent",
           status: "killed",
           error: expect.stringContaining("exited before the command finished"),
+          // The card must describe the log the task left, not zero it out: "(no output)" for a
+          // command that printed three lines is a wrong answer, not a missing one.
+          lineCount: 3,
+          tail: "line one\nline two\nline three",
         },
       ]);
       expect(existsSync(journalPath)).toBe(false);
       expect(existsSync(outputPath)).toBe(true);
     } finally {
       for (const path of [journalPath, outputPath, join(DIR, `${id}.pid`)]) rmSync(path, { force: true });
+    }
+  });
+
+  it("keeps the log a reaped orphan's notice points at", async () => {
+    // The log is swept on age. A reaped task is by definition old, so without touching it the
+    // notice would arrive with a path that had just been deleted.
+    const id = "bg_0123456789abcdeb";
+    const journalPath = join(DIR, `${id}.journal.json`);
+    const outputPath = join(DIR, `${id}.log`);
+    try {
+      writeFileSync(outputPath, "evidence\n");
+      const old = new Date(Date.now() - 30 * 24 * 60 * 60 * 1000);
+      utimesSync(outputPath, old, old);
+      writeFileSync(join(DIR, `${id}.pid`), "");
+      writeFileSync(
+        journalPath,
+        JSON.stringify({
+          taskId: id,
+          ownerPid: 999_999,
+          command: "npm test",
+          outputPath,
+          pidPath: join(DIR, `${id}.pid`),
+          startedAt: Date.now() - 60_000,
+          parentSessionId: "reap-orphan-parent",
+        }),
+      );
+
+      await reapOrphans(() => true);
+
+      sweepOrphanLogs();
+      expect(existsSync(outputPath)).toBe(true);
+    } finally {
+      for (const path of [journalPath, outputPath, join(DIR, `${id}.pid`)]) rmSync(path, { force: true });
+    }
+  });
+
+  it("survives a log it cannot stat, and one it cannot delete", () => {
+    // Both are races with another process or a hostile fixture: a dangling symlink makes statSync
+    // throw, a non-empty directory makes rmSync throw. Neither may abort the sweep.
+    const dangling = join(DIR, "bg_0123456789abcdf0.log");
+    const directoryLog = join(DIR, "bg_0123456789abcdf1.log");
+    try {
+      symlinkSync(join(DIR, "gone-target"), dangling);
+      mkdirSync(directoryLog);
+      writeFileSync(join(directoryLog, "inside"), "x");
+
+      expect(() => sweepOrphanLogs()).not.toThrow();
+      expect(existsSync(directoryLog)).toBe(true);
+    } finally {
+      rmSync(dangling, { force: true });
+      rmSync(directoryLog, { recursive: true, force: true });
+    }
+  });
+
+  it("reports an orphan whose log is already gone instead of failing", async () => {
+    const id = "bg_0123456789abcdf2";
+    const journalPath = join(DIR, `${id}.journal.json`);
+    const outputPath = join(DIR, `${id}.log`);
+    const seen: { lineCount: number; tail: string; error?: string }[] = [];
+    try {
+      writeFileSync(join(DIR, `${id}.pid`), "");
+      writeFileSync(
+        journalPath,
+        JSON.stringify({
+          taskId: id,
+          ownerPid: 999_999,
+          command: "npm test",
+          outputPath,
+          pidPath: join(DIR, `${id}.pid`),
+          startedAt: Date.now() - 60_000,
+          parentSessionId: "reap-orphan-parent",
+        }),
+      );
+
+      await reapOrphans((task) => {
+        seen.push({ lineCount: task.lineCount, tail: task.tail, error: task.error });
+        return true;
+      });
+
+      expect(seen).toEqual([
+        { lineCount: 0, tail: "", error: expect.stringContaining("output log is gone") },
+      ]);
+      expect(existsSync(journalPath)).toBe(false);
+    } finally {
+      for (const path of [journalPath, outputPath, join(DIR, `${id}.pid`)]) rmSync(path, { force: true });
+    }
+  });
+
+  it("skips a journal it cannot parse instead of reaping a stranger", async () => {
+    const id = "bg_0123456789abcdf3";
+    const journalPath = join(DIR, `${id}.journal.json`);
+    const seen: string[] = [];
+    try {
+      writeFileSync(journalPath, "{ truncated");
+      await reapOrphans((task) => {
+        seen.push(task.id);
+        return true;
+      });
+      expect(seen).toEqual([]);
+    } finally {
+      rmSync(journalPath, { force: true });
+    }
+  });
+
+  it("does not let an unreadable journal shield its log forever", () => {
+    // Nothing can ever reap a journal that cannot be parsed, so treating it as a live owner hides
+    // the log from the sweep for good.
+    const id = "bg_0123456789abcdec";
+    const journalPath = join(DIR, `${id}.journal.json`);
+    const outputPath = join(DIR, `${id}.log`);
+    try {
+      writeFileSync(outputPath, "orphaned\n");
+      const old = new Date(Date.now() - 30 * 24 * 60 * 60 * 1000);
+      utimesSync(outputPath, old, old);
+      writeFileSync(journalPath, "{ not json");
+
+      sweepOrphanLogs();
+
+      expect(existsSync(outputPath)).toBe(false);
+      expect(existsSync(journalPath)).toBe(false);
+    } finally {
+      for (const path of [journalPath, outputPath]) rmSync(path, { force: true });
     }
   });
 

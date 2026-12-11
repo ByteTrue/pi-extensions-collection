@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, statSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 
 type Message = { customType: string; content: string; display: boolean; details?: unknown };
@@ -98,7 +98,6 @@ const NOTICE_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000;
 const CLAIM_STALE_MS = 10 * 60 * 1000;
 
 function sweepOldNotices(profile: string): void {
-  const cutoff = Date.now() - NOTICE_MAX_AGE_MS;
   let names: string[];
   try {
     names = readdirSync(profile);
@@ -146,6 +145,10 @@ function restore(id: string, source: Source, sessionId: string): Restored[] {
         const claim = path.replace(/\.json$/, ".claim");
         try {
           renameSync(path, claim);
+          // rename keeps the mtime, so a notice older than CLAIM_STALE_MS would look like a claim
+          // whose owner died and be handed back at once - delivering the same task twice.
+          const now = new Date();
+          utimesSync(claim, now, now);
         } catch {
           return [];
         }
@@ -198,6 +201,17 @@ function flush(profile: string | undefined, sessionId: string, triggerTurn: bool
   // These outlive the try block: the turn retry after it depends on them.
   let sentAny = false;
   let triggerSent = false;
+  // A claim held by an entry that is never delivered hides its notice until the stale-claim
+  // sweep. Every claim is handed back unless its delivery acknowledged it.
+  const claims = new Set<string>();
+  const settled = new Set<string>();
+  const handBack = (claim: string): void => {
+    try {
+      renameSync(claim, claim.replace(/\.claim$/, ".json"));
+    } catch {
+      // Delivered or already handed back.
+    }
+  };
   try {
     const batch: { id: string; source: Source; completion: Completion; ids: string[]; callbacks: (() => void)[]; claim?: string }[] = [];
     for (const [id, source] of state.sources) {
@@ -249,6 +263,8 @@ function flush(profile: string | undefined, sessionId: string, triggerTurn: bool
     const deliverable = batch.filter(
       (entry) => current(entry.id, entry.source) && entry.source.sessionId() === sessionId,
     );
+    for (const entry of batch) if (entry.claim) claims.add(entry.claim);
+    // An entry dropped here still holds its claim; the finally hands it back.
     // Isolate failures per source, not per batch: one extension whose send throws must not
     // swallow another's notices. Inside one source the order still holds, and a failed entry
     // stops the rest of that source so its retry keeps the original sequence.
@@ -267,20 +283,15 @@ function flush(profile: string | undefined, sessionId: string, triggerTurn: bool
         sentAny = true;
         if (carriesTurn) triggerSent = true;
         acknowledge(id, source, sessionId, ids, claim);
+        if (claim) settled.add(claim);
         for (const delivered of new Set(callbacks)) delivered();
       } catch {
         failed.add(id);
-        if (claim) {
-          try {
-            renameSync(claim, claim.replace(/\.claim$/, ".json"));
-          } catch {
-            // Already acknowledged: the notice is gone, which is what we wanted.
-          }
-        }
         continue;
       }
     }
   } finally {
+    for (const claim of claims) if (!settled.has(claim)) handBack(claim);
     flushing.delete(timerId);
   }
   if (triggerTurn && sentAny && !triggerSent) scheduleFlush(profile, sessionId);
