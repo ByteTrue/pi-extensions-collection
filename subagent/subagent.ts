@@ -1302,16 +1302,20 @@ function writeContinuationRecord(runDir: string, task: SubagentTaskRecord): void
  * marked interrupted qualifies: a live-looking status.json may still belong to a run
  * another process owns.
  */
-function rehydrateInterruptedTask(id: string, parentSessionId: string): SubagentTaskRecord | undefined {
+export function rehydrateInterruptedTask(
+  id: string,
+  parentSessionId: string,
+  orphanDir = SUBAGENT_ORPHAN_DIR,
+): SubagentTaskRecord | undefined {
   let entries: string[];
   try {
-    entries = readdirSync(SUBAGENT_ORPHAN_DIR);
+    entries = readdirSync(orphanDir);
   } catch {
     return undefined;
   }
   for (const name of entries) {
     if (!ORPHAN_RUN_DIR_PATTERN.test(name)) continue;
-    const runDir = join(SUBAGENT_ORPHAN_DIR, name);
+    const runDir = join(orphanDir, name);
     let sidecar: Partial<ContinuationRecord>;
     try {
       sidecar = JSON.parse(readFileSync(continuationRecordPath(runDir), "utf8")) as Partial<ContinuationRecord>;
@@ -1333,7 +1337,10 @@ function rehydrateInterruptedTask(id: string, parentSessionId: string): Subagent
       startedAt: typeof sidecar.startedAt === "number" ? sidecar.startedAt : Date.now(),
       finishedAt: typeof status.endedAt === "number" ? status.endedAt : undefined,
       controller: new AbortController(),
-      notifyOnExit: false,
+      // A restart interrupted the task, and the tool's own contract says the exit arrives as a
+      // message. Silencing it left the parent holding a task it could never learn had died, so
+      // the notice now goes out at the next start and the parent can continue or discard it.
+      notifyOnExit: true,
       done: Promise.resolve(),
       limitReason: "interrupted",
       partial: true,

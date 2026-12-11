@@ -3,7 +3,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, w
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { describe, expect, it, vi } from "vitest";
-import { reapSubagentOrphans, SUBAGENT_ORPHAN_DIR } from "./subagent.js";
+import { reapSubagentOrphans, rehydrateInterruptedTask, SUBAGENT_ORPHAN_DIR } from "./subagent.js";
 
 function alive(pid: number): boolean {
   try {
@@ -127,6 +127,28 @@ describe("reapSubagentOrphans", () => {
         steps,
         endedAt: expect.any(Number),
       });
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("reports a rehydrated interrupted task, so a restarted session learns it died", () => {
+    // The tool's contract says the exit arrives as a message. A run the previous process left
+    // interrupted used to come back with notifyOnExit: false, so the parent never found out.
+    const dir = mkdtempSync(join(tmpdir(), "subagent-rehydrate-"));
+    try {
+      const run = join(dir, "run-2147483648-DEAD01");
+      mkdirSync(run);
+      writeFileSync(join(run, "status.json"), JSON.stringify({ state: "failed", limitReason: "interrupted", endedAt: 1 }));
+      writeFileSync(
+        join(run, "continuation.json"),
+        JSON.stringify({ taskId: "sub_rehydrated01", parentSessionId: "parent-rehydrate", agent: "explore", description: "Interrupted task" }),
+      );
+      const record = rehydrateInterruptedTask("sub_rehydrated01", "parent-rehydrate", dir);
+      expect(record).toBeDefined();
+      expect(record!.status).toBe("failed");
+      expect(record!.limitReason).toBe("interrupted");
+      expect(record!.notifyOnExit).toBe(true);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
