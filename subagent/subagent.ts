@@ -3262,6 +3262,7 @@ export default function subagentExtension(pi: {
         message: { type: "string", minLength: 1, description: "Guidance to incorporate at the next safe point; for a settled task, the continuation request (e.g. 'Continue remaining work')." },
       },
       required: ["id", "message"],
+      additionalProperties: false,
     },
     execute: async (
       _id: string,
@@ -3310,6 +3311,7 @@ export default function subagentExtension(pi: {
         id: { type: "string", description: "Task id from the subagent call." },
       },
       required: ["id"],
+      additionalProperties: false,
     },
     execute: async (
       _id: string,
@@ -3345,6 +3347,7 @@ export default function subagentExtension(pi: {
         id: { type: "string", description: "Task id from the subagent call." },
       },
       required: ["id"],
+      additionalProperties: false,
     },
     execute: async (
       _id: string,

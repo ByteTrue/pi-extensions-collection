@@ -7,7 +7,9 @@
 
 On 2026-12-10 three parallel implementer subagents trampled each other in one checkout: the orchestrator passed a `worktree` parameter the tool did not have, the tool accepted it silently, and every child created branches in the same working tree. Claude Code exposes `isolation: "worktree"` on its Agent tool and enforces it in the harness. Pi has neither subagents nor worktrees, and this repository's subagent extension can only set a child `cwd`.
 
-Two Pi packages already run agents in an isolated worktree. `@tintinweb/pi-subagents` puts `isolation` on the Agent tool in about 190 lines; `pi-subagents` by nicobailon offers it only inside scripted workflows, in about 2,900 lines of managed worktrees, patch capture and handoff manifests.
+Two Pi packages already run agents in an isolated worktree. `@tintinweb/pi-subagents` puts `isolation` on the Agent tool in about 200 lines; `pi-subagents` by nicobailon offers it only inside scripted workflows, in about 2,900 lines of managed worktrees, patch capture and handoff manifests.
+
+Reference implementation, read on 2026-12-10 from the default branch `master`: `src/worktree.ts` (create, cleanup, prune), `src/agent-manager.ts` (spawn, and prune on dispose), and the README section "Worktree Isolation".
 
 ## Decision
 

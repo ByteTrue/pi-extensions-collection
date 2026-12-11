@@ -1,3 +1,4 @@
+import { validateToolArguments, type ToolCall } from "@earendil-works/pi-ai";
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import subagentExtension from "./subagent.js";
 import {
@@ -1731,6 +1732,26 @@ describe("subagent tool parameters (ADR 0005)", () => {
       };
       expect(parameters.additionalProperties).toBe(false);
       expect(parameters.properties.isolation?.enum).toEqual(["off", "worktree"]);
+
+      // Every tool this extension registers refuses a parameter it does not declare; the host enforces the schema.
+      const valid: Record<string, Record<string, unknown>> = {
+        subagent: { task: "t", agent: "general", description: "d" },
+        subagent_steer: { id: "sub_1", message: "m" },
+        subagent_status: { id: "sub_1" },
+        subagent_stop: { id: "sub_1" },
+      };
+      expect([...registered.keys()].sort()).toEqual(Object.keys(valid).sort());
+      for (const [name, tool] of registered) {
+        const hostTool = tool as unknown as Parameters<typeof validateToolArguments>[0];
+        const call = (args: Record<string, unknown>): ToolCall => ({
+          type: "toolCall",
+          id: "call",
+          name,
+          arguments: args as ToolCall["arguments"],
+        });
+        expect(() => validateToolArguments(hostTool, call(valid[name]!)), name).not.toThrow();
+        expect(() => validateToolArguments(hostTool, call({ ...valid[name], worktree: true })), name).toThrow();
+      }
     } finally {
       if (prevChildEnv !== undefined) process.env.PI_SUBAGENT_CHILD = prevChildEnv;
     }

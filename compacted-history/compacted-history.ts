@@ -127,6 +127,7 @@ export function registerCompactedHistory(pi: ExtensionAPI, deps: CompactedHistor
         query: { type: "string", description: "What you are looking for, in the words you have." },
       },
       required: ["query"],
+      additionalProperties: false,
     } as unknown as TSchema,
     executionMode: "parallel",
     async execute(_toolCallId, params, _signal, _onUpdate, ctx) {

@@ -1,6 +1,6 @@
 # Coding Standards
 
-Read during `/code-review`. Mechanical rules (manifest sync, host-coupled identifiers, TypeScript types) are enforced by `npm test`.
+Read during `/code-review`. Mechanical rules (manifest sync, host-coupled identifiers, glossary avoid terms in paths, TypeScript types) are enforced by `npm test`.
 
 ## Host-agnostic surfaces
 
@@ -15,11 +15,17 @@ Keep host-specific adaptation in the host consumer, never in the extension.
 
 Spell a field name on these surfaces as the host ecosystem that consumes it spells it, even when the name matches a GLOSSARY _Avoid_ entry (the run-directory field `revivedFrom` beside **Continuation Message**). An avoid list binds the terms we coin in prose and in our own identifiers; a host's field name is a foreign identifier, and renaming it breaks the contract. Record a kept name next to the glossary term.
 
+## Tool parameters
+
+A registered tool refuses a parameter its schema does not declare. Models invent parameters, and one a tool accepts and drops is a silent wrong answer: the caller believes it asked for something. Refuse in the schema (`additionalProperties: false`) wherever the schema carries no strict-sampling constraint; where it must stay inside the strict subset (`ask-user`), refuse in `execute`. Every tool has a test that passes an unknown key and expects a failure.
+
 ## Host-dependent tests
 
 Mock the host API in every test that asserts on its result, and cover each shape the API can return: see `shellConfig()` in `background-terminal/test-helpers.ts`. A test that reads the real host value passes on the machine it was written on and fails first on the host it never ran on. Tests that deliberately exercise the real host (the `real local shell` and `environment command transport` blocks in `background-terminal/execution.test.ts`) are the exception; keep them few and named for what they exercise.
 
 Record every argument the code under test passes, dialog options included: a fake that drops them lets a broken contract pass every test — a `ctx.ui.custom` fake that ignored `options` let a dialog stop reporting its blocked status unnoticed.
+
+Make every swallowed error reachable from a test: a path that catches, ignores or rewords a failure gets a test that makes the failure happen (a locked worktree, a missing commit identity, a command that refuses). An error path no test reaches is a path that reports success.
 
 Never let two test files share a directory under the OS temp directory. Vitest runs test files in parallel workers, so one file's cleanup or sweep deletes another file's fixtures. Create a root with `mkdtempSync(join(tmpdir(), …))`; when the code under test keeps its state in a fixed path there, isolate `tmpdir()` per file instead, as `isolatedTmpdir()` in `background-terminal/test-helpers.ts` does.
 

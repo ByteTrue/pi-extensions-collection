@@ -44,5 +44,5 @@ jobs:
       # Type-check any workspace that defines a `typecheck` script.
       - run: npm run typecheck --workspaces --if-present
       # Run every workspace's test suite (vitest).
-      - timeout-minutes: 5
+      - timeout-minutes: 10
         run: npm test

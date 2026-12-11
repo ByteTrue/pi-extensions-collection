@@ -258,6 +258,30 @@ describe("registration", () => {
     expect(calls).toEqual([]);
   });
 
+  it("refuses a parameter the schema does not declare, at every level", async () => {
+    const tool = harness();
+    const { ctx, calls } = ctxWithRecorder({ select: "vitest" });
+    const run = (params: unknown) =>
+      tool.execute("call", params, new AbortController().signal, () => {}, ctx) as Promise<AskUserToolResult>;
+    const valid = { questions: [{ question: "Runner?", options: [{ label: "vitest" }, { label: "jest" }] }] };
+
+    for (const params of [
+      { ...valid, worktree: true },
+      { questions: [{ ...valid.questions[0], worktree: true }] },
+      { questions: [{ question: "Runner?", options: [{ label: "vitest", worktree: true }, { label: "jest" }] }] },
+    ]) {
+      const result = await run(params);
+      expect(result.isError).toBe(true);
+      expect(result.content[0]?.text).toContain("worktree");
+    }
+    // The refusal happens before any dialog opens.
+    expect(calls).toEqual([]);
+
+    // The same call without the invented parameter reaches the dialog.
+    expect((await run(valid)).isError).toBeFalsy();
+    expect(calls.length).toBeGreaterThan(0);
+  });
+
   it("requires 1+ questions with 2+ options each, and no upper bound", () => {
     const tool = harness();
     const validate = (questions: unknown) => () => validateToolArguments(tool, {

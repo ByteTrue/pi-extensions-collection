@@ -1,3 +1,4 @@
+import { validateToolArguments, type ToolCall } from "@earendil-works/pi-ai";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import piGoalExtension, {
@@ -801,5 +802,21 @@ describe("status text", () => {
     const text = describeGoal(goal({ summary: "done", evidence: "tests pass", runs: 3 }));
     expect(text).toContain("Automatic continuations: 3/50");
     expect(text).toContain("Evidence: tests pass");
+  });
+});
+
+describe("tool parameters", () => {
+  it("refuses a parameter the goal_done schema does not declare", () => {
+    const tool = harness().tools[GOAL_DONE_TOOL];
+    const call = (args: Record<string, unknown>): ToolCall => ({
+      type: "toolCall",
+      id: "call",
+      name: GOAL_DONE_TOOL,
+      arguments: args as ToolCall["arguments"],
+    });
+    const valid = { summary: "shipped", evidence: "npm test passed" };
+
+    expect(() => validateToolArguments(tool, call(valid))).not.toThrow();
+    expect(() => validateToolArguments(tool, call({ ...valid, worktree: true }))).toThrow();
   });
 });

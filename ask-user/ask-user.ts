@@ -179,9 +179,45 @@ function optionIdentityError(questions: NormalizedQuestion[]): string | undefine
   return undefined;
 }
 
+/** Keys the schema declares at each level; a parameter outside them is refused rather than dropped. */
+const DECLARED_KEYS = {
+  call: ["questions"],
+  question: ["question", "options", "multiple"],
+  option: ["label", "description"],
+} as const;
+
+function unknownKeyError(value: unknown, declared: readonly string[], where: string): string | undefined {
+  if (value === null || typeof value !== "object" || Array.isArray(value)) return undefined;
+  const unknown = Object.keys(value).filter((key) => !declared.includes(key));
+  if (unknown.length === 0) return undefined;
+  return `${where} has unknown parameter${unknown.length > 1 ? "s" : ""} ${unknown.join(", ")}. Valid: ${declared.join(", ")}.`;
+}
+
+/** The first parameter the schema does not declare, at any level. Shapes are left to the checks that own them. */
+function unknownParameterError(params: unknown): string | undefined {
+  const call = unknownKeyError(params, DECLARED_KEYS.call, "ask_user");
+  if (call) return call;
+  const questions = (params as AskUserParams | undefined)?.questions;
+  if (!Array.isArray(questions)) return undefined;
+  for (const [qIndex, question] of questions.entries()) {
+    const q = unknownKeyError(question, DECLARED_KEYS.question, `ask_user question ${qIndex + 1}`);
+    if (q) return q;
+    const options = (question as AskUserQuestion | undefined)?.options;
+    if (!Array.isArray(options)) continue;
+    for (const [oIndex, option] of options.entries()) {
+      const o = unknownKeyError(option, DECLARED_KEYS.option, `ask_user question ${qIndex + 1} option ${oIndex + 1}`);
+      if (o) return o;
+    }
+  }
+  return undefined;
+}
+
 function normalizeQuestions(
   params: AskUserParams,
 ): { questions: NormalizedQuestion[] } | { error: string } {
+  // The schema cannot say `additionalProperties: false` (strict sampling rejects it), so the refusal lives here.
+  const unknown = unknownParameterError(params);
+  if (unknown) return { error: unknown };
   const raw = params?.questions;
   if (!Array.isArray(raw) || raw.length === 0) {
     return { error: "ask_user requires a non-empty 'questions' array." };

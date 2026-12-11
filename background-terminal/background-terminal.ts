@@ -885,7 +885,7 @@ export function registerBackgroundRunTool(pi: ExtensionAPI): void {
             "Lifetime cap in seconds. Omit or pass 0 for no timeout; a positive value kills the task when it expires and the completion notice says so. Negative or non-finite values are treated as absent.",
         }),
       ),
-    }),
+    }, { additionalProperties: false }),
     async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
       // Settings are resolved from the live ctx: an untrusted project's settings must not
       // influence shell resolution here, exactly like Pi's own built-in creation.
@@ -986,7 +986,7 @@ export function registerBackgroundStatusTool(pi: ExtensionAPI): void {
     promptSnippet: "Check one background task.",
     parameters: Type.Object({
       id: Type.String({ minLength: 1, description: "Task id from background_run." }),
-    }),
+    }, { additionalProperties: false }),
     async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
       const parentSessionId = ctx.sessionManager.getSessionId();
       const task = manager.get(params.id, parentSessionId);
@@ -1030,7 +1030,7 @@ export function registerBackgroundKillTool(pi: ExtensionAPI): void {
     promptSnippet: "Stop one background task.",
     parameters: Type.Object({
       id: Type.String({ minLength: 1, description: "Task id from background_run." }),
-    }),
+    }, { additionalProperties: false }),
     async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
       const parentSessionId = ctx.sessionManager.getSessionId();
       const task = manager.get(params.id, parentSessionId);

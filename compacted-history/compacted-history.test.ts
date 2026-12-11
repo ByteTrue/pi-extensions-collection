@@ -1,3 +1,4 @@
+import { validateToolArguments, type ToolCall } from "@earendil-works/pi-ai";
 import type { SessionBeforeCompactEvent } from "@earendil-works/pi-coding-agent";
 import { describe, expect, it } from "vitest";
 import { registerCompactedHistory, SEARCH_TOOL } from "./compacted-history.js";
@@ -283,5 +284,21 @@ describe("session wiring", () => {
     const later = await tools[SEARCH_TOOL].execute("call", { query: "沙盒" }, undefined, undefined, ctx);
     expect(later.details.semantic.join("\n")).toContain("可以用沙盒");
     expect(seen).toEqual(["query: 沙盒"]);
+  });
+});
+
+describe("tool parameters", () => {
+  it("refuses a parameter the search tool's schema does not declare", () => {
+    const { tools } = harness(new Map(), "/tmp/session.jsonl", "sess-1");
+    const tool = tools[SEARCH_TOOL];
+    const call = (args: Record<string, unknown>): ToolCall => ({
+      type: "toolCall",
+      id: "call",
+      name: SEARCH_TOOL,
+      arguments: args as ToolCall["arguments"],
+    });
+
+    expect(() => validateToolArguments(tool, call({ query: "sandbox" }))).not.toThrow();
+    expect(() => validateToolArguments(tool, call({ query: "sandbox", worktree: true }))).toThrow();
   });
 });
