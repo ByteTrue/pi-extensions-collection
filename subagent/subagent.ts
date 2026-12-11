@@ -1,5 +1,5 @@
 import { execFile, spawn } from "node:child_process";
-import { cleanupWorktree, createWorktree, describeWorktreeOutcome, discardWorktree, pruneWorktrees, type WorktreeCleanupResult } from "./worktree.js";
+import { cleanupWorktree, createWorktree, describeWorktreeOutcome, discardWorktree, pruneWorktrees, sweepOrphanedWorktrees, type WorktreeCleanupResult } from "./worktree.js";
 import { chmodSync, readdirSync, readFileSync, realpathSync, mkdirSync, mkdtempSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { randomBytes } from "node:crypto";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
@@ -3430,7 +3430,7 @@ export default function subagentExtension(pi: {
     flushPendingExits();
   });
 
-  pi.on?.("session_start", (_event, ctx) => {
+  pi.on?.("session_start", async (_event, ctx) => {
     agentBusy = false;
     trackSessionModel(ctx?.model);
     syncContext(ctx);
@@ -3441,7 +3441,12 @@ export default function subagentExtension(pi: {
     }
     updateStatus();
     if (!agentBusy) delivery.schedule();
-    return reapSubagentOrphans();
+    await reapSubagentOrphans();
+    // /reload and a crash both empty the in-memory repo set, so the shutdown prune never ran for
+    // whatever was left. Report what is kept: deleting it could destroy another Pi's work.
+    const { removed, kept } = await sweepOrphanedWorktrees();
+    for (const item of removed) console.warn(`Removed an orphaned worktree: ${item.path}`);
+    for (const item of kept) console.warn(`Kept an orphaned worktree (its repository still lists it): ${item.path}`);
   });
 
   pi.on?.("session_switch", (_event, ctx) => {

@@ -1,8 +1,8 @@
 import { describe, it, expect } from "vitest";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import { tmpdir } from "node:os";
-import { cleanupWorktree, createWorktree, describeWorktreeOutcome, pruneWorktrees, worktreeWorkPath, type WorktreeCleanupResult, type WorktreeInfo } from "./worktree.js";
+import { cleanupWorktree, createWorktree, describeWorktreeOutcome, findOrphanedWorktrees, pruneWorktrees, sweepOrphanedWorktrees, worktreeWorkPath, type WorktreeCleanupResult, type WorktreeInfo } from "./worktree.js";
 import { gitSync, makeRepo } from "./test-helpers/git-repo.js";
 
 /** Asserts that settling preserved the work on a branch, and narrows the result to that case. */
@@ -312,5 +312,40 @@ describe("describeWorktreeOutcome", () => {
 
   it("reports a clean worktree as leaving nothing", () => {
     expect(describeWorktreeOutcome({ kind: "clean" })).toBe("Worktree removed; the task left no changes.");
+  });
+});
+
+describe("worktrees a crash left behind", () => {
+  it("discovers them from disk and removes only what the repository no longer lists", async () => {
+    // The in-memory repo set is empty after a reload or restart, so the shutdown prune never
+    // runs; a worktree's own .git file is the durable link back to its repository.
+    const repo = makeRepo();
+    const root = mkdtempSync(join(tmpdir(), "pi-agent-orphan-root-"));
+    const garbage = join(root, "pi-agent-sub_dddddddddddd-11111111");
+    const fresh = join(root, "pi-agent-sub_eeeeeeeeeeee-22222222");
+    const now = new Date();
+    try {
+      for (const path of [garbage, fresh]) {
+        mkdirSync(path);
+        writeFileSync(join(path, ".git"), `gitdir: ${join(repo, ".git", "worktrees", "nowhere")}\n`);
+      }
+      // Old enough to be a crash leftover rather than a worktree still being created.
+      const twoHoursAgo = new Date(Date.now() - 2 * 60 * 60 * 1000);
+      utimesSync(garbage, twoHoursAgo, twoHoursAgo);
+
+      expect(findOrphanedWorktrees(root).map((item) => item.path).sort()).toEqual([fresh, garbage].sort());
+
+      const result = await sweepOrphanedWorktrees(root, 60 * 60 * 1000);
+      // The repository has no record of the old one: the directory is the leftover.
+      expect(result.removed.map((item) => item.path)).toEqual([garbage]);
+      expect(existsSync(garbage)).toBe(false);
+      // A worktree younger than the grace window is never touched: it may still be forming.
+      expect(existsSync(fresh)).toBe(true);
+      expect(result.kept).toEqual([]);
+      expect(now).toBeInstanceOf(Date);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+      rmSync(repo, { recursive: true, force: true });
+    }
   });
 });

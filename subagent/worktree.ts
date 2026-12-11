@@ -1,6 +1,6 @@
 import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { existsSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
@@ -178,4 +178,99 @@ async function removeWorktree(repoCwd: string, worktreePath: string): Promise<st
     await pruneWorktrees(repoCwd);
     return existsSync(worktreePath) ? (error as Error).message : undefined;
   }
+}
+
+/** A worktree a previous process left on disk, with the repository that administers it. */
+export interface OrphanedWorktree {
+  path: string;
+  repo: string;
+}
+
+/**
+ * Worktrees a crash left behind, discovered from the disk instead of from this process's
+ * memory: `/reload` and a restart both empty the in-memory repo set, so the shutdown prune
+ * never runs for them. A linked worktree's `.git` is a file naming the repository that owns
+ * it, which is the only durable link back.
+ */
+export function findOrphanedWorktrees(root = tmpdir()): OrphanedWorktree[] {
+  const found: OrphanedWorktree[] = [];
+  let names: string[];
+  try {
+    names = readdirSync(root);
+  } catch {
+    return found;
+  }
+  for (const name of names) {
+    if (!name.startsWith("pi-agent-")) continue;
+    const path = join(root, name);
+    let pointer: string;
+    try {
+      pointer = readFileSync(join(path, ".git"), "utf8");
+    } catch {
+      continue;
+    }
+    const match = /^gitdir:\s*(.+?)\s*$/m.exec(pointer);
+    if (!match) continue;
+    const admin = match[1]!.startsWith("/") ? match[1]! : join(path, match[1]!);
+    const marker = "/worktrees/";
+    const index = admin.lastIndexOf(marker);
+    if (index < 0) continue;
+    const gitdir = admin.slice(0, index);
+    if (!gitdir.endsWith(".git")) continue;
+    found.push({ path, repo: gitdir.slice(0, -"/.git".length) });
+  }
+  return found;
+}
+
+/**
+ * Clears what a crash left behind without guessing. A repository's own listing decides: a
+ * path it no longer records is garbage and is removed, while a path it still lists may belong
+ * to another Pi process, so it is reported and left alone. Work committed by an isolated run
+ * also survives on its branch, which is why removing the directory is not deleting the work.
+ */
+export async function sweepOrphanedWorktrees(
+  root = tmpdir(),
+  minimumAgeMs = 60 * 60 * 1000,
+): Promise<{ removed: OrphanedWorktree[]; kept: OrphanedWorktree[] }> {
+  // Only a directory older than the grace window can be a crash leftover. A worktree another Pi
+  // process is creating right now exists on disk before git records it, and the listing check
+  // would otherwise judge it garbage and delete work in progress.
+  const orphaned = findOrphanedWorktrees(root).filter((item) => {
+    try {
+      return Date.now() - statSync(item.path).mtimeMs >= minimumAgeMs;
+    } catch {
+      return false;
+    }
+  });
+  const removed: OrphanedWorktree[] = [];
+  const kept: OrphanedWorktree[] = [];
+  const listed = new Map<string, Set<string>>();
+  for (const repo of new Set(orphaned.map((item) => item.repo))) {
+    const paths = new Set<string>();
+    try {
+      const out = await git(repo, ["worktree", "list", "--porcelain"], 5000);
+      for (const line of out.split("\n")) if (line.startsWith("worktree ")) paths.add(line.slice("worktree ".length).trim());
+    } catch {
+      // An unreadable repository is not a reason to delete a directory.
+    }
+    listed.set(repo, paths);
+  }
+  for (const item of orphaned) {
+    const paths = listed.get(item.repo);
+    if (paths && !paths.has(item.path)) {
+      // `git worktree remove` only accepts a registered worktree, and this one is not: the
+      // repository has no record of it, so the directory is the leftover. It holds nothing
+      // the repository knows about, and any committed work is on its branch.
+      try {
+        rmSync(item.path, { recursive: true, force: true });
+        removed.push(item);
+        continue;
+      } catch {
+        // A locked or read-only directory is reported rather than forced.
+      }
+    }
+    kept.push(item);
+  }
+  for (const repo of new Set(orphaned.map((item) => item.repo))) await pruneWorktrees(repo);
+  return { removed, kept };
 }
