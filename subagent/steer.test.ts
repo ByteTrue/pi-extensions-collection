@@ -1,10 +1,26 @@
-import { afterEach, describe, expect, it } from "vitest";
+import { afterAll, afterEach, describe, expect, it } from "vitest";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import subagentExtension, { runSubagentCommand, subagentManager, SUBAGENT_ORPHAN_DIR, type JsonObject, type PiToolResult } from "./subagent.js";
 
 type CommandContext = Parameters<typeof runSubagentCommand>[0];
+
+// Durable completion notices are written under `<agentDir>/completion-notices`, so without
+// this the suite deposits one fixture per run into the real ~/.pi/agent — 91 of them had
+// accumulated before anyone noticed. Stubbing the agent dir before any registration keeps
+// the fake child's transcript under the same root, so both sides still agree.
+const agentDir = mkdtempSync(join(tmpdir(), "subagent-steer-agent-"));
+// Set at module scope, before the describe body snapshots `previousEnv`: that snapshot is
+// what every afterEach restores, so a value installed later in a hook is deleted after the
+// first test and the rest of the suite writes to the real agent dir again.
+const inheritedAgentDir = process.env.PI_CODING_AGENT_DIR;
+process.env.PI_CODING_AGENT_DIR = agentDir;
+afterAll(() => {
+  if (inheritedAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+  else process.env.PI_CODING_AGENT_DIR = inheritedAgentDir;
+  rmSync(agentDir, { recursive: true, force: true });
+});
 
 type Tool = JsonObject & {
   execute: (
