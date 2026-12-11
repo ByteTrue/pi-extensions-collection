@@ -75,9 +75,8 @@ Continuing is automatic, but it is not unconditional:
   continuation stays out of the way until that input has been handled.
 - **Background work → hold.** If a shell or subagent started by this session is
   still running, the goal does not inject another continuation; it resumes when
-  the work reports back. There is no wall-clock pause (the 30-minute timer was
-  removed): a subagent's own timeout and a shell's `background_run` lifetime are
-  the bounds. This uses the shared background-work registry in
+  the work reports back. There is no wall-clock pause: a subagent's own timeout and a
+  shell's `background_run` lifetime are the bounds. This uses the shared background-work registry in
   `background-terminal` and `subagent`; with neither loaded the goal behaves as
   before. A dev server or other permanent process reported as running therefore
   holds the goal until that process exits.

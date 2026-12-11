@@ -2979,15 +2979,15 @@ export default function subagentExtension(pi: {
   pi.registerTool?.({
     name: "subagent",
     label: "Subagent",
-    description: `Delegate ONE self-contained task to an isolated child agent session. 'agent' is required: pass the name of a role from the roster in the system prompt, matching its trigger description to the job; roles from .pi/agents/ (project or user) are picked up automatically, and project documents load only when the project is trusted. 'description' is a short 3-5 word label shown to the user.\n\nThe call returns at once with a task id and child sessionID; the full result arrives later as a new message that starts your next turn — until then, continue with other work or end your turn. Do not sleep, poll, or ask the child for status, and work on tasks that do not overlap with the child's files. Children share your working directory unless 'cwd' or 'isolation' says otherwise: when several children will write to one repository, pass isolation: "worktree" so each works in its own git worktree. To run several tasks at once, make multiple subagent calls in the same message; use subagent_status to check one, subagent_steer to add mid-run guidance or to continue a task that stopped at a budget limit (a Continuation Message: a new run of the same child session with a fresh budget), and subagent_stop to stop one.`,
+    description: `Delegate ONE self-contained task to an isolated child agent session. 'agent' is required: pass the name of a role from the roster in the system prompt, matching its trigger description to the job; roles come from .pi/agents/ (project, trusted projects only) and ~/.pi/agent/agents/ (global). 'description' is a short 3-5 word label shown to the user.\n\nThe call returns at once with a task id and child sessionID; the result arrives later as a new message that starts your next turn, and a report over about 40,000 characters arrives as a path to read — until then, continue with other work or end your turn. Do not sleep, poll, or ask the child for status, and work on tasks that do not overlap with the child's files. Children share your working directory unless 'cwd' or 'isolation' says otherwise: when several children will write to one repository, pass isolation: "worktree" so each works in its own git worktree. To run several tasks at once, make multiple subagent calls in the same message; use subagent_status to check one, subagent_steer to add mid-run guidance or to continue a task that stopped at a budget limit (a Continuation Message: a new run of the same child session with a fresh budget), and subagent_stop to stop one.`,
     promptSnippet:
       "Delegate a self-contained job to a roster role in an isolated child session; the call returns at once and the result arrives later as a new message.",
     // Positive-first wording (decision 001): state the wait model instead of only forbidding polling.
     promptGuidelines: [
-      "Delegate any self-contained job to subagent so you stay free to keep working or hand control back to the user",
+      "Use subagent when the job is self-contained and large enough to repay the child reading its own context; keep short or interleaved work in this session",
       "Pass 'agent' with a roster role whose trigger description matches the job — e.g. 'explore' for a read-only codebase search; there is no anonymous child",
       "Pass 'description' as a short 3-5 word label: it titles the child session and the completion notice",
-      "After a subagent starts, continue with non-overlapping work or end your turn; its complete output arrives as a new message that starts your next turn. Do not poll or sleep on it",
+      "After a subagent starts, continue with non-overlapping work or end your turn; its output arrives as a new message that starts your next turn",
     ],
     parameters: {
       type: "object",
@@ -2999,7 +2999,7 @@ export default function subagentExtension(pi: {
         agent: {
           type: "string",
           description:
-            "Required agent role. Pass the name of a role from the roster in the system prompt — a built-in role ('general' for multi-step work, 'explore' for read-only search), or any custom .pi/agents/<name>.md. A name that matches no document is rejected with the list of available roles.",
+            "Required agent role. Pass the name of a role from the roster in the system prompt — a built-in role ('general' for multi-step work, 'explore' for read-only search), or a role document under .pi/agents/ (trusted project) or ~/.pi/agent/agents/ (global). A name that matches no document is rejected with the list of available roles.",
         },
         description: {
           type: "string",

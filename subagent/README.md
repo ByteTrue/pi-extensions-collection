@@ -2,7 +2,7 @@
 
 Lightweight, high-performance Subagent runner for [Pi coding agent](https://pi.dev).
 
-Spawns focused child agents in isolated sessions for delegating tasks, code reviews, or investigations. Every call returns at once; the parent agent keeps working (or ends its turn) and the full result arrives as a new message. Live progress, token & cost tracking sit in the status bar and `subagent_status`. One call = one subagent; to run several at once, the model makes multiple `subagent` calls in the same message. `agent` and `description` are required — there is no anonymous child.
+Spawns focused child agents in isolated sessions for delegating tasks, code reviews, or investigations. Every call returns at once; the parent agent keeps working (or ends its turn) and the result arrives as a new message — a report over about 40,000 characters arrives as a path to read. Live progress, token & cost tracking sit in the status bar and `subagent_status`. One call = one subagent; to run several at once, the model makes multiple `subagent` calls in the same message. `agent` and `description` are required — there is no anonymous child.
 
 ## Features
 

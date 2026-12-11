@@ -945,7 +945,10 @@ You are an expert researcher. Read references carefully.
     expect(String(main.description)).toContain("'agent' is required");
     expect(String(main.description)).not.toContain("Omit 'agent' for a plain child");
     const guidelines = (main.promptGuidelines as string[]).join("\n");
-    expect(guidelines).toContain("Delegate any self-contained job");
+    // When delegation pays, not a standing mandate: the mandate fired on work with no
+    // separable piece, and the roster's trigger sentences are the real routing signal.
+    expect(guidelines).toContain("Use subagent when the job is self-contained");
+    expect(guidelines).not.toContain("Delegate any self-contained job");
     expect(guidelines).not.toContain("Omit 'agent' for a plain child");
     expect(guidelines).toContain("Pass 'description'");
     const agentParam = props.agent as JsonObject;
@@ -957,6 +960,11 @@ You are an expert researcher. Read references carefully.
     expect(String(main.description)).not.toContain("- general:");
     expect(String(main.description)).not.toContain("- explore:");
     expect(String(main.description)).toContain("system prompt");
+    // The result is not always inline: past RESULT_FILE_CHAR_THRESHOLD the notice body is a
+    // path (run-lifecycle.test.ts), so the description must not promise a whole report.
+    expect(String(main.description)).toContain("arrives as a path");
+    // Both role trees, because global roles do not live under .pi/agents/.
+    expect(String(main.description)).toContain("~/.pi/agent/agents/");
     // The exact-match threshold and self-deprecating "lowest thinking" wording
     // from 096/100 are gone (issue 102).
     expect(String(main.description)).not.toContain("matches the job exactly");
