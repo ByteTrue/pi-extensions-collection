@@ -6,7 +6,8 @@ tools — one extension in this repo.
 Pi's built-in `bash` runs with no timeout unless the model passes one, so a single
 runaway foreground command (`find /`) can wedge the agent for hours. opencode's
 `shell` tool defaults foreground calls to 2 minutes and treats `timeout: 0` as an
-explicit opt-out. This extension applies that behavior through one `tool_call` hook:
+explicit opt-out. This extension applies that behavior through one `tool_call` hook,
+and discloses it to the model through one `before_agent_start` section:
 
 - **Default** — a `tool_call` hook injects `timeout: 120` when a `bash`/`powershell`
   call passes none.
@@ -14,6 +15,9 @@ explicit opt-out. This extension applies that behavior through one `tool_call` h
   built-in shell rejects `<= 0`; removing the parameter lets it run without a timeout.
 - **Explicit timeout** — positive values are respected up to Pi's platform maximum
   of 2,147,483 seconds.
+- **Disclosure** — a `before_agent_start` hook puts the default in a system-prompt
+  section, so the model plans around it instead of reading a cut call as a failure.
+  The text names no other extension's tool: this entry stays self-contained.
 
 The extension registers no tools or commands and leaves tool results unchanged.
 
@@ -42,8 +46,8 @@ Disable `bash-timeout` in `pi config`, or remove the whole package with
 `pi remove git:github.com/ByteTrue/pi-extensions-collection`.
 
 The built-in `bash`/`powershell` tools return to their exact built-in behavior — no
-default timeout. The extension registers no tools and no commands, so
-there is nothing else to clean up.
+default timeout. The extension registers no tools and no commands, and its single
+system-prompt section goes with it, so there is nothing else to clean up.
 
 ## How it works
 
@@ -53,7 +57,7 @@ Pi loads the entry file listed in the root manifest via jiti, so the runtime
 artifact is exactly the file you see here, tests aside:
 
 ```text
-bash-timeout.ts        hook implementation + default-export entry (registerBashTimeout)
+bash-timeout.ts        hook implementations + default-export entry (registerBashTimeout)
 bash-timeout.test.ts   development test suite (cloned, but not loaded by Pi)
 package.json           private, never published — exists only so workspace CI runs tests
 ```

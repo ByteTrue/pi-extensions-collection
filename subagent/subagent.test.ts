@@ -285,8 +285,8 @@ describe("subagent unit tests", () => {
     expect(general.config.systemPrompt).toBeUndefined();
     expect(general.config.tools).toBeUndefined();
 
-    // explore mirrors opencode's explore subagent: prompt and trigger sentence
-    // copied verbatim, read-only tools only.
+    // explore mirrors opencode's explore subagent: its trigger sentence and its rules.
+    // The rules keep opencode's order and content, restated without emphasis markers.
     const explore = findAgentDefinition(process.cwd(), "explore");
     expect(explore.found).toBe(true);
     expect(explore.config.systemPrompt).toContain("You are a file search specialist");
@@ -951,17 +951,51 @@ You are an expert researcher. Read references carefully.
     const agentParam = props.agent as JsonObject;
     expect(String(agentParam.description)).toContain("Required agent role");
     expect(String(agentParam.description)).not.toContain("Omit it for a plain child");
-    // Issue 102: the roster with trigger descriptions is embedded in the tool
-    // description, and the opencode built-in roles are all listed.
-    expect(String(main.description)).toContain("- general: General-purpose agent");
-    expect(String(main.description)).toContain("- explore: Fast agent specialized for exploring codebases");
-    expect(String(main.description)).not.toContain("- plan");
-    expect(String(main.description)).not.toContain("general-purpose");
+    // The roster left the description for a system-prompt section: one authoritative
+    // copy per session, project roles included, in place of a static list built with
+    // project roles excluded. The description points at it instead of shadowing it.
+    expect(String(main.description)).not.toContain("- general:");
+    expect(String(main.description)).not.toContain("- explore:");
+    expect(String(main.description)).toContain("system prompt");
     // The exact-match threshold and self-deprecating "lowest thinking" wording
     // from 096/100 are gone (issue 102).
     expect(String(main.description)).not.toContain("matches the job exactly");
     expect(String(main.promptSnippet)).not.toContain("lowest thinking");
     expect(String(agentParam.description)).not.toContain("lowest thinking");
+  });
+
+  it("patches the roster into a system-prompt section rather than replacing the prompt", () => {
+    const handlers = new Map<string, (event: unknown, ctx: unknown) => unknown>();
+    const registered = new Map<string, JsonObject>();
+    const prevChildEnv = process.env.PI_SUBAGENT_CHILD;
+    delete process.env.PI_SUBAGENT_CHILD;
+    try {
+      subagentExtension({
+        registerTool: (tool: JsonObject) => {
+          registered.set(String(tool.name), tool);
+        },
+        on: (event: string, handler: (event: unknown, ctx: unknown) => unknown) => {
+          handlers.set(event, handler);
+        },
+      } as unknown as Parameters<typeof subagentExtension>[0]);
+    } finally {
+      if (prevChildEnv !== undefined) process.env.PI_SUBAGENT_CHILD = prevChildEnv;
+    }
+
+    const options: { systemPrompt: string; sections: Record<string, string> } = { systemPrompt: "BASE", sections: {} };
+    const returned = handlers.get("before_agent_start")?.(
+      { systemPromptOptions: options },
+      { cwd: process.cwd(), isProjectTrusted: () => false },
+    );
+
+    // A returned systemPrompt replaces the whole prompt and costs the cached prefix;
+    // mutating one section lets Pi patch just that section.
+    expect(returned).toBeUndefined();
+    expect(options.systemPrompt).toBe("BASE");
+    expect(options.sections["subagent-roles"]).toContain("- explore: Fast agent specialized for exploring codebases");
+    expect(options.sections["subagent-roles"]).toContain("- general: General-purpose agent");
+    // One authority only: the description must not carry a second, project-blind copy.
+    expect(String(registered.get("subagent")!.description)).not.toContain("- explore:");
   });
 
   it("formats the footer from the oldest running task and clears when idle", () => {

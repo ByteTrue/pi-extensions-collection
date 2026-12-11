@@ -8,6 +8,7 @@ import subagentExtension, {
   buildPiArgs,
   resolveAgentRole,
   resolveRunCfg,
+  ROSTER_SECTION,
   subagentManager,
   type JsonObject,
 } from "./subagent.js";
@@ -175,15 +176,26 @@ it("advertises project roles from the trusted session workspace and refreshes th
     subagentExtension({ registerTool: (tool) => registered.set(String(tool.name), tool), on: (event, handler) => handlers.set(event, handler) });
     expect(registered.get("subagent")!.description).not.toContain("workspace-role");
     const before = handlers.get("before_agent_start")!;
-    expect(before({ systemPrompt: "BASE" }, { cwd: dir, isProjectTrusted: () => false })).toBeUndefined();
-    expect(before({ systemPrompt: "BASE" }, { cwd: dir })).toBeUndefined();
+    // The roster is a patched section, so the adapter under test is the sections record.
+    const sectionsFor = (ctx?: import("./subagent.js").PiExtensionContext) => {
+      const event = { systemPrompt: "BASE", systemPromptOptions: { sections: {} as Record<string, string> } };
+      const returned = before(event, ctx);
+      return { returned, prompt: event.systemPrompt, sections: event.systemPromptOptions.sections };
+    };
+    const untrusted = sectionsFor({ cwd: dir, isProjectTrusted: () => false });
+    expect(untrusted.returned).toBeUndefined();
+    expect(untrusted.prompt).toBe("BASE");
+    expect(untrusted.sections[ROSTER_SECTION]).not.toContain("workspace-role");
+    expect(sectionsFor({ cwd: dir }).sections[ROSTER_SECTION]).not.toContain("workspace-role");
     const execute = registered.get("subagent")!.execute as (...args: unknown[]) => Promise<unknown>;
     await expect(execute("untrusted", { agent: "workspace-role", description: "Trust check", task: "Read" }, undefined, undefined, { cwd: dir })).rejects.toThrow(/Unknown/);
     const ctx = { cwd: dir, isProjectTrusted: () => true };
-    expect(before({ systemPrompt: "BASE" }, ctx)).toMatchObject({ systemPrompt: expect.stringContaining("workspace-role: TRUSTED_WORKSPACE_DESCRIPTION") });
+    const trusted = sectionsFor(ctx);
+    expect(trusted.returned).toBeUndefined();
+    expect(trusted.sections[ROSTER_SECTION]).toContain("workspace-role: TRUSTED_WORKSPACE_DESCRIPTION");
     writeFileSync(join(roles, "added-mid-session.md"), "---\ndescription: NEW_ROLE_DESCRIPTION\n---\nBody");
-    expect(before({ systemPrompt: "BASE" }, ctx)).toMatchObject({ systemPrompt: expect.stringContaining("added-mid-session: NEW_ROLE_DESCRIPTION") });
-    expect(before({ systemPrompt: "BASE" }, { ...ctx, cwd: join(dir, "other") })).toBeUndefined();
+    expect(sectionsFor(ctx).sections[ROSTER_SECTION]).toContain("added-mid-session: NEW_ROLE_DESCRIPTION");
+    expect(sectionsFor({ ...ctx, cwd: join(dir, "other") }).sections[ROSTER_SECTION]).not.toContain("added-mid-session");
   } finally {
     if (previousChild !== undefined) process.env.PI_SUBAGENT_CHILD = previousChild;
     if (previousAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;

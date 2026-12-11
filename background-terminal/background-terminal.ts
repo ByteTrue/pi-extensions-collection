@@ -873,7 +873,7 @@ export function registerBackgroundRunTool(pi: ExtensionAPI): void {
       "When you need a command's output to decide your next step, use bash — it blocks and returns the output",
       "After background_run returns, the command is already running: continue with other work or end your turn. Its exit arrives as a new message that starts your next turn — that notification is how you wait. background_status is for a one-off look at partial output, not a polling loop",
       "There is no lifetime by default; pass timeout (seconds) only when the command must be killed at a bound, and restart with background_run when that timeout notification arrives to renew a long-running service. Pi kills every task when the session exits",
-      "The optional bash-timeout extension gives bash/powershell a 2-minute foreground default; when a command needs longer, run it with background_run instead of blocking on bash",
+      "For a command that may run for minutes, use background_run instead of blocking on bash",
     ],
     parameters: Type.Object({
       command: Type.String({ minLength: 1, description: "The shell command to run in the background" }),

@@ -334,12 +334,21 @@ describe("registration", () => {
     }
   });
 
-  it("keeps the tool description to one sentence and ships no prompt guidance", () => {
+  it("states the contract and when not to use it, and ships no prompt guidance", () => {
     const tool = harness();
-    expect(tool.description).toBe(
-      "Ask the user structured questions, each with options; the user can also type their own answer. Use it for genuine preference calls the user must make.",
-    );
-    expect(tool.description).not.toMatch(/\d+-\d+/);
+    const description = String(tool.description);
+    expect(description).toContain("the user can also type their own answer");
+    expect(description).toContain("several independent questions in one call");
+    expect(description).toContain("at least two concrete options");
+    expect(description).toContain("in one line what choosing it means");
+    expect(description).toContain("Do not use it for");
+    // No numeric range in the description: it reads as a clamp and invites option-count
+    // arithmetic instead of "give the user real choices". The schema carries the bound.
+    expect(description).not.toMatch(/\d+-\d+/);
+    // codemode inlines this text into its own tool catalog (README), so it keeps a bound.
+    // The old exact-string assertion pinned the whole 147-character text; this pins an
+    // order-of-magnitude regression guard instead of a target — the current text is ~550.
+    expect(description.length).toBeLessThan(700);
     expect(tool.promptSnippet).toBeUndefined();
     expect(tool.promptGuidelines).toBeUndefined();
   });

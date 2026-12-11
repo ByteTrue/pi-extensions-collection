@@ -858,7 +858,7 @@ export function resolveAgentRole(
   const name = typeof agentName === "string" ? agentName.trim() : "";
   if (!name)
     throw new Error(
-      "'agent' is required: pass the name of a role from the roster in the tool description.",
+      "'agent' is required: pass the name of a role from the roster in the system prompt.",
     );
   if (!isValidAgentName(name)) {
     throw new Error("Invalid agent role name: use at most 128 characters and no control or line-separator characters.");
@@ -872,8 +872,13 @@ export function resolveAgentRole(
   );
 }
 
+/** System-prompt section carrying the per-session role roster. The single authority for
+ * the role list: mutating this section lets Pi patch it, where a returned `systemPrompt`
+ * would replace the whole prompt and cost the cached prefix. */
+export const ROSTER_SECTION = "subagent-roles";
+
 /**
- * Roster of selectable agent roles for the tool description, in the spirit of
+ * Roster of selectable agent roles for the system-prompt section, in the spirit of
  * tintinweb's typeList: one line per role, the name plus the role document's
  * `description:` frontmatter — a trigger sentence written for the dispatching
  * model ("Use it to…"), not a property label. Documents without a description
@@ -2039,7 +2044,7 @@ export function normalizeTask(input: SubagentInput): SubagentTaskItem {
   const agent = (str(input.agent) ?? "").trim();
   if (!agent)
     throw new Error(
-      "'agent' is required: pass the name of a role from the roster in the tool description.",
+      "'agent' is required: pass the name of a role from the roster in the system prompt.",
     );
   const description = (str(input.description) ?? "").trim();
   if (!description)
@@ -2953,13 +2958,13 @@ export default function subagentExtension(pi: {
     },
   });
 
-  // Registration has no trusted session context; project roles join the prompt below.
-  const roster = buildAgentRosterText(process.cwd(), false);
+  // Registration has no trusted session context; the roster reaches every run as a
+  // system-prompt section from before_agent_start, which does have one.
 
   pi.registerTool?.({
     name: "subagent",
     label: "Subagent",
-    description: `Delegate ONE self-contained task to an isolated child agent session. 'agent' is required: pass the name of a role from the roster below, matching its trigger description to the job; roles from .pi/agents/ (project or user) are picked up automatically; project documents load only when the project is trusted. 'description' is a short 3-5 word label shown to the user.\n\n${roster}\n\nThe call returns at once with a task id and child sessionID; the full result arrives later as a new message that starts your next turn — until then, continue with other work or end your turn. Do not sleep, poll, or ask the child for status, and work on tasks that do not overlap with the child's files. Children share your working directory unless 'cwd' or 'isolation' says otherwise: when several children will write to one repository, pass isolation: "worktree" so each works in its own git worktree. To run several tasks at once, make multiple subagent calls in the same message; use subagent_status to check one, subagent_steer to add mid-run guidance or to continue a task that stopped at a budget limit (a Continuation Message: a new run of the same child session with a fresh budget), and subagent_stop to stop one.`,
+    description: `Delegate ONE self-contained task to an isolated child agent session. 'agent' is required: pass the name of a role from the roster in the system prompt, matching its trigger description to the job; roles from .pi/agents/ (project or user) are picked up automatically, and project documents load only when the project is trusted. 'description' is a short 3-5 word label shown to the user.\n\nThe call returns at once with a task id and child sessionID; the full result arrives later as a new message that starts your next turn — until then, continue with other work or end your turn. Do not sleep, poll, or ask the child for status, and work on tasks that do not overlap with the child's files. Children share your working directory unless 'cwd' or 'isolation' says otherwise: when several children will write to one repository, pass isolation: "worktree" so each works in its own git worktree. To run several tasks at once, make multiple subagent calls in the same message; use subagent_status to check one, subagent_steer to add mid-run guidance or to continue a task that stopped at a budget limit (a Continuation Message: a new run of the same child session with a fresh budget), and subagent_stop to stop one.`,
     promptSnippet:
       "Delegate a self-contained job to a roster role in an isolated child session; the call returns at once and the result arrives later as a new message.",
     // Positive-first wording (decision 001): state the wait model instead of only forbidding polling.
@@ -2979,7 +2984,7 @@ export default function subagentExtension(pi: {
         agent: {
           type: "string",
           description:
-            "Required agent role. Pass the name of a role from the roster in the tool description — a built-in role ('general' for multi-step work, 'explore' for read-only search), or any custom .pi/agents/<name>.md. A name that matches no document is rejected with the list of available roles.",
+            "Required agent role. Pass the name of a role from the roster in the system prompt — a built-in role ('general' for multi-step work, 'explore' for read-only search), or any custom .pi/agents/<name>.md. A name that matches no document is rejected with the list of available roles.",
         },
         description: {
           type: "string",
@@ -3423,11 +3428,18 @@ export default function subagentExtension(pi: {
   pi.on?.("before_agent_start", (event, ctx) => {
     syncContext(ctx);
     trackSessionModel(ctx?.model);
-    if (!isObj(event) || typeof event.systemPrompt !== "string") return;
+    // Keep the guard even though the host type declares systemPromptOptions: this handler
+    // runs before every agent run, so a host that omitted it would throw on every turn
+    // rather than degrade to a roster-free prompt.
+    const sections = isObj(event)
+      ? ((event as { systemPromptOptions?: { sections?: Record<string, string> } }).systemPromptOptions?.sections)
+      : undefined;
+    if (!sections) return;
     const activeRoster = buildAgentRosterText(ctx?.cwd ?? process.cwd(), ctx?.isProjectTrusted?.() ?? false);
-    if (activeRoster !== roster) {
-      return { systemPrompt: `${event.systemPrompt}\n\nAvailable subagent roles for this session (use this list over the static tool roster):\n${activeRoster}` };
-    }
+    // Patch the roster section instead of returning a replacement prompt: Pi diffs the
+    // sections and appends one patch message, so the rest of the cached prefix survives.
+    if (activeRoster) sections[ROSTER_SECTION] = `Available subagent roles for this session:\n${activeRoster}`;
+    else delete sections[ROSTER_SECTION];
   });
 
   pi.on?.("model_select", (event) => {

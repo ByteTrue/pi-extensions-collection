@@ -38,12 +38,14 @@ function harness() {
   const events: string[] = [];
   const rendererTypes: string[] = [];
   const renderers = new Map<string, MessageRenderer>();
+  const tools: { name: string; promptGuidelines?: string[] }[] = [];
   const sent: SentMessage[] = [];
   let sendFailures = 0;
   const handlers: Record<string, Handler> = {};
   const pi = {
-    registerTool(tool: { name: string }) {
+    registerTool(tool: { name: string; promptGuidelines?: string[] }) {
       toolNames.push(tool.name);
+      tools.push(tool);
     },
     registerCommand(name: string) {
       commandNames.push(name);
@@ -66,7 +68,7 @@ function harness() {
   } as unknown as ExtensionAPI;
 
   registerBackgroundTerminal(pi);
-  return { toolNames, commandNames, events, rendererTypes, renderers, sent, handlers, failNextSend: () => { sendFailures++; } };
+  return { toolNames, commandNames, events, rendererTypes, renderers, sent, handlers, tools, failNextSend: () => { sendFailures++; } };
 }
 
 const ctxFor = (sessionId: string, setStatus = vi.fn()) => ({
@@ -86,6 +88,16 @@ describe("background-terminal extension", () => {
     expect(rendererTypes).toEqual(["background-exit"]);
     expect(toolNames).not.toContain("bash");
     expect(toolNames).not.toContain("powershell");
+  });
+
+  it("claims no fact owned by the separate bash-timeout entry", () => {
+    // BYTE-10: this package is independent of bash-timeout, so its prompt text must not
+    // describe a default timeout that only exists when that other entry is enabled.
+    const guidelines = harness()
+      .tools.flatMap((tool) => tool.promptGuidelines ?? [])
+      .join("\n");
+    expect(guidelines).not.toContain("bash-timeout");
+    expect(guidelines).not.toContain("2-minute");
   });
 
   it("collapses completion messages by default and expands them with Pi's expanded state", () => {

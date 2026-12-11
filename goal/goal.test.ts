@@ -3,6 +3,7 @@ import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-a
 import { afterEach, describe, expect, it, vi } from "vitest";
 import piGoalExtension, {
   BOOT_ID,
+  canAskUser,
   CONTINUE_MESSAGE,
   GOAL_DONE_TOOL,
   GOAL_ENTRY,
@@ -601,10 +602,13 @@ describe("session wiring", () => {
     runTurn(h, true);
     await settle(h);
 
-    const expected = goalSection(goal({ objective }));
+    // Assert stability across run kinds, not a recomputed expectation: re-deriving the
+    // section in the test would hide a wiring drift between this harness and registerGoal.
+    let expected: string | undefined;
     for (const run of ["continuation", "retry", "compaction"]) {
       const options: { sections: Record<string, string> } = { sections: {} };
       await h.handlers.before_agent_start!({ type: "before_agent_start", run, systemPromptOptions: options }, h.ctx);
+      expected ??= options.sections.goal!;
       expect(options.sections.goal).toBe(expected);
       expect(options.sections.goal).toContain("Ship &lt;safe&gt; &amp; verify the release");
       expect(options.sections.goal).not.toContain(objective);
@@ -643,19 +647,61 @@ describe("session wiring", () => {
 });
 
 
+describe("blocked-on-the-user guidance", () => {
+  it("names ask_user only when that tool is active in this session", async () => {
+    const h = harness();
+    await command(h, "Make the suite green");
+    const sectionFor = async () => {
+      const event = { systemPromptOptions: { sections: {} as Record<string, string> } };
+      await h.handlers["before_agent_start"]?.(event, h.ctx);
+      return event.systemPromptOptions.sections.goal;
+    };
+
+    // ask-user is a separate extension: disabled, the name would be a dangling reference.
+    expect(h.activeTools()).not.toContain("ask_user");
+    expect(await sectionFor()).not.toContain("ask_user");
+    expect(await sectionFor()).toContain("ask it in your reply text");
+
+    h.pi.setActiveTools([...h.activeTools(), "ask_user"]);
+    expect(await sectionFor()).toContain("ask it with ask_user");
+  });
+});
+
 describe("completion audit guidance", () => {
-  it("requires current, clause-by-clause evidence in both active prompts", () => {
-    for (const guidance of [goalSection(goal()), CONTINUE_MESSAGE]) {
-      expect(guidance).toContain("audit every clause of the objective");
-      expect(guidance).toContain("current worktree, tool results, or external state");
-      expect(guidance).toContain("Plans, intentions, and memory alone are not evidence");
-    }
+  it("keeps the clause-by-clause audit in the cached section, not in every continuation", () => {
+    const section = goalSection(goal());
+    expect(section).toContain("audit every clause of the objective");
+    expect(section).toContain("current worktree, tool results, or external state");
+    expect(section).toContain("Plans, intentions, and memory alone are not evidence");
+
+    // CONTINUE_MESSAGE is appended on every one of up to MAX_ROUNDS continuations, so it
+    // carries only what changes per turn. The goal_done precondition is already in the
+    // system section (cached) and in the tool description, where the call is made.
+    expect(CONTINUE_MESSAGE).not.toContain("audit every clause of the objective");
+    expect(CONTINUE_MESSAGE).not.toContain("Plans, intentions, and memory alone are not evidence");
+    expect(CONTINUE_MESSAGE).toContain("verify the result against the objective");
   });
 });
 
 describe("subagent child sessions", () => {
   afterEach(() => {
     vi.unstubAllEnvs();
+  });
+
+  it("reports no ask_user to a child even when the host lists it active", () => {
+    vi.stubEnv("PI_SUBAGENT_CHILD", "1");
+    expect(canAskUser({ getActiveTools: () => ["read", "ask_user"] } as unknown as ExtensionAPI)).toBe(false);
+  });
+
+  it("reports no ask_user when the host lists no active tools", () => {
+    vi.stubEnv("PI_SUBAGENT_CHILD", undefined);
+    expect(canAskUser({ getActiveTools: () => [] } as unknown as ExtensionAPI)).toBe(false);
+  });
+
+  it("keeps the wording on a host that exposes no active-tool list", () => {
+    vi.stubEnv("PI_SUBAGENT_CHILD", undefined);
+    expect(canAskUser({} as unknown as ExtensionAPI)).toBe(true);
+    expect(canAskUser()).toBe(true);
   });
 
   it("drops the ask_user hint where ask_user is not registered", () => {

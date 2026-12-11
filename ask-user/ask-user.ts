@@ -702,7 +702,7 @@ export default function askUserExtension(pi: ExtensionAPI): void {
     name: "ask_user",
     label: "Ask user",
     description:
-      "Ask the user structured questions, each with options; the user can also type their own answer. Use it for genuine preference calls the user must make.",
+      "Ask the user structured questions, each with options; the user can also type their own answer. Use it for genuine preference calls the user must make, and pass several independent questions in one call instead of asking them one at a time. Each question carries at least two concrete options, the recommended one first, and each option's description says in one line what choosing it means. Do not use it for what the repository or the request already settles, and do not use it to confirm a decision the user has already made.",
     parameters: askUserParameters as unknown as TSchema,
     // Same declaration as Pi's built-in read/bash/edit/write tools. With strict
     // JSON-schema sampling the provider itself constrains the argument text to a

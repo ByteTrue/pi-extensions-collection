@@ -116,17 +116,19 @@ failures — trailing text, a doubled closing brace, or duplicated stream deltas
 from a proxy. `prefer` means a provider without strict support still gets the
 tool, just unconstrained.
 
-### Where the model sees this (one sentence, no guidelines)
+### Where the model sees this (description only, no guidelines)
 
-The registration text is the only lever this extension has, and it is
-deliberately one sentence: mechanics (batching, `multiple`, Other/Back/Done
-rows, no-re-ask) live in the schema and in the dialog itself, not in a prose
-blurb the model has to read on every session. Same shape as pstack's
-`ask_user_question`, minus its numeric limits.
+The registration text is the only lever this extension has: mechanics (batching,
+`multiple`, Other/Back/Done rows, no-re-ask) live in the schema and in the dialog
+itself, and the description carries the contract — what to ask, how to shape the
+options, and when not to ask at all — with no numeric range, so the model cannot
+mistake a bound for a target option count. It is still short enough to ride in
+codemode's inlined tool catalog. Same shape as pstack's `ask_user_question`,
+minus its numeric limits.
 
 Under `codemode.mode: "only"`, and any other mode that hides a tool
 declaration, Pi leaves the tool out of `<tools>` *and* `<rules>`, so
-codemode inlines that sentence into its own tool catalog. Nothing is lost —
+codemode inlines that description into its own tool catalog. Nothing is lost —
 there is no `promptSnippet`/`promptGuidelines` text to trail behind it.
 
 ## Install

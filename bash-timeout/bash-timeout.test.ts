@@ -1,6 +1,10 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { describe, expect, it } from "vitest";
-import registerBashTimeout, { registerBashDefaultTimeout } from "./bash-timeout.js";
+import registerBashTimeout, {
+  registerBashDefaultTimeout,
+  TIMEOUT_SECTION,
+  timeoutSection,
+} from "./bash-timeout.js";
 
 type Handler = (event: unknown, ctx: unknown) => Promise<unknown>;
 type FakeToolCall = {
@@ -103,6 +107,24 @@ describe("registerBashDefaultTimeout", () => {
   });
 });
 
+describe("disclosure of the default", () => {
+  const event = () => ({ sections: {} as Record<string, string> });
+
+  it("states the default and the opt-out, so the model can plan around it", () => {
+    const handlers = harness(registerBashTimeout);
+    const options = event();
+    handlers["before_agent_start"]?.({ systemPromptOptions: options }, {});
+    const text = options.sections[TIMEOUT_SECTION];
+    // Literal 120: the documented opencode contract, not the implementation's constant.
+    expect(text).toContain("120 seconds");
+    expect(text).toContain("timeout: 0");
+  });
+
+  it("names no tool from another extension: this entry must work with background-terminal absent", () => {
+    expect(timeoutSection()).not.toContain("background_");
+  });
+});
+
 describe("bash-timeout extension", () => {
   it("registers no tools or commands and leaves tool results untouched", () => {
     const toolNames: string[] = [];
@@ -124,6 +146,7 @@ describe("bash-timeout extension", () => {
 
     expect(toolNames).toEqual([]);
     expect(commandNames).toEqual([]);
-    expect(events).toEqual(["tool_call"]);
+    // tool_call applies the default; before_agent_start tells the model it exists.
+    expect(events).toEqual(["tool_call", "before_agent_start"]);
   });
 });

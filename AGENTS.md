@@ -1,12 +1,12 @@
 # AGENTS.md
 
-pi-extensions-collection: Pi coding-agent extensions installed as one git package. Each extension is an npm workspace (`ask-user`, `background-terminal`, `bash-timeout`, `goal`, `subagent`) with shared code in `shared/`. No build step, no npm publishing.
+pi-extensions-collection: Pi coding-agent extensions installed as one git package. Each extension is an npm workspace (`ask-user`, `auto-compact`, `background-terminal`, `bash-timeout`, `compacted-history`, `goal`, `subagent`) with shared code in `shared/`. No build step, no npm publishing.
 
 ## Commands
 
-- `npm test` — root gates (`scripts/*.test.mjs`, the manifest check and the package-load check), `typecheck`, plus every workspace's tests
+- `npm test` — root gates (`scripts/*.test.mjs`, the manifest check, the `allowScripts` check and the package-load check), `typecheck`, plus every workspace's tests
 - `npm run typecheck` — TypeScript across all workspaces
-- `npm run hooks` — once per clone: commits then run `.githooks/pre-commit` (root node tests + typecheck); CI runs the full matrix
+- `npm run hooks` — once per clone: points git at `.githooks` (`core.hooksPath`), so every later commit runs the root node tests and typecheck; CI runs the full matrix
 - Cross-repo RPC contract test (when modifying `background-terminal` or `subagent` host-facing events/commands): run `npm run test:byspace` (requires the sibling `../byspace` checkout; environment overrides are supported)
 - Load-sensitive suite: subagent's tests spawn child Pi processes and git, so a spawn-heavy test file slows every file running beside it; read `subagent/vitest.config.ts` before adding one
 - Commit bodies name the repo-level checks that were run and their outcome (`npm run test:byspace`), so a reviewer reading only the diff and the log can see them
