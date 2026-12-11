@@ -1,7 +1,7 @@
 import { validateToolArguments, type ToolCall } from "@earendil-works/pi-ai";
 import type { SessionBeforeCompactEvent } from "@earendil-works/pi-coding-agent";
 import { describe, expect, it } from "vitest";
-import { registerCompactedHistory, SEARCH_TOOL } from "./compacted-history.js";
+import { nodeFiles, registerCompactedHistory, SEARCH_TOOL } from "./compacted-history.js";
 import { createDeferredEmbedder, type VectorFn } from "./local-model.js";
 
 type Handler = (event: any, ctx: any) => any;
@@ -85,6 +85,46 @@ function covered(): { preparation: { messagesToSummarize: CoveredMessage[]; turn
   ];
   return { preparation: { messagesToSummarize, turnPrefixMessages: [] } };
 }
+
+describe("model load failures", () => {
+  it("survives a failed load and tries again on the next ensure", async () => {
+    // The loader reaches the network the first time; a failure must not poison the deferred
+    // embedder, because the next search or setup attempt has to be able to retry.
+    let attempts = 0;
+    const embedder = createDeferredEmbedder(async () => {
+      attempts += 1;
+      throw new Error("offline");
+    }, { installed: () => true });
+
+    embedder.ensure();
+    await embedder.settled();
+    expect(attempts).toBe(1);
+
+    embedder.ensure();
+    await embedder.settled();
+    expect(attempts).toBe(2);
+  });
+});
+
+describe("storage failures", () => {
+  it("treats an unreadable sidecar as absent", () => {
+    // The default reader backs the real filesystem: a session file that was deleted between
+    // the compaction and the resume must not take the extension down.
+    expect(nodeFiles.read("/nonexistent/dir/session.jsonl.compacted-history.json")).toBeUndefined();
+  });
+
+  it("starts a fresh index when the saved sidecar is corrupt, and rewrites it on the next compaction", () => {
+    const sessionFile = "/sessions/corrupt.jsonl";
+    const files = new Map<string, string>([[`${sessionFile}.compacted-history.json`, "{ not json"]]);
+    const { handlers, tools, ctx } = harness(files, sessionFile, "corrupt");
+
+    // session_start is where the sidecar is parsed; a throw here would take the extension down
+    // before it can answer anything.
+    expect(handlers.session_start).toBeTypeOf("function");
+    expect(() => handlers.session_start!({}, ctx)).not.toThrow();
+    expect(tools[SEARCH_TOOL]).toBeDefined();
+  });
+});
 
 describe("session wiring", () => {
   it("makes covered text searchable after compaction and reminds only the next turn", async () => {

@@ -27,7 +27,7 @@ export interface HistoryFiles {
   write(path: string, contents: string): void;
 }
 
-const nodeFiles: HistoryFiles = {
+export const nodeFiles: HistoryFiles = {
   read(path) {
     try {
       return readFileSync(path, "utf8");

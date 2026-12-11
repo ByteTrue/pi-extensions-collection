@@ -1,5 +1,5 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import autoCompactDefault, { COMPACT_AT_TOKENS, registerAutoCompact, shouldCompact } from "./auto-compact.js";
 
 type Usage = { tokens: number | null; contextWindow: number };
@@ -59,6 +59,26 @@ describe("agent_settled", () => {
 		expect(compactCalls).toHaveLength(1);
 		expect(settled).toBe(true);
 		expect(typeof compactCalls[0]?.onError).toBe("function");
+	});
+
+	it("finishes the run when the host reports a compaction failure", async () => {
+		// ct.ompact is fire-and-forget; without resolving on the error callback a --print or RPC
+		// run would wait for a summary that will never be written.
+		const errors: string[] = [];
+		const spy = vi.spyOn(console, "error").mockImplementation((line: unknown) => {
+			errors.push(String(line));
+		});
+		try {
+			const { handlers, ctx } = harness({ tokens: COMPACT_AT_TOKENS + 5_000, contextWindow: 1_000_000 });
+			ctx.compact = (opts: CompactCall) => {
+				setTimeout(() => opts.onError?.(new Error("provider refused")), 5);
+			};
+
+			await expect(handlers["agent_settled"]?.({}, ctx)).resolves.toBeUndefined();
+			expect(errors.join("\n")).toContain("compaction failed: provider refused");
+		} finally {
+			spy.mockRestore();
+		}
 	});
 
 	it("does not compact after an aborted run", async () => {
