@@ -142,6 +142,80 @@ describe("durable shared completion delivery", () => {
     expect(recordFiles(firstDir)).toHaveLength(0);
   });
 
+  it("does not throw when the notice store is read-only", () => {
+    // A locked store must not take the extension down: the sweep cannot delete, restore cannot
+    // claim, and the notice simply waits for a writable moment.
+    if (process.platform === "win32" || process.getuid?.() === 0) return;
+    const storageDir = directory();
+    const shell = source(storageDir, "parent", "shell");
+    shell.delivery.persist("parent", shell.add("x"));
+    shell.pending.length = 0;
+    fs.writeFileSync(join(storageDir, "corrupt.json"), "{");
+    const old = new Date(Date.now() - 8 * 24 * 60 * 60 * 1000);
+    for (const name of fs.readdirSync(storageDir)) fs.utimesSync(join(storageDir, name), old, old);
+
+    fs.chmodSync(storageDir, 0o500);
+    try {
+      expect(() => shell.delivery.flush()).not.toThrow();
+      expect(shell.send).not.toHaveBeenCalled();
+    } finally {
+      fs.chmodSync(storageDir, 0o700);
+    }
+  });
+
+  it("hands a claim back when its entry is dropped, so the notice is not hidden for ten minutes", () => {
+    const storageDir = directory();
+    const victim = source(storageDir, "parent", "victim");
+    victim.delivery.persist("parent", victim.add("kept"));
+    victim.pending.length = 0;
+    // A source whose pending() changes another source's session during the build. That is the one
+    // way an entry passes restore and is then filtered out, which used to strand its claim.
+    let interfere = true;
+    registerCompletionSource("saboteur", {
+      storageDir,
+      sessionId: () => "parent",
+      pending: () => {
+        if (interfere) victim.runtime.sessionId = "elsewhere";
+        return [];
+      },
+      send: vi.fn(),
+    });
+
+    victim.delivery.flush();
+
+    expect(fs.readdirSync(storageDir).filter((name) => name.endsWith(".claim"))).toEqual([]);
+    expect(fs.readdirSync(storageDir).filter((name) => name.endsWith(".json"))).toHaveLength(1);
+    expect(victim.send).not.toHaveBeenCalled();
+
+    // The interference stops: the same notice is still there and is delivered exactly once.
+    interfere = false;
+    victim.runtime.sessionId = "parent";
+    victim.delivery.flush();
+    expect(victim.send).toHaveBeenCalledOnce();
+    expect(fs.readdirSync(storageDir)).toEqual([]);
+  });
+
+  it("refreshes the claim's time so an old notice is not mistaken for a dead claimer", () => {
+    const storageDir = directory();
+    let claimAgeMs = -1;
+    const shell = source(storageDir, "parent", "shell", vi.fn(() => {
+      const claim = fs.readdirSync(storageDir).find((name) => name.endsWith(".claim"));
+      claimAgeMs = claim ? Date.now() - fs.statSync(join(storageDir, claim)).mtimeMs : -1;
+    }));
+    shell.delivery.persist("parent", shell.add("old"));
+    shell.pending.length = 0;
+    // Older than CLAIM_STALE_MS: a rename would carry this mtime to the claim untouched, and the
+    // next sweep would hand it back mid-delivery.
+    const earlier = new Date(Date.now() - 11 * 60 * 1000);
+    for (const name of recordFiles(storageDir)) fs.utimesSync(name, earlier, earlier);
+
+    shell.delivery.flush();
+
+    expect(shell.send).toHaveBeenCalledOnce();
+    expect(claimAgeMs).toBeGreaterThanOrEqual(0);
+    expect(claimAgeMs).toBeLessThan(60_000);
+  });
+
   it("drops the claim when an in-memory copy wins, so the notice cannot be delivered twice", () => {
     const storageDir = directory();
     const shell = source(storageDir, "parent", "shell");

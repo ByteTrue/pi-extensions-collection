@@ -241,6 +241,11 @@ describe("subagent unit tests", () => {
     expect(overridden.model).toBe("deepseek/deepseek-flash");
     expect(overridden.thinking).toBeUndefined();
 
+    // Naming the parent's own model is not a different model: the parent's level is exactly the
+    // level tuned for it, so it still applies.
+    const same = resolveRunCfg({}, { model: "anthropic/some-model" }, "high", "anthropic/some-model", false);
+    expect(same.model).toBe("anthropic/some-model:high");
+
     // A role may still ask for a level explicitly, on its own model.
     const explicit = resolveRunCfg({}, { model: "deepseek/deepseek-flash", thinking: "low" }, "high", "anthropic/some-model", false);
     expect(explicit.model).toBe("deepseek/deepseek-flash:low");
