@@ -106,8 +106,8 @@ behind are inert without the extension.
 
 ## How it works
 
-`goal.ts` is the entire runtime — one file, zero imports (the type-only
-import disappears at load; tool parameters are hand-written JSON Schema):
+`goal.ts` is the entire runtime — one file plus the shared notice delivery it imports
+(tool parameters are hand-written JSON Schema):
 
 ```text
 goal.ts        command + tool + event hooks + default-export entry

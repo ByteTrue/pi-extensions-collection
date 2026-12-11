@@ -636,6 +636,30 @@ describe("askUserExecute — multi-select questions (multiple: true)", () => {
     expect(dialogs).toHaveLength(1);
   });
 
+  it("keeps answers given before a back-and-dismiss", async () => {
+    // Backing up to an earlier question and dismissing there must not erase what was already
+    // answered: the cursor is not the answer count.
+    const { ctx } = ctxWithRecorder({
+      select: ["A", "B", "← Back to previous question", "← Back to previous question", undefined],
+    });
+
+    const result = (await askUserExecute(
+      {
+        questions: [
+          { question: "First?", options: [{ label: "A" }, { label: "B" }] },
+          { question: "Second?", options: [{ label: "A" }, { label: "B" }] },
+          { question: "Third?", options: [{ label: "A" }, { label: "B" }] },
+        ],
+      },
+      ctx,
+    )) as { content: { text: string }[] };
+
+    expect(result.content[0]!.text).toBe(
+      'User has answered your questions: "First?"="A", "Second?"="B". ' +
+        "The user dismissed the remaining questions without answering.",
+    );
+  });
+
   it("does not duplicate a custom answer that equals an option label after going back", async () => {
     const { ctx, dialogs } = ctxWithRecorder({
       select: ["← Back to previous question", "Yes"],

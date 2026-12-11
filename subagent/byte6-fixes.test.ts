@@ -36,7 +36,7 @@ function makeFakePi(dir: string, exitCode: number, delayMs: number): string {
 }
 
 describe("stop vs close race (BYTE-6 #17)", () => {
-  it("a stopped task whose child exits non-zero is not reported as failed with child stderr as the result", async () => {
+  it("a stopped task reads as cancelled, not as the child stderr, whichever way the child exits", async () => {
     const dir = mkdtempSync(join(tmpdir(), "subagent-stop-"));
     const prevCliJs = process.env.PI_CLI_JS;
     const prevChild = process.env.PI_SUBAGENT_CHILD;
@@ -57,9 +57,11 @@ describe("stop vs close race (BYTE-6 #17)", () => {
 
       const entries = JSON.parse(readFileSync(log, "utf8")) as Array<{ args: string[] }>;
       expect(entries.length).toBe(1);
-      // Whatever the exit code was, the run must read as cancelled — not as a
-      // plain failure carrying the child's dying stderr.
-      expect(result.failed ? result.output : result.output).toMatch(/cancelled/i);
+      // Whatever the exit code was, the run must read as cancelled rather than as a plain failure
+      // carrying the child's dying stderr. The task's own status is decided by the stop path; this
+      // flag only says the run did not finish on its own, which is what it does here.
+      expect(result.output).toMatch(/cancelled/i);
+      expect(result.failed).toBe(true);
     } finally {
       if (prevCliJs === undefined) delete process.env.PI_CLI_JS;
       else process.env.PI_CLI_JS = prevCliJs;

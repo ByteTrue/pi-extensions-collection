@@ -353,8 +353,11 @@ function createChecklist(
       : `[ ] ${OTHER_LABEL}`;
   // Always offer Done, including 0 selected: submitting nothing is a valid
   // answer ("Unanswered").
-  const doneRow = (): string =>
-    `✓ Done (${state.pickedLabels.size + (customOn() ? 1 : 0)} selected)`;
+  const doneRow = (): string => {
+    // A custom answer equal to a picked label is that option, not a second answer.
+    const customCounts = customOn() && !!state.customText && !state.pickedLabels.has(state.customText);
+    return `✓ Done (${state.pickedLabels.size + (customCounts ? 1 : 0)} selected)`;
+  };
   const rows = (): string[] => {
     const rendered = options.map((option) => {
       const text = option.description ? `${option.label} — ${option.description}` : option.label;
@@ -553,22 +556,25 @@ async function multiSelectDialog(
   }
 }
 
-/** `answered` is how many questions got a dialog result; the rest were dismissed. */
+/**
+ * `answered` holds the indices that got a dialog result; the rest were dismissed. It is not the
+ * cursor: going back to an earlier question and dismissing there keeps the answers given after it.
+ */
 function formatAnswers(
   questions: NormalizedQuestion[],
   states: QuestionState[],
-  answered: number,
+  answered: ReadonlySet<number>,
 ): string {
-  if (answered === 0) return DISMISSED;
-  const formatted = questions
-    .slice(0, answered)
-    .map((question, index) => {
+  if (answered.size === 0) return DISMISSED;
+  const formatted = [...answered]
+    .sort((left, right) => left - right)
+    .map((index) => {
       const answers = states[index]?.answers ?? [];
-      return `"${question.question}"="${answers.length ? answers.join(", ") : "Unanswered"}"`;
+      return `"${questions[index]?.question}"="${answers.length ? answers.join(", ") : "Unanswered"}"`;
     })
     .join(", ");
   const status =
-    answered === questions.length
+    answered.size === questions.length
       ? "You can now continue with the user's answers in mind."
       : "The user dismissed the remaining questions without answering.";
   return `User has answered your questions: ${formatted}. ${status}`;
@@ -624,6 +630,7 @@ export async function askUserExecute(
   }));
 
   let index = 0;
+  const answered = new Set<number>();
   while (index < questions.length) {
     const q = questions[index]!;
     const state = states[index]!;
@@ -652,6 +659,7 @@ export async function askUserExecute(
       state.pickedLabels = new Set(outcome.values.filter((value) => labels.has(value)));
       state.customChecked = Boolean(custom && !customIsOption);
       state.answers = [...new Set(outcome.values)];
+      answered.add(index);
       index += 1;
       continue;
     }
@@ -676,6 +684,7 @@ export async function askUserExecute(
       }
       state.customText = text || undefined;
       state.answers = text ? [text] : [];
+      answered.add(index);
       index += 1;
       continue;
     }
@@ -685,11 +694,12 @@ export async function askUserExecute(
     );
     const label = (optIndex >= 0 ? q.options[optIndex]?.label : undefined) ?? selected;
     state.answers = [label];
+    answered.add(index);
     index += 1;
   }
 
   return {
-    content: [{ type: "text", text: formatAnswers(questions, states, index) }],
+    content: [{ type: "text", text: formatAnswers(questions, states, answered) }],
   };
 }
 

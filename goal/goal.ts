@@ -9,7 +9,7 @@
  *
  * Why it exists: a long task otherwise pauses after every turn and the user restarts
  * it by hand ("继续", "继续推进", ...). Codex solved this with /goal; goal is the
- * same three-part contract in one file:
+ * same three-part contract in one file, plus the shared completion delivery:
  *
  *   1. `/goal <objective>` stores the objective and the rules in the session — the
  *      objective in a system-prompt section (survives compaction), the state in a

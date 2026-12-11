@@ -55,7 +55,17 @@ export const SUBAGENT_GUIDE_PROMPT = [
   "Help the user inspect or update the built-in role overrides (explore, general) or create/edit a custom role Markdown file directly.",
 ].join("\n");
 
-function describeActiveRolesForPrompt(cwd: string, projectTrusted: boolean): string {
+/** What the child will actually get, for the config listing: a level in the role document, the
+ * parent's level when the child runs the parent's model, or that model's own default. */
+function agentThinkingLabel(config: { model?: string; thinking?: string }, parentModel?: string): string {
+  if (config.thinking) return config.thinking;
+  const level = /:(off|minimal|low|medium|high|xhigh|max)$/i;
+  const roleModel = config.model?.replace(level, "");
+  if (roleModel && roleModel !== parentModel?.replace(level, "")) return "child default";
+  return "inherit";
+}
+
+function describeActiveRolesForPrompt(cwd: string, projectTrusted: boolean, parentModel?: string): string {
   const names = listDiscoveredAgentNames(cwd, projectTrusted);
   if (names.length === 0) return "(none)";
   const builtins = new Set(listBuiltinAgentNames());
@@ -65,7 +75,7 @@ function describeActiveRolesForPrompt(cwd: string, projectTrusted: boolean): str
       const parts = [
         builtins.has(name) ? (sourcePath && !sourcePath.startsWith(BUILTIN_AGENTS_DIR) ? `built-in overridden by ${sourcePath}` : "built-in default") : (sourcePath ?? "custom"),
         `model=${config.model ?? "inherit"}`,
-        `thinking=${config.thinking ?? "inherit"}`,
+        `thinking=${agentThinkingLabel(config, parentModel)}`,
         `tools=${config.tools ? config.tools.join(",") : "inherit"}`,
         `maxTurns=${config.maxTurns ?? "none"}`,
         `timeoutMs=${config.timeoutMs ? fmtDur(config.timeoutMs) : "none"}`,
@@ -78,11 +88,12 @@ function describeActiveRolesForPrompt(cwd: string, projectTrusted: boolean): str
 export async function runSubagentConfigCommand(
   pi: Pick<ExtensionAPI, "sendUserMessage">,
   args = "",
-  ctx?: Pick<PiExtensionContext, "cwd" | "isProjectTrusted">,
+  ctx?: Pick<PiExtensionContext, "cwd" | "isProjectTrusted" | "model">,
 ): Promise<void> {
   const cwd = ctx?.cwd ?? process.cwd();
   const trusted = ctx?.isProjectTrusted?.() ?? true;
-  const activeSummary = `Current roles:\n${describeActiveRolesForPrompt(cwd, trusted)}`;
+  const parentModel = ctx?.model ? `${ctx.model.provider}/${ctx.model.id}` : undefined;
+  const activeSummary = `Current roles:\n${describeActiveRolesForPrompt(cwd, trusted, parentModel)}`;
   const trimmed = args.trim();
   const message = trimmed
     ? `${SUBAGENT_GUIDE_PROMPT}\n\n${activeSummary}\n\nUser request: ${trimmed}`
@@ -2551,9 +2562,6 @@ export class SubagentTaskManager {
   }
 }
 
-export const SubagentBackgroundManager = SubagentTaskManager;
-export type SubagentBackgroundManager = SubagentTaskManager;
-
 // /reload re-evaluates this module. Pin the task *data* (a Map) to a process global so tasks
 // started before a reload stay visible and stoppable, but build the manager itself fresh each
 // load so its methods always come from the current code. Pinning the instance instead left an
@@ -3432,6 +3440,7 @@ export default function subagentExtension(pi: {
     flushPendingExits();
   });
 
+  let recoveredOrphans = false;
   pi.on?.("session_start", async (_event, ctx) => {
     agentBusy = false;
     trackSessionModel(ctx?.model);
@@ -3443,11 +3452,17 @@ export default function subagentExtension(pi: {
     }
     updateStatus();
     if (!agentBusy) delivery.schedule();
-    await reapSubagentOrphans();
-    // /reload and a crash both empty the in-memory repo set, so the shutdown prune never ran for
-    // whatever was left. These are reported, never removed: ADR 0005 keeps them for inspection.
-    for (const item of await sweepOrphanedWorktrees()) {
-      console.warn(`Worktree left behind by an earlier run (its work is on a pi-agent-* branch): ${item.path}`);
+    // Once per process: /new, resume and fork all fire session_start, and the disk state this
+    // reads does not change between them. A report of the same worktree on every new session
+    // would be noise, and the sweep is not free.
+    if (!recoveredOrphans) {
+      recoveredOrphans = true;
+      await reapSubagentOrphans();
+      // /reload and a crash both empty the in-memory repo set, so the shutdown prune never ran for
+      // whatever was left. These are reported, never removed: ADR 0005 keeps them for inspection.
+      for (const item of await sweepOrphanedWorktrees()) {
+        console.warn(`Worktree left behind by an earlier run (its work is on a pi-agent-* branch): ${item.path}`);
+      }
     }
   });
 

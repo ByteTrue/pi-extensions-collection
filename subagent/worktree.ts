@@ -2,7 +2,7 @@ import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { isAbsolute, join } from "node:path";
 import { promisify } from "node:util";
 
 const execFileAsync = promisify(execFile);
@@ -211,7 +211,8 @@ export function findOrphanedWorktrees(root = tmpdir()): OrphanedWorktree[] {
     }
     const match = /^gitdir:\s*(.+?)\s*$/m.exec(pointer);
     if (!match) continue;
-    const admin = match[1]!.startsWith("/") ? match[1]! : join(path, match[1]!);
+    // A gitdir can be absolute on Windows too ("C:/..."), and git writes forward slashes.
+    const admin = isAbsolute(match[1]!) ? match[1]! : join(path, match[1]!);
     const marker = "/worktrees/";
     const index = admin.lastIndexOf(marker);
     if (index < 0) continue;
