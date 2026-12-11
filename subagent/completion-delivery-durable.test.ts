@@ -62,6 +62,49 @@ function recordFiles(storageDir: string): string[] {
 }
 
 describe("durable shared completion delivery", () => {
+  it("retries the turn when the card that should carry it fails to send", async () => {
+    // The turn rides on the last card. A send that throws would otherwise leave every card
+    // delivered without asking for a turn, so the notice waits for the user to type.
+    vi.useFakeTimers();
+    const storageDir = directory();
+    const send = vi.fn().mockImplementationOnce(() => {}).mockImplementationOnce(() => {
+      throw new Error("offline");
+    });
+    const shell = source(storageDir, "parent", "shell", send);
+    const child = source(storageDir, "parent", "child", send);
+    shell.delivery.persist("parent", shell.add("a"));
+    child.delivery.persist("parent", child.add("b"));
+    shell.delivery.flush();
+    // The card that carried the turn is the one that threw, so no delivered card asked for one.
+    expect(send.mock.calls.map(([, options]) => (options as { triggerTurn: boolean }).triggerTurn)).toEqual([false, true]);
+    await vi.advanceTimersByTimeAsync(60);
+    expect(send.mock.calls.map(([, options]) => (options as { triggerTurn: boolean }).triggerTurn)).toEqual([false, true, true]);
+    expect(send.mock.calls[2]?.[0].content).toBe("b");
+  });
+
+  it("claims a notice by rename so a second process cannot deliver it too", () => {
+    // Two Pi processes on one agentDir both see the file. Rename is atomic: the winner owns
+    // delivery, the loser finds nothing to send. Here the claim is made by hand, because a
+    // test cannot run two real processes against one global registry.
+    const storageDir = directory();
+    const shell = source(storageDir, "parent", "shell");
+    shell.delivery.persist("parent", shell.add("x"));
+    shell.pending.length = 0;
+    const [stored] = recordFiles(storageDir);
+    fs.renameSync(stored!, stored!.replace(/\.json$/, ".claim"));
+
+    shell.delivery.flush();
+
+    expect(shell.send).not.toHaveBeenCalled();
+    // …and a claim its owner died holding is handed back, not stranded.
+    const claim = fs.readdirSync(storageDir).find((name) => name.endsWith(".claim"))!;
+    const earlier = new Date(Date.now() - 11 * 60 * 1000);
+    fs.utimesSync(join(storageDir, claim), earlier, earlier);
+    shell.delivery.flush();
+    expect(shell.send).toHaveBeenCalledOnce();
+    expect(fs.readdirSync(storageDir)).toEqual([]);
+  });
+
   it("restores after losing process-global and source state", async () => {
     const storageDir = directory();
     const old = source(storageDir, null);
@@ -97,6 +140,18 @@ describe("durable shared completion delivery", () => {
     restored.delivery.flush();
     expect(restored.send).toHaveBeenCalledTimes(1);
     expect(recordFiles(firstDir)).toHaveLength(0);
+  });
+
+  it("drops the claim when an in-memory copy wins, so the notice cannot be delivered twice", () => {
+    const storageDir = directory();
+    const shell = source(storageDir, "parent", "shell");
+    const item = shell.add("same");
+    shell.delivery.persist("parent", item);
+    shell.delivery.flush();
+    expect(shell.send).toHaveBeenCalledOnce();
+    // Both the notice and its claim are gone: a leftover claim would be handed back after
+    // CLAIM_STALE_MS and reported again.
+    expect(fs.readdirSync(storageDir)).toEqual([]);
   });
 
   it("deduplicates grouped memory, repeated IDs, and disk while batching all sources", () => {

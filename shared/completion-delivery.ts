@@ -75,6 +75,8 @@ function persist(id: string, source: Source, sessionId: string, completion: Comp
   const notice: Notice = { version: 1, profile, source: id, sessionId, taskId, message: { customType, content, display, details } };
   mkdirSync(profile, { recursive: true, mode: 0o700 });
   const path = join(profile, filename(notice));
+  // A notice another process is delivering right now is not missing: leave it claimed.
+  if (existsSync(path.replace(/\.json$/, ".claim"))) return;
   // A leftover that cannot be read is not a record of this task: it would block the notice
   // forever, because this function never overwrites. Replace it instead of trusting it.
   if (existsSync(path)) {
@@ -92,6 +94,8 @@ function persist(id: string, source: Source, sessionId: string, completion: Comp
 /** A notice nobody will collect: its session never opened again. This is the only sweep the
  * store has, and it runs where the directory is already being read. */
 const NOTICE_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000;
+/** A claim older than this belongs to a process that died mid-delivery. */
+const CLAIM_STALE_MS = 10 * 60 * 1000;
 
 function sweepOldNotices(profile: string): void {
   const cutoff = Date.now() - NOTICE_MAX_AGE_MS;
@@ -102,30 +106,50 @@ function sweepOldNotices(profile: string): void {
     return;
   }
   for (const name of names) {
-    if (!name.endsWith(".json")) continue;
+    if (!name.endsWith(".json") && !name.endsWith(".claim")) continue;
     const path = join(profile, name);
     try {
-      if (statSync(path).mtimeMs < cutoff) unlinkSync(path);
+      const age = Date.now() - statSync(path).mtimeMs;
+      if (age > NOTICE_MAX_AGE_MS) {
+        unlinkSync(path);
+        continue;
+      }
+      // A claimer that died between claiming and delivering: hand the notice back so the
+      // next flush retries it instead of leaving it unowned forever.
+      if (name.endsWith(".claim") && age > CLAIM_STALE_MS) renameSync(path, path.replace(/\.claim$/, ".json"));
     } catch {
       // A read-only store keeps the file; the next flush tries again.
     }
   }
 }
 
-function restore(id: string, source: Source, sessionId: string): Notice[] {
+type Restored = { notice: Notice; claim?: string };
+
+function restore(id: string, source: Source, sessionId: string): Restored[] {
   const profile = source.storageDir;
   if (!profile || !existsSync(profile)) return [];
   sweepOldNotices(profile);
   const start = prefix(profile, id, sessionId);
   return readdirSync(profile)
     .filter((name) => name.startsWith(start) && name.endsWith(".json"))
-    .flatMap((name) => {
+    .flatMap((name): Restored[] => {
       const path = join(profile, name);
+      let notice: Notice | undefined;
       try {
-        const notice = readNotice(path, profile, id, sessionId);
-        if (notice) return [notice];
+        notice = readNotice(path, profile, id, sessionId);
       } catch {
         // Unreadable: handled below, never swallowed silently.
+      }
+      if (notice) {
+        // Rename is atomic, so of two Pi processes only one wins the claim. The loser sees
+        // ENOENT and leaves the delivery to the winner.
+        const claim = path.replace(/\.json$/, ".claim");
+        try {
+          renameSync(path, claim);
+        } catch {
+          return [];
+        }
+        return [{ notice, claim }];
       }
       // Drop it. persist() will not overwrite an existing file, so a corrupt notice would
       // otherwise be a permanent tombstone for this task, and an invalid one is unusable.
@@ -138,9 +162,18 @@ function restore(id: string, source: Source, sessionId: string): Notice[] {
     });
 }
 
-function acknowledge(id: string, source: Source, sessionId: string, ids: string[]): void {
+function acknowledge(id: string, source: Source, sessionId: string, ids: string[], claim?: string): void {
   const profile = source.storageDir;
-  if (!profile || !existsSync(profile)) return;
+  if (!profile) return;
+  if (claim) {
+    try {
+      unlinkSync(claim);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+    }
+    return;
+  }
+  if (!existsSync(profile)) return;
   for (const taskId of ids) {
     try {
       unlinkSync(join(profile, filename({ profile, source: id, sessionId, taskId })));
@@ -162,15 +195,18 @@ function flush(profile: string | undefined, sessionId: string, triggerTurn: bool
   const timerId = timerKey(profile, sessionId);
   if (flushing.has(timerId)) return;
   flushing.add(timerId);
+  // These outlive the try block: the turn retry after it depends on them.
+  let sentAny = false;
+  let triggerSent = false;
   try {
-    const batch: { id: string; source: Source; completion: Completion; ids: string[]; callbacks: (() => void)[] }[] = [];
+    const batch: { id: string; source: Source; completion: Completion; ids: string[]; callbacks: (() => void)[]; claim?: string }[] = [];
     for (const [id, source] of state.sources) {
       if (source.storageDir !== profile || source.sessionId() !== sessionId) continue;
       const covered = new Map<string, (typeof batch)[number]>();
       // Building the batch reaches into every source; one whose runtime was invalidated by a
       // reload used to abort the whole flush before anything was sent.
       let pending: Completion[];
-      let notices: Notice[];
+      let notices: Restored[];
       try {
         pending = source.pending(sessionId);
         notices = restore(id, source, sessionId);
@@ -190,9 +226,20 @@ function flush(profile: string | undefined, sessionId: string, triggerTurn: bool
         batch.push(entry);
         for (const taskId of ids) covered.set(taskId, entry);
       }
-      for (const notice of notices) {
-        if (covered.has(notice.taskId)) continue;
-        const entry = { id, source, completion: { message: notice.message, delivered: () => {} }, ids: [notice.taskId], callbacks: [] };
+      for (const { notice, claim } of notices) {
+        if (covered.has(notice.taskId)) {
+          // The in-memory copy wins this delivery, so the claim must go now: left behind, a
+          // stale claim is handed back after CLAIM_STALE_MS and the task is reported twice.
+          if (claim) {
+            try {
+              unlinkSync(claim);
+            } catch {
+              // Already gone.
+            }
+          }
+          continue;
+        }
+        const entry = { id, source, completion: { message: notice.message, delivered: () => {} }, ids: [notice.taskId], callbacks: [], claim };
         batch.push(entry);
         covered.set(notice.taskId, entry);
       }
@@ -206,24 +253,51 @@ function flush(profile: string | undefined, sessionId: string, triggerTurn: bool
     // swallow another's notices. Inside one source the order still holds, and a failed entry
     // stops the rest of that source so its retry keeps the original sequence.
     const failed = new Set<string>();
+    // The turn rides on the last card. If that card's send throws, no card carries it and the
+    // notice sits until the user happens to type something; retry so it still wakes the model.
     for (let index = 0; index < deliverable.length; index++) {
-      const { id, source, completion, ids, callbacks } = deliverable[index]!;
+      const { id, source, completion, ids, callbacks, claim } = deliverable[index]!;
       if (failed.has(id)) continue;
       // send, acknowledge and the callbacks are one step: an acknowledge that throws used to
       // escape flush and stop every later source, and a callback that throws left the notice on
       // disk after it had already been delivered.
+      const carriesTurn = triggerTurn && index === deliverable.length - 1;
       try {
-        source.send(completion.message, { deliverAs: "steer", triggerTurn: triggerTurn && index === deliverable.length - 1 });
-        acknowledge(id, source, sessionId, ids);
+        source.send(completion.message, { deliverAs: "steer", triggerTurn: carriesTurn });
+        sentAny = true;
+        if (carriesTurn) triggerSent = true;
+        acknowledge(id, source, sessionId, ids, claim);
         for (const delivered of new Set(callbacks)) delivered();
       } catch {
         failed.add(id);
+        if (claim) {
+          try {
+            renameSync(claim, claim.replace(/\.claim$/, ".json"));
+          } catch {
+            // Already acknowledged: the notice is gone, which is what we wanted.
+          }
+        }
         continue;
       }
     }
   } finally {
     flushing.delete(timerId);
   }
+  if (triggerTurn && sentAny && !triggerSent) scheduleFlush(profile, sessionId);
+}
+
+function scheduleFlush(profile: string | undefined, sessionId: string): void {
+  const timerId = timerKey(profile, sessionId);
+  if (state.timers.has(timerId)) return;
+  const timer = setTimeout(() => {
+    try {
+      flush(profile, sessionId, true);
+    } catch (error) {
+      console.error("Could not retry a completion notice:", error);
+    }
+  }, 50);
+  timer.unref?.();
+  state.timers.set(timerId, timer);
 }
 
 export function registerCompletionSource(id: string, source: Source) {
