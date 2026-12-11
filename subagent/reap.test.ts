@@ -49,6 +49,8 @@ function writeJournal(
   return journal;
 }
 
+const privateRoot = mkdtempSync(join(tmpdir(), "pi-subagent-reap-private-"));
+
 describe("reapSubagentOrphans", () => {
   it.each(["owner", "child"])("retains journals when the %s liveness probe is inconclusive", async (kind) => {
     const dir = mkdtempSync(join(tmpdir(), "subagent-uncertain-process-"));
@@ -70,10 +72,10 @@ describe("reapSubagentOrphans", () => {
     const sessionId = `sub_reap_${Date.now()}`;
     const child = spawnSleeper(sessionId);
     const childPid = child.pid!;
-    const journal = writeJournal(sessionId, childPid, 999_999);
+    const journal = writeJournal(sessionId, childPid, 999_999, privateRoot);
     try {
       expect(alive(childPid)).toBe(true);
-      await reapSubagentOrphans();
+      await reapSubagentOrphans(privateRoot);
       await vi.waitFor(() => expect(alive(childPid)).toBe(false), { timeout: 8000 });
       expect(existsSync(journal)).toBe(false);
     } finally {
@@ -86,9 +88,9 @@ describe("reapSubagentOrphans", () => {
     const sessionId = `sub_live_${Date.now()}`;
     const child = spawnSleeper(sessionId);
     const childPid = child.pid!;
-    const journal = writeJournal(sessionId, childPid, process.pid);
+    const journal = writeJournal(sessionId, childPid, process.pid, privateRoot);
     try {
-      await reapSubagentOrphans();
+      await reapSubagentOrphans(privateRoot);
       expect(alive(childPid)).toBe(true);
     } finally {
       killTree(childPid);
@@ -100,9 +102,9 @@ describe("reapSubagentOrphans", () => {
     const sessionId = `sub_missing_${Date.now()}`;
     const child = spawnSleeper(sessionId);
     const childPid = child.pid!;
-    const journal = writeJournal(sessionId, childPid, 999_999, SUBAGENT_ORPHAN_DIR, { sessionId: undefined });
+    const journal = writeJournal(sessionId, childPid, 999_999, privateRoot, { sessionId: undefined });
     try {
-      await reapSubagentOrphans();
+      await reapSubagentOrphans(privateRoot);
       expect(alive(childPid)).toBe(true);
       expect(existsSync(journal)).toBe(true);
     } finally {

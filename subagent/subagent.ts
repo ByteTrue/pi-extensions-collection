@@ -485,7 +485,7 @@ function applyRunConfig(r: RunState, cfg: PiRunConfig) {
 // pi only appends new files there, so the directory mtime is a sound freshness check.
 const sessionDirListings = new Map<string, { mtimeMs: number; files: string[] }>();
 
-function listSessionDir(dir: string): string[] | undefined {
+export function listSessionDir(dir: string): string[] | undefined {
   try {
     const mtimeMs = statSync(dir).mtimeMs;
     const cached = sessionDirListings.get(dir);
@@ -547,7 +547,7 @@ function writeJsonAtomic(path: string, value: unknown): void {
 }
 
 /** Parses a JSON object file; undefined when missing, unreadable, or not an object. */
-function readJsonFile(path: string): JsonObject | undefined {
+export function readJsonFile(path: string): JsonObject | undefined {
   try {
     const parsed: unknown = JSON.parse(readFileSync(path, "utf8"));
     return isObj(parsed) ? parsed : undefined;
@@ -568,7 +568,7 @@ function num(v: unknown): number {
   return typeof v === "number" && Number.isFinite(v) ? v : 0;
 }
 
-function readText(p: string): string {
+export function readText(p: string): string {
   try {
     return readFileSync(p, "utf-8");
   } catch {
@@ -576,7 +576,7 @@ function readText(p: string): string {
   }
 }
 
-function exists(p: string): boolean {
+export function exists(p: string): boolean {
   try {
     return statSync(p).isFile();
   } catch {
