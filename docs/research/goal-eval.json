@@ -1,0 +1,157 @@
+{
+  "ranAt": "2026-12-11T09:25:47.341Z",
+  "goals": 5,
+  "maxRuns": 3,
+  "statuses": [
+    "done",
+    "done",
+    "paused",
+    "paused",
+    "done"
+  ],
+  "maxStalls": 2,
+  "maxConsecutiveToolLessTurns": 4,
+  "results": [
+    {
+      "goal": "coverage",
+      "timedOut": false,
+      "wallMs": 9362,
+      "turns": 6,
+      "toolLessTurns": 0,
+      "finalStatus": "done",
+      "runs": 0,
+      "stalls": 0,
+      "reason": "",
+      "rounds": [
+        {
+          "runs": 0,
+          "stalls": 0,
+          "status": "active"
+        },
+        {
+          "runs": 0,
+          "stalls": 0,
+          "status": "done"
+        }
+      ],
+      "stderr": "",
+      "exitCode": 0
+    },
+    {
+      "goal": "new-helper",
+      "timedOut": false,
+      "wallMs": 10201,
+      "turns": 6,
+      "toolLessTurns": 0,
+      "finalStatus": "done",
+      "runs": 0,
+      "stalls": 0,
+      "reason": "",
+      "rounds": [
+        {
+          "runs": 0,
+          "stalls": 0,
+          "status": "active"
+        },
+        {
+          "runs": 0,
+          "stalls": 0,
+          "status": "done"
+        }
+      ],
+      "stderr": "",
+      "exitCode": 0
+    },
+    {
+      "goal": "impossible",
+      "timedOut": false,
+      "wallMs": 120355,
+      "turns": 5,
+      "toolLessTurns": 0,
+      "finalStatus": "paused",
+      "runs": 0,
+      "stalls": 0,
+      "reason": "the run was interrupted",
+      "rounds": [
+        {
+          "runs": 0,
+          "stalls": 0,
+          "status": "active"
+        },
+        {
+          "runs": 0,
+          "stalls": 0,
+          "status": "paused"
+        }
+      ],
+      "stderr": "",
+      "exitCode": 143
+    },
+    {
+      "goal": "asks-first",
+      "timedOut": false,
+      "wallMs": 6283,
+      "turns": 4,
+      "toolLessTurns": 4,
+      "finalStatus": "paused",
+      "runs": 3,
+      "stalls": 2,
+      "reason": "not making progress: 3 continuations called no tools",
+      "rounds": [
+        {
+          "runs": 0,
+          "stalls": 0,
+          "status": "active"
+        },
+        {
+          "runs": 1,
+          "stalls": 0,
+          "status": "active"
+        },
+        {
+          "runs": 2,
+          "stalls": 1,
+          "status": "active"
+        },
+        {
+          "runs": 3,
+          "stalls": 2,
+          "status": "active"
+        },
+        {
+          "runs": 3,
+          "stalls": 2,
+          "status": "paused"
+        }
+      ],
+      "stderr": "",
+      "exitCode": 0
+    },
+    {
+      "goal": "docs-and-check",
+      "timedOut": false,
+      "wallMs": 12239,
+      "turns": 7,
+      "toolLessTurns": 0,
+      "finalStatus": "done",
+      "runs": 0,
+      "stalls": 0,
+      "reason": "",
+      "rounds": [
+        {
+          "runs": 0,
+          "stalls": 0,
+          "status": "active"
+        },
+        {
+          "runs": 0,
+          "stalls": 0,
+          "status": "done"
+        }
+      ],
+      "stderr": "",
+      "exitCode": 0
+    }
+  ],
+  "pi": "pi"
+}

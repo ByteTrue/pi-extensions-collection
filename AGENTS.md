@@ -10,6 +10,7 @@ pi-extensions-collection: Pi coding-agent extensions installed as one git packag
 - Cross-repo RPC contract test (when modifying `background-terminal` or `subagent` host-facing events/commands): run `npm run test:byspace` (requires the sibling `../byspace` checkout; environment overrides are supported)
 - Load-sensitive suite: subagent's tests spawn child Pi processes and git, so a spawn-heavy test file slows every file running beside it; read `subagent/vitest.config.ts` before adding one
 - Commit bodies name the repo-level checks that were run and their outcome (`npm run test:byspace`), so a reviewer reading only the diff and the log can see them
+- Budget evals (`evals/budget/`) — real Pi runs that measure the four budget constants instead of guessing them: `node evals/budget/run.mjs` writes `docs/research/budget-eval.json`, `node evals/budget/goal.mjs` writes `docs/research/goal-eval.json`. They spawn the local `pi` binary (`PI_BIN` overrides) in a scratch workspace, so they cost tokens and are never part of `npm test`.
 - Pi host API — reading its source, checking its behaviour, writing a `ctx.ui.custom` dialog, or fetching an RPC host's repo (pi-subagents, PASEO, BySpace) at a release ref: see `docs/agents/host-api.md`.
 
 ## Agent skills
