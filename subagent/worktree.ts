@@ -1,6 +1,7 @@
 import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { existsSync, readdirSync, readFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { existsSync, readdirSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { isAbsolute, join } from "node:path";
 import { promisify } from "node:util";
@@ -65,6 +66,9 @@ export async function createWorktree(cwd: string, taskId: string): Promise<Workt
     await pruneWorktrees(cwd);
     throw new Error(`isolation: could not create a worktree for "${cwd}": ${(error as Error).message}`);
   }
+  // The shutdown prune lives in memory; a marker outlives the process so a later sweep can
+  // prune entries whose directory is already gone.
+  rememberWorktreeRepo(cwd);
   return { path, workPath: worktreeWorkPath(path, prefix), branch, baseSha };
 }
 
@@ -86,6 +90,8 @@ export function worktreeWorkPath(worktreePath: string, prefix: string): string {
 export type WorktreeCleanupResult =
   /** The task left nothing, and the worktree is gone. */
   | { kind: "clean" }
+  /** The worktree was already gone, so what it held was never checked. */
+  | { kind: "vanished"; path: string }
   /** The task's work is on `branch`, and the worktree is gone. */
   | { kind: "branch"; branch: string; mergeCommand: string }
   /** The worktree is still on disk at `path`; `error` says why, and `branch` is set when the work was preserved first. */
@@ -102,7 +108,8 @@ export async function cleanupWorktree(
   worktree: WorktreeInfo,
   description: string,
 ): Promise<WorktreeCleanupResult> {
-  if (!existsSync(worktree.path)) return { kind: "clean" };
+  // Gone before settling: nothing was inspected, so this is not "the task left no changes".
+  if (!existsSync(worktree.path)) return { kind: "vanished", path: worktree.path };
   try {
     const status = await git(worktree.path, ["status", "--porcelain"], 10000);
     const currentSha = await git(worktree.path, ["rev-parse", "HEAD"], 5000);
@@ -143,6 +150,8 @@ export function describeWorktreeOutcome(result: WorktreeCleanupResult): string {
   switch (result.kind) {
     case "clean":
       return "Worktree removed; the task left no changes.";
+    case "vanished":
+      return `The worktree was already gone from ${result.path}, so its changes were never inspected; check \`git branch --list 'pi-agent-*'\` before assuming it left none.`;
     case "branch":
       return `Worktree removed. The task's work is on branch \`${result.branch}\`; land it with \`${result.mergeCommand}\`.`;
     case "kept": {
@@ -232,6 +241,47 @@ export function findOrphanedWorktrees(root = tmpdir()): OrphanedWorktree[] {
  */
 export async function sweepOrphanedWorktrees(root = tmpdir()): Promise<OrphanedWorktree[]> {
   const orphaned = findOrphanedWorktrees(root);
-  for (const repo of new Set(orphaned.map((item) => item.repo))) await pruneWorktrees(repo);
+  // A repository whose every worktree directory is gone cannot be found from disk, and its
+  // administrative entries then live forever. Each repository this extension has used leaves one
+  // marker, one file per repository so concurrent processes never overwrite each other.
+  const repos = new Set(orphaned.map((item) => item.repo));
+  let markers: string[] = [];
+  try {
+    markers = readdirSync(root).filter((name) => name.startsWith(REPO_MARKER_PREFIX) && name.endsWith(".json"));
+  } catch {
+    markers = [];
+  }
+  for (const name of markers) {
+    const marker = join(root, name);
+    let repo: string | undefined;
+    try {
+      repo = (JSON.parse(readFileSync(marker, "utf8")) as { repo?: string }).repo;
+    } catch {
+      repo = undefined;
+    }
+    // A marker for a repository that is gone, or a broken one, is just litter.
+    if (!repo || !existsSync(join(repo, ".git"))) {
+      try {
+        unlinkSync(marker);
+      } catch {
+        // Read-only store: it will be retried on the next sweep.
+      }
+      continue;
+    }
+    repos.add(repo);
+  }
+  for (const repo of repos) await pruneWorktrees(repo);
   return orphaned;
+}
+
+const REPO_MARKER_PREFIX = "pi-agent-repo-";
+
+/** Records a repository this extension made a worktree in, so a later process can prune it. */
+export function rememberWorktreeRepo(repo: string, root = tmpdir()): void {
+  const digest = createHash("sha256").update(repo).digest("hex").slice(0, 16);
+  try {
+    writeFileSync(join(root, `${REPO_MARKER_PREFIX}${digest}.json`), JSON.stringify({ repo }), { mode: 0o600 });
+  } catch {
+    // A marker is an optimisation for a later prune, never a reason to fail a launch.
+  }
 }

@@ -142,13 +142,31 @@ describe("reapSubagentOrphans", () => {
       writeFileSync(join(run, "status.json"), JSON.stringify({ state: "failed", limitReason: "interrupted", endedAt: 1 }));
       writeFileSync(
         join(run, "continuation.json"),
-        JSON.stringify({ taskId: "sub_rehydrated01", parentSessionId: "parent-rehydrate", agent: "explore", description: "Interrupted task" }),
+        JSON.stringify({ taskId: "sub_rehydrated01", parentSessionId: "parent-rehydrate", sessionId: "sub_a815ed4698d7", agent: "explore", description: "Interrupted task" }),
       );
       const record = rehydrateInterruptedTask("sub_rehydrated01", "parent-rehydrate", dir);
       expect(record).toBeDefined();
       expect(record!.status).toBe("failed");
       expect(record!.limitReason).toBe("interrupted");
       expect(record!.notifyOnExit).toBe(true);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("refuses to rehydrate a continuation with no child session", () => {
+    // Without the session id there is nothing to continue: the caller would start a new child
+    // under an id that already belongs to a settled task.
+    const dir = mkdtempSync(join(tmpdir(), "subagent-rehydrate-nosession-"));
+    try {
+      const run = join(dir, "run-2147483649-DEAD02");
+      mkdirSync(run);
+      writeFileSync(join(run, "status.json"), JSON.stringify({ state: "failed", limitReason: "interrupted", endedAt: 1 }));
+      writeFileSync(
+        join(run, "continuation.json"),
+        JSON.stringify({ taskId: "sub_rehydrated02", parentSessionId: "parent-rehydrate", agent: "explore" }),
+      );
+      expect(rehydrateInterruptedTask("sub_rehydrated02", "parent-rehydrate", dir)).toBeUndefined();
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

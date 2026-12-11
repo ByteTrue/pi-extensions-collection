@@ -1336,12 +1336,15 @@ export function rehydrateInterruptedTask(
       continue;
     }
     if (sidecar.taskId !== id || sidecar.parentSessionId !== parentSessionId) continue;
+    // A continuation needs the child session to reopen. Without it the caller would launch a new
+    // child under a task id that already exists, which is a different run dressed as this one.
+    if (typeof sidecar.sessionId !== "string" || !sidecar.sessionId.startsWith("sub_")) continue;
     const status = readJsonFile(join(runDir, "status.json"));
     if (!status || status.state !== "failed" || status.limitReason !== "interrupted") return undefined;
     const record: SubagentTaskRecord = {
       id,
       parentSessionId,
-      sessionId: typeof sidecar.sessionId === "string" ? sidecar.sessionId : undefined,
+      sessionId: sidecar.sessionId,
       cwd: typeof sidecar.cwd === "string" ? sidecar.cwd : undefined,
       description: typeof sidecar.description === "string" ? sidecar.description : "Interrupted task",
       agent: typeof sidecar.agent === "string" ? sidecar.agent : undefined,
@@ -2289,7 +2292,6 @@ export function toMessageDetails(
 
 export function toSummaryDetails(
   task: Pick<SubagentTaskRecord, "id" | "status" | "progress"> & { sessionId?: string; cwd?: string },
-  resolveSessionFile: (run: { sessionId: string; cwd: string; agentDir?: string }) => string | undefined = sessionLogPath,
 ): {
   id: string;
   status: SubagentTaskRecord["status"];
@@ -2300,7 +2302,7 @@ export function toSummaryDetails(
   const run = task.progress?.runs[0];
   const sessionId = run?.sessionId || task.sessionId;
   const cwd = run?.cwd || task.cwd;
-  const sessionFile = sessionId && cwd ? resolveSessionFile({ sessionId, cwd, agentDir: run?.agentDir }) : undefined;
+  const sessionFile = sessionId && cwd ? sessionLogPath({ sessionId, cwd, agentDir: run?.agentDir }) : undefined;
   return {
     id: task.id,
     status: task.status,
@@ -2621,6 +2623,9 @@ function continuationRefusal(taskId: string, worktree: TaskWorktree): string | u
   if (result.kind === "branch") {
     return `Cannot continue task ${taskId}: its worktree no longer exists; its work is on branch ${result.branch}. Land the branch, then start a new task.`;
   }
+  if (result.kind === "vanished") {
+    return `Cannot continue task ${taskId}: its worktree at ${result.path} was already gone when it settled, so its changes were never inspected. Check for a pi-agent-* branch, then start a new task.`;
+  }
   const landed = result.branch
     ? ` Its work is on branch ${result.branch}; land the branch, then start a new task.`
     : " Inspect it, then start a new task.";
@@ -2858,7 +2863,7 @@ export default function subagentExtension(pi: {
 
   type CompletionMessage = { content: string; tasks: BackgroundSubagentTask[]; summarized: boolean };
   const summaryDetails = (task: BackgroundSubagentTask) =>
-    toSummaryDetails(task, sessionLogPath);
+    toSummaryDetails(task);
   // A grouped notice keeps the host's "completed" wording (the group has settled); runs that
   // stopped at a budget limit are counted as failed in the header and spelled out per task below.
   const batchHeader = (batch: BackgroundSubagentTask[], suffix: string): string => {

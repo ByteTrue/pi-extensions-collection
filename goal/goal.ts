@@ -39,7 +39,7 @@ import { runningBackgroundWork } from "../shared/completion-delivery.js";
 export const GOAL_ENTRY = "goal";
 /** opencode's objective limit; a runaway paste should not become a system-prompt section. */
 export const MAX_OBJECTIVE_CHARS = 4_000;
-/** Stop after this many automatic continuations; resume starts a fresh budget. */
+/** Stop after this many automatic continuations. A resume counts itself as round 1, so 49 follow. */
 export const MAX_ROUNDS = 50;
 /** Pause after this many consecutive continuations that produced no tool call. */
 export const MAX_STALLS = 3;
@@ -47,7 +47,7 @@ export const MAX_STALLS = 3;
 export const GOAL_SECTION = "goal";
 /** Footer status key. */
 export const STATUS_KEY = "goal";
-/** Stops the loop: declares the objective verifiably true. Active only while a goal runs. */
+/** Stops the loop: declares the objective verifiably true. Offered while a goal exists, paused or active. */
 export const GOAL_DONE_TOOL = "goal_done";
 
 export type GoalStatus = "active" | "paused" | "done";

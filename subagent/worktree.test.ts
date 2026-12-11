@@ -2,7 +2,7 @@ import { describe, it, expect } from "vitest";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import { tmpdir } from "node:os";
-import { cleanupWorktree, createWorktree, describeWorktreeOutcome, findOrphanedWorktrees, pruneWorktrees, sweepOrphanedWorktrees, worktreeWorkPath, type WorktreeCleanupResult, type WorktreeInfo } from "./worktree.js";
+import { cleanupWorktree, createWorktree, describeWorktreeOutcome, findOrphanedWorktrees, pruneWorktrees, rememberWorktreeRepo, sweepOrphanedWorktrees, worktreeWorkPath, type WorktreeCleanupResult, type WorktreeInfo } from "./worktree.js";
 import { gitSync, makeRepo } from "./test-helpers/git-repo.js";
 
 /** Asserts that settling preserved the work on a branch, and narrows the result to that case. */
@@ -88,6 +88,23 @@ describe("cleanupWorktree", () => {
       expect(gitSync(repo, "rev-parse", "HEAD")).toBe(info.baseSha);
     } finally {
       rmSync(info.path, { recursive: true, force: true });
+      rmSync(repo, { recursive: true, force: true });
+    }
+  });
+
+  it("says a worktree was already gone instead of claiming it held no changes", async () => {
+    const repo = makeRepo();
+    const info = await createWorktree(repo, "sub_vanished");
+    try {
+      // Something else removed it - another process, or a user tidying up.
+      rmSync(info.path, { recursive: true, force: true });
+
+      const result = await cleanupWorktree(repo, info, "vanished run");
+
+      expect(result).toEqual({ kind: "vanished", path: info.path });
+      // "Clean" would mean "the task left no changes", which nothing checked here.
+      expect(describeWorktreeOutcome(result)).toContain("never inspected");
+    } finally {
       rmSync(repo, { recursive: true, force: true });
     }
   });
@@ -312,6 +329,29 @@ describe("describeWorktreeOutcome", () => {
 
   it("reports a clean worktree as leaving nothing", () => {
     expect(describeWorktreeOutcome({ kind: "clean" })).toBe("Worktree removed; the task left no changes.");
+  });
+});
+
+describe("repository markers", () => {
+  it("prunes the dead admin entry of a repository whose worktree directory is gone", async () => {
+    // With no directory left there is nothing for findOrphanedWorktrees to find, so the entry
+    // used to survive every sweep. The marker is what remembers the repository.
+    const repo = makeRepo();
+    const root = mkdtempSync(join(tmpdir(), "pi-agent-markers-"));
+    const info = await createWorktree(repo, "sub_pruned");
+    try {
+      rmSync(info.path, { recursive: true, force: true });
+      expect(gitSync(repo, "worktree", "list", "--porcelain")).toContain("sub_pruned");
+      rememberWorktreeRepo(repo, root);
+
+      await sweepOrphanedWorktrees(root);
+
+      expect(gitSync(repo, "worktree", "list", "--porcelain")).not.toContain("sub_pruned");
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+      rmSync(info.path, { recursive: true, force: true });
+      rmSync(repo, { recursive: true, force: true });
+    }
   });
 });
 

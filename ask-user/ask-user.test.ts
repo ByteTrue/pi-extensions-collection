@@ -56,10 +56,13 @@ function ctxWithRecorder(
     editor?: ReplyOrQueue<string | undefined>;
   },
   overrides: Partial<ExtensionContext> = {},
-): { ctx: ExtensionContext; calls: UICall[]; working: boolean[]; dialogs: MountedDialog[] } {
+): { ctx: ExtensionContext; calls: UICall[]; working: boolean[]; dialogs: MountedDialog[]; signals: (AbortSignal | undefined)[] } {
   const calls: UICall[] = [];
   const working: boolean[] = [];
   const dialogs: MountedDialog[] = [];
+  // What each dialog call received as its abort signal: a regression that stops forwarding it
+  // would otherwise pass every ordinary test.
+  const signals: (AbortSignal | undefined)[] = [];
   const selectQueue = Array.isArray(replies.select) ? [...replies.select] : replies.select;
   const inputQueue = Array.isArray(replies.input) ? [...replies.input] : replies.input;
   const editorQueue = Array.isArray(replies.editor) ? [...replies.editor] : replies.editor;
@@ -68,19 +71,23 @@ function ctxWithRecorder(
     mode: "tui",
     hasUI: true,
     ui: {
-      async select(title: string, options: string[]) {
+      async select(title: string, options: string[], options2?: { signal?: AbortSignal }) {
         calls.push({ method: "select", args: [title, options] });
+        signals.push(options2?.signal);
         return shiftReply(selectQueue);
       },
-      async input(title: string, placeholder?: string) {
+      async input(title: string, placeholder?: string, options2?: { signal?: AbortSignal }) {
         calls.push({ method: "input", args: [title, placeholder] });
+        signals.push(options2?.signal);
         return shiftReply(inputQueue);
       },
+      // The host editor has no signal parameter, so there is nothing to forward here.
       async editor(title: string, prefill?: string) {
         calls.push({
           method: "editor",
           args: prefill !== undefined ? [title, prefill] : [title],
         });
+        signals.push(undefined);
         return shiftReply(editorQueue);
       },
       setWorkingVisible(visible: boolean) {
@@ -128,7 +135,7 @@ function ctxWithRecorder(
     },
     ...overrides,
   } as unknown as ExtensionContext;
-  return { ctx, calls, working, dialogs };
+  return { ctx, calls, working, dialogs, signals };
 }
 
 const flushTicks = () => new Promise<void>((resolve) => setImmediate(resolve));
@@ -196,6 +203,28 @@ function answeredText(...pairs: [string, string[]][]): string {
     .join(", ");
   return `User has answered your questions: ${formatted}. You can now continue with the user's answers in mind.`;
 }
+
+describe("abort signal forwarding", () => {
+  it("passes the run's abort signal to every dialog it opens", async () => {
+    const { ctx, signals } = ctxWithRecorder({ select: ["A", "B"] });
+    const controller = new AbortController();
+
+    await askUserExecute(
+      {
+        questions: [
+          { question: "Pick?", options: [{ label: "A" }, { label: "B" }] },
+          { question: "Pick again?", options: [{ label: "A" }, { label: "B" }] },
+        ],
+      },
+      ctx,
+      controller.signal,
+    );
+
+    expect(signals).toHaveLength(2);
+    expect(signals[0]).toBe(controller.signal);
+    expect(signals[1]).toBe(controller.signal);
+  });
+});
 
 describe("registration", () => {
   it("registers ask_user with a plain JSON schema for questions[] (no runtime TypeBox symbols)", () => {

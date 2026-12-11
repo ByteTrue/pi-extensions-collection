@@ -289,7 +289,7 @@ describe("subagent steering", () => {
     const childSessionId = "sub_abcdefabcdef";
     const interruptedId = "sub_1234567890ab";
     const sessionFile = join(agentDir, "sessions", "x", "2026-12-08T00-00-00-000Z_" + childSessionId + ".jsonl");
-    writeFileSync(join(runDir, "status.json"), JSON.stringify({ state: "failed", partial: true, limitReason: "interrupted", pid: 12345, startedAt: "2026-12-08T00:00:00.000Z", endedAt: "2026-12-08T00:30:00.000Z", steps: [{ agent: "explore", status: "failed", sessionFile }] }));
+    writeFileSync(join(runDir, "status.json"), JSON.stringify({ state: "failed", partial: true, limitReason: "interrupted", pid: 999_999_999, startedAt: "2026-12-08T00:00:00.000Z", endedAt: "2026-12-08T00:30:00.000Z", steps: [{ agent: "explore", status: "failed", sessionFile }] }));
     writeFileSync(join(runDir, "continuation.json"), JSON.stringify({ taskId: interruptedId, parentSessionId, agent: "explore", description: "interrupted work", cwd, sessionId: childSessionId, budget: { maxTurns: 3 }, tools: ["read"], startedAt: "2026-12-08T00:00:00.000Z" }));
     mkdirSync(join(agentDir, "subagent-sessions"), { recursive: true });
     writeFileSync(join(agentDir, "subagent-sessions", childSessionId + ".json"), JSON.stringify({ parentSessionId, cwd }));
