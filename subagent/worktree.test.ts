@@ -1,8 +1,8 @@
 import { describe, it, expect } from "vitest";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import { tmpdir } from "node:os";
-import { cleanupWorktree, createWorktree, describeWorktreeOutcome, pruneWorktrees, type WorktreeCleanupResult, type WorktreeInfo } from "./worktree.js";
+import { cleanupWorktree, createWorktree, describeWorktreeOutcome, pruneWorktrees, worktreeWorkPath, type WorktreeCleanupResult, type WorktreeInfo } from "./worktree.js";
 import { gitSync, makeRepo } from "./test-helpers/git-repo.js";
 
 /** Asserts that settling preserved the work on a branch, and narrows the result to that case. */
@@ -50,15 +50,26 @@ describe("createWorktree", () => {
       // Detached at the base commit: the copy is on no branch.
       expect(gitSync(info.path, "rev-parse", "HEAD")).toBe(head);
       expect(gitSync(info.path, "rev-parse", "--abbrev-ref", "HEAD")).toBe("HEAD");
-      // The parent's checkout is untouched and knows about the copy.
+      // The parent's checkout is untouched and knows about the copy, under the copy's own directory name.
       expect(gitSync(repo, "rev-parse", "--abbrev-ref", "HEAD")).toBe("main");
-      // git prints forward slashes on every platform; Node reports backslashes on Windows.
-      const listed = gitSync(repo, "worktree", "list", "--porcelain").replace(/\\/g, "/");
-      expect(listed).toContain(realpathSync(info.path).replace(/\\/g, "/"));
+      expect(gitSync(repo, "worktree", "list", "--porcelain")).toContain(basename(info.path));
     } finally {
       if (info) rmSync(info.path, { recursive: true, force: true });
       rmSync(repo, { recursive: true, force: true });
     }
+  });
+});
+
+describe("worktreeWorkPath", () => {
+  it("maps the repository-relative prefix git reports into the worktree", () => {
+    expect(worktreeWorkPath("/tmp/wt", "")).toBe("/tmp/wt");
+    expect(worktreeWorkPath("/tmp/wt", "packages/api/")).toBe(join("/tmp/wt", "packages", "api"));
+  });
+
+  it("refuses a prefix that leaves the repository", () => {
+    // Such a prefix would start the child in the main checkout, outside the worktree.
+    expect(() => worktreeWorkPath("/tmp/wt", "..")).toThrow(/position of the working directory/);
+    expect(() => worktreeWorkPath("/tmp/wt", "../../repo/")).toThrow(/position of the working directory/);
   });
 });
 

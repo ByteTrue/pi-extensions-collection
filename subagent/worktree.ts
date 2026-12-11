@@ -1,8 +1,8 @@
 import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { existsSync, realpathSync } from "node:fs";
+import { existsSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, relative } from "node:path";
+import { join } from "node:path";
 import { promisify } from "node:util";
 
 const execFileAsync = promisify(execFile);
@@ -50,11 +50,11 @@ export async function createWorktree(cwd: string, taskId: string): Promise<Workt
   } catch {
     throw new Error(`isolation: "${cwd}" has no commits`);
   }
-  // Where the parent's cwd sits inside the repository ("" at the root). Both
-  // sides are resolved because git reports real paths while cwd may arrive
-  // through a symlink.
-  const topLevel = await git(cwd, ["rev-parse", "--show-toplevel"], 5000);
-  const subdir = relative(realpathSync(topLevel), realpathSync(cwd));
+  // Where the parent's cwd sits inside the repository ("" at the root). Git computes this
+  // itself, so the two sides cannot disagree on how the path is spelled: a Windows temp
+  // directory reached through an 8.3 short name made `relative()` on separately resolved
+  // paths walk out of the repository and back into the main checkout.
+  const prefix = await git(cwd, ["rev-parse", "--show-prefix"], 5000);
 
   const branch = `pi-agent-${taskId}`;
   const path = join(tmpdir(), `pi-agent-${taskId}-${randomUUID().slice(0, 8)}`);
@@ -65,7 +65,21 @@ export async function createWorktree(cwd: string, taskId: string): Promise<Workt
     await pruneWorktrees(cwd);
     throw new Error(`isolation: could not create a worktree for "${cwd}": ${(error as Error).message}`);
   }
-  return { path, workPath: subdir ? join(path, subdir) : path, branch, baseSha };
+  return { path, workPath: worktreeWorkPath(path, prefix), branch, baseSha };
+}
+
+/**
+ * Where the child starts inside the worktree: the repository-relative prefix git
+ * reports for the parent's cwd, mapped into the copy.
+ */
+export function worktreeWorkPath(worktreePath: string, prefix: string): string {
+  const subdir = prefix.replace(/\/$/, "");
+  // A prefix that leaves the repository would start the child outside the worktree,
+  // in the main checkout, which is the one thing isolation must never do.
+  if (subdir === ".." || subdir.startsWith("../")) {
+    throw new Error(`isolation: git reported "${prefix}" as the position of the working directory inside its repository`);
+  }
+  return subdir ? join(worktreePath, subdir) : worktreePath;
 }
 
 /** What settling an **Isolated Worktree** left behind. */
