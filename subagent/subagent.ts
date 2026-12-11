@@ -494,22 +494,37 @@ export function sessionLogPath(
   if (!run.cwd) return undefined;
   const agentDir =
     run.agentDir ?? (process.env.PI_CODING_AGENT_DIR?.trim() || join(homedir(), ".pi", "agent"));
-  const safe = `--${resolve(run.cwd)
-    .replace(/^[/\\]/, "")
-    .replace(/[/\\:]/g, "-")}--`;
-  const dir = join(agentDir, "sessions", safe);
-  const files = listSessionDir(dir);
-  if (!files) return undefined;
+  const safe = (path: string) =>
+    `--${resolve(path)
+      .replace(/^[/\\]/, "")
+      .replace(/[/\\:]/g, "-")}--`;
   const suffix = `_${run.sessionId}.jsonl`;
+  // The child writes its session under the cwd its own process reports, which is the
+  // resolved path. A project reached through a symlink (macOS /var -> /private/var, or
+  // /tmp) therefore lists under a directory name this side never computes, so try the
+  // real path too. Lexical first: it is the caller's own spelling.
+  const candidates = [safe(run.cwd)];
+  try {
+    const real = safe(realpathSync(run.cwd));
+    if (!candidates.includes(real)) candidates.push(real);
+  } catch {
+    // A missing or unreadable cwd has no real path; the lexical one is all there is.
+  }
   // Sessions are named `<timestamp>_<sessionId>.jsonl`; when several files share a
   // session id (should not happen — pi ids are unique — but the id may come from the
   // caller on resume), the newest timestamp wins rather than readdir order.
-  let best: string | undefined;
-  for (const file of files) {
-    if (!file.endsWith(suffix)) continue;
-    if (best === undefined || file > best) best = file;
+  for (const name of candidates) {
+    const dir = join(agentDir, "sessions", name);
+    const files = listSessionDir(dir);
+    if (!files) continue;
+    let best: string | undefined;
+    for (const file of files) {
+      if (!file.endsWith(suffix)) continue;
+      if (best === undefined || file > best) best = file;
+    }
+    if (best) return join(dir, best);
   }
-  return best ? join(dir, best) : undefined;
+  return undefined;
 }
 
 // ── Utilities ─────────────────────────────────────────────────────────

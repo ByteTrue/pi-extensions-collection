@@ -1,10 +1,17 @@
 import { describe, it, expect, beforeEach, afterEach } from "vitest";
 import subagentExtension, { subagentManager, type JsonObject } from "./subagent.js";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { tmpdir } from "node:os";
 import { writeFakePiScript } from "./test-helpers/fake-pi.js";
 import { gitSync, makeRepo } from "./test-helpers/git-repo.js";
+
+// macOS resolves /var to /private/var, so a child process reports its own resolved cwd
+// while the test holds the path it created. The worktree is gone by the time we compare,
+// so normalize the temp root by prefix rather than calling realpath on a deleted path.
+const realTmp = realpathSync(tmpdir());
+const normalizeCwd = (path: string) =>
+  path.startsWith(realTmp) ? path : `${realTmp}${path.slice(tmpdir().length)}`;
 
 // Every test runs against an empty temp agent dir so a developer's live config
 // can never leak into assertions.
@@ -122,7 +129,7 @@ describe("subagent isolation: worktree (ADR 0005)", () => {
 
       // The child really ran there, and was told it is an isolated copy.
       const logged = readFileSync(log, "utf-8");
-      expect(JSON.parse(logged.split("\n")[0] ?? "{}").cwd).toBe(details.cwd);
+      expect(normalizeCwd(JSON.parse(logged.split("\n")[0] ?? "{}").cwd)).toBe(normalizeCwd(String(details.cwd)));
       expect(logged).toContain("isolated git worktree");
       // The note names the worktree; the prompt arrives as JSON, so its backslashes are escaped.
       const unescape = (s: string) => s.replace(/\\+/g, "/");
@@ -413,7 +420,7 @@ describe("subagent isolation: continuation (ADR 0005)", () => {
         .split("\n")
         .filter((line) => line.startsWith("{"))
         .map((line) => JSON.parse(line).cwd);
-      expect(cwds).toEqual([worktreePath, resolve(repo)]);
+      expect(cwds.map(normalizeCwd)).toEqual([normalizeCwd(worktreePath), normalizeCwd(resolve(repo))]);
       expect(gitSync(repo, "worktree", "list", "--porcelain")).not.toContain("pi-agent-");
     } finally {
       delete process.env.FAKE_LOG;
