@@ -1026,7 +1026,8 @@ export function registerBackgroundKillTool(pi: ExtensionAPI): void {
   pi.registerTool({
     name: "background_kill",
     label: "Stop Background Task",
-    description: "Stop a running background task by id.",
+    description:
+      "Stop a running background task by id. Pi terminates the process and waits up to five seconds for it to exit, so the call can block briefly; the result reports whether the stop was confirmed, and an unconfirmed stop is an error that leaves the task tracked. A task that already finished is reported as already done rather than stopped. Use it when a build, dev server or watch process is no longer wanted, and leave a task running when you still need its output, because the exit notice carries that output. The id comes from background_run or background_status.",
     promptSnippet: "Stop one background task.",
     parameters: Type.Object({
       id: Type.String({ minLength: 1, description: "Task id from background_run." }),

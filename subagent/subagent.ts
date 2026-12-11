@@ -3339,7 +3339,7 @@ export default function subagentExtension(pi: {
     name: "subagent_stop",
     label: "Stop Subagent",
     description:
-      "Stop a running subagent task by id. A cancellation notice arrives as a new message.",
+      "Stop a running subagent task by id. The child is cancelled and the call returns at once; the cancellation notice arrives later as its own message. A task that has already settled is reported as such rather than stopped. Use it when the task is on the wrong track or no longer needed: a task stopped at a budget limit is a resumable failure, and subagent_steer continues it with a fresh budget. The id comes from the subagent call or subagent_status.",
     promptSnippet: "Stop one subagent task.",
     parameters: {
       type: "object",
