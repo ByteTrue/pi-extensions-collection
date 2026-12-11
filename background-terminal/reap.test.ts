@@ -26,7 +26,7 @@ function alive(pid: number): boolean {
 }
 
 describe("reapOrphans", () => {
-  it.each(["", "exec "])("kills a real orphan process tree with prefix %s and removes its journal and log", async (prefix) => {
+  it.each(["", "exec "])("kills a real orphan process tree with prefix %s, removes its journal and keeps the log", async (prefix) => {
     const task = manager.start(prefix + 'node -e "console.log(process.pid); setInterval(() => {}, 1000)"', process.cwd(), SESSION);
     const journalPath = join(DIR, task.id + ".journal.json");
     try {
@@ -43,7 +43,9 @@ describe("reapOrphans", () => {
       await vi.waitFor(() => expect(alive(pid)).toBe(false), { timeout: 8000 });
       await vi.waitFor(() => expect(alive(childPid)).toBe(false), { timeout: 8000 });
       expect(existsSync(journalPath)).toBe(false);
-      expect(existsSync(task.outputPath)).toBe(false);
+      // The log is the only record of what the command printed, and the notice that reports
+      // the kill points at it; sweepOrphanLogs collects it on its 7-day rule.
+      expect(existsSync(task.outputPath)).toBe(true);
     } finally {
       await manager.clearSession(SESSION);
     }
@@ -93,6 +95,50 @@ describe("reapOrphans", () => {
     }
   });
 
+  it("reports a reaped orphan to the session that started it", async () => {
+    // Without this the parent finishes its turn believing a notice will arrive, and none ever
+    // does: the owner process died, so nothing is left to send it.
+    const id = "bg_0123456789abcdea";
+    const journalPath = join(DIR, `${id}.journal.json`);
+    const outputPath = join(DIR, `${id}.log`);
+    const seen: { id: string; parentSessionId: string; status: string; error?: string }[] = [];
+    try {
+      writeFileSync(outputPath, "line one\n");
+      writeFileSync(
+        join(DIR, `${id}.pid`),
+        "",
+      );
+      writeFileSync(
+        journalPath,
+        JSON.stringify({
+          taskId: id,
+          ownerPid: 999_999,
+          command: "npm test",
+          outputPath,
+          pidPath: join(DIR, `${id}.pid`),
+          startedAt: Date.now() - 60_000,
+          parentSessionId: "reap-orphan-parent",
+          cwd: process.cwd(),
+        }),
+      );
+
+      await reapOrphans((task) => seen.push({ id: task.id, parentSessionId: task.parentSessionId, status: task.status, error: task.error }));
+
+      expect(seen).toEqual([
+        {
+          id,
+          parentSessionId: "reap-orphan-parent",
+          status: "killed",
+          error: expect.stringContaining("exited before the command finished"),
+        },
+      ]);
+      expect(existsSync(journalPath)).toBe(false);
+      expect(existsSync(outputPath)).toBe(true);
+    } finally {
+      for (const path of [journalPath, outputPath, join(DIR, `${id}.pid`)]) rmSync(path, { force: true });
+    }
+  });
+
   it("keeps a fresh journal while the wrapper has not written its PID yet", async () => {
     const id = "bg_0123456789abcdef";
     const journalPath = join(DIR, `${id}.journal.json`);
@@ -117,7 +163,7 @@ describe("reapOrphans", () => {
       writeFileSync(journalPath, JSON.stringify({ ...journal, startedAt: Date.now() - 11_000 }));
       await reapOrphans();
       expect(existsSync(journalPath)).toBe(false);
-      expect(existsSync(outputPath)).toBe(false);
+      expect(existsSync(outputPath)).toBe(true);
     } finally {
       for (const path of [journalPath, outputPath, journal.pidPath]) rmSync(path, { force: true });
     }

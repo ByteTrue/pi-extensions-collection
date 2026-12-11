@@ -456,6 +456,9 @@ interface JournalRecord {
   pidPath: string;
   journalPath: string;
   startedAt: number;
+  /** Session that owns the task. Absent in journals written before this field existed. */
+  parentSessionId?: string;
+  cwd?: string;
 }
 
 function isProcessAlive(pid: number): boolean {
@@ -503,22 +506,23 @@ async function killTaskTree(pid: number): Promise<boolean> {
   }
 }
 
-function cleanupOrphan(record: Pick<JournalRecord, "journalPath" | "pidPath" | "outputPath">): void {
+function cleanupOrphan(record: Pick<JournalRecord, "journalPath" | "pidPath">): void {
+  // The output log stays: it is the only record of what the command printed, and the notice
+  // that reports the kill points at it. `sweepOrphanLogs` collects it on its 7-day rule.
   rmSync(record.journalPath, { force: true });
   rmSync(record.pidPath, { force: true });
-  rmSync(record.outputPath, { force: true });
 }
 
 let reaping: Promise<void> | undefined;
 
-export function reapOrphans(): Promise<void> {
+export function reapOrphans(onOrphan?: (task: BackgroundTask) => void): Promise<void> {
   if (reaping) return reaping;
   ensureOutputDir();
-  reaping = reapOrphanPass().finally(() => { reaping = undefined; });
+  reaping = reapOrphanPass(onOrphan).finally(() => { reaping = undefined; });
   return reaping;
 }
 
-async function reapOrphanPass(): Promise<void> {
+async function reapOrphanPass(onOrphan?: (task: BackgroundTask) => void): Promise<void> {
   let names: string[];
   try {
     names = readdirSync(OUTPUT_DIR);
@@ -543,6 +547,8 @@ async function reapOrphanPass(): Promise<void> {
         pidPath: join(OUTPUT_DIR, `${id}.pid`),
         journalPath,
         startedAt: typeof parsed.startedAt === "number" && Number.isFinite(parsed.startedAt) ? parsed.startedAt : 0,
+        parentSessionId: typeof parsed.parentSessionId === "string" ? parsed.parentSessionId : undefined,
+        cwd: typeof parsed.cwd === "string" ? parsed.cwd : undefined,
       };
 
       let pid = 0;
@@ -554,6 +560,23 @@ async function reapOrphanPass(): Promise<void> {
       const hasPid = Number.isInteger(pid) && pid > 0;
       if (!hasPid && record.startedAt > 0 && Date.now() - record.startedAt < ORPHAN_STARTUP_GRACE_MS) continue;
       if (!hasPid || !isProcessAlive(pid) || await killTaskTree(pid)) {
+        // The tool's contract says the exit arrives as a message. A task whose owner died never
+        // gets to report, so the reaper reports for it to the session that started it.
+        if (onOrphan && record.parentSessionId) {
+          onOrphan({
+            id: record.taskId,
+            command: record.command,
+            cwd: record.cwd ?? "",
+            parentSessionId: record.parentSessionId,
+            status: "killed",
+            exitCode: null,
+            createdAt: new Date(record.startedAt || Date.now()),
+            outputPath: record.outputPath,
+            lineCount: 0,
+            tail: "",
+            error: "the session that started it exited before the command finished",
+          });
+        }
         cleanupOrphan(record);
       }
     } catch {}
@@ -647,6 +670,8 @@ export class BackgroundManager {
           outputPath,
           pidPath,
           startedAt: Date.now(),
+          parentSessionId,
+          cwd,
         }),
         { flag: "wx", mode: 0o600 },
       );
@@ -1268,8 +1293,10 @@ export default function registerBackgroundTerminal(pi: ExtensionAPI): void {
   });
 
   pi.on("session_start", async (_event, ctx) => {
-    // Recover crashed owners before new work, without blocking timers or the UI.
-    await reapOrphans();
+    // Recover crashed owners before new work, without blocking timers or the UI. A recovered
+    // orphan is reported to the session that started it; without that the parent never learns
+    // its command died.
+    await reapOrphans((task) => enqueueExit(task));
     sweepOrphanLogs();
     const sessionId = ctx.sessionManager.getSessionId();
     agentBusy = false;
