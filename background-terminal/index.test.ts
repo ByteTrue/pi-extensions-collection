@@ -16,7 +16,7 @@ vi.mock("node:fs", async (importOriginal) => {
   };
 });
 import * as fs from "node:fs";
-import registerBackgroundTerminal, { manager, sweepOrphanLogs } from "./background-terminal.js";
+import registerBackgroundTerminal, { MANAGER_TASKS_KEY, manager, sweepOrphanLogs } from "./background-terminal.js";
 
 const agentDir = mkdtempSync(join(tmpdir(), "background-notices-"));
 beforeAll(() => vi.stubEnv("PI_CODING_AGENT_DIR", agentDir));
@@ -644,5 +644,20 @@ describe("background-terminal extension", () => {
     expect(content).toContain("</shell>");
 
     await manager.clearSession(sessionId);
+  });
+});
+
+describe("reload safety", () => {
+  it("pins the task map, not the manager instance, so a reload picks up new methods", async () => {
+    // /reload re-evaluates the module. If the instance were pinned, the old prototype would
+    // keep serving calls after an upgrade-reload — the failure subagent.ts documents.
+    const globals = globalThis as unknown as Record<symbol, unknown>;
+    expect(globals[MANAGER_TASKS_KEY]).toBeInstanceOf(Map);
+    const first = manager;
+    vi.resetModules();
+    const reloaded = await import("./background-terminal.js");
+    expect(reloaded.manager).not.toBe(first);
+    expect(globals[MANAGER_TASKS_KEY]).toBeInstanceOf(Map);
+    expect(reloaded.manager).not.toBe(globals[MANAGER_TASKS_KEY]);
   });
 });

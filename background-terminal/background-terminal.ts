@@ -561,9 +561,17 @@ async function reapOrphanPass(): Promise<void> {
 }
 
 export class BackgroundManager {
-  private readonly tasks = new Map<string, InternalTask>();
+  private readonly tasks: Map<string, InternalTask>;
   private onExit?: (task: BackgroundTask) => void;
   private onChange?: () => void;
+
+  /** `tasks` is the caller's map: /reload re-evaluates this module, so the task data is
+   * pinned to a process global while the manager itself is built fresh each load. Pinning
+   * the instance instead left an old prototype alive after an upgrade-reload, which is the
+   * failure subagent documents at its own pin (`subagent/subagent.ts`). */
+  constructor(tasks: Map<string, InternalTask> = new Map()) {
+    this.tasks = tasks;
+  }
 
   /** Registers callbacks for completion notifications and task-count changes. */
   init(onExit: (task: BackgroundTask) => void, onChange?: () => void): void {
@@ -822,9 +830,9 @@ export class BackgroundManager {
   }
 }
 
-const MANAGER_KEY = Symbol.for("@bytetrue/pi-background-terminal.manager.v2");
-const globalStore = globalThis as unknown as Record<symbol, BackgroundManager | undefined>;
-export const manager = (globalStore[MANAGER_KEY] ??= new BackgroundManager());
+export const MANAGER_TASKS_KEY = Symbol.for("@bytetrue/pi-background-terminal.tasks");
+const globalStore = globalThis as unknown as Record<symbol, Map<string, InternalTask> | undefined>;
+export const manager = new BackgroundManager((globalStore[MANAGER_TASKS_KEY] ??= new Map()));
 
 registerBackgroundWorkProvider("background-terminal", (sessionId) =>
   manager

@@ -266,7 +266,10 @@ describe("BackgroundManager", () => {
     const second = await import("./background-terminal.js");
 
     expect(second.BackgroundManager).not.toBe(first.BackgroundManager); // proves a real re-evaluation
-    expect(second.manager).toBe(first.manager); // ...yet the same manager, so tasks stay reachable
+    // A fresh manager over the same pinned task map: the tasks stay reachable, and the new
+    // instance's methods come from the code just loaded. Pinning the instance instead kept an
+    // old prototype serving calls after an upgrade-reload.
+    expect(second.manager).not.toBe(first.manager);
     expect(second.manager.get(task.id, SESSION_A)?.status).toBe("running");
 
     await second.manager.clearSession(SESSION_A);
