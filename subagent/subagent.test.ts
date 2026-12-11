@@ -230,6 +230,22 @@ describe("subagent unit tests", () => {
     expect(unchangedCfg.tools).toEqual(["read", "grep"]);
   });
 
+  it("inherits the parent's thinking level only with the parent's model", () => {
+    const inherited = resolveRunCfg({}, {}, "high", "anthropic/some-model", false);
+    expect(inherited.model).toBe("anthropic/some-model:high");
+    expect(inherited.thinking).toBe("high");
+
+    // A role that names its own model is a different model: the parent's level was tuned
+    // for a different one, so it is not carried across. The child uses its own default.
+    const overridden = resolveRunCfg({}, { model: "deepseek/deepseek-flash" }, "high", "anthropic/some-model", false);
+    expect(overridden.model).toBe("deepseek/deepseek-flash");
+    expect(overridden.thinking).toBeUndefined();
+
+    // A role may still ask for a level explicitly, on its own model.
+    const explicit = resolveRunCfg({}, { model: "deepseek/deepseek-flash", thinking: "low" }, "high", "anthropic/some-model", false);
+    expect(explicit.model).toBe("deepseek/deepseek-flash:low");
+  });
+
   it("evaluates isCodemodeActive accurately across dynamic and static conditions", () => {
     // 1. Dynamic active tools takes precedence: true when active includes codemode
     expect(isCodemodeActive({

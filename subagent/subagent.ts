@@ -962,10 +962,12 @@ export function resolveRunCfg(
   const agentSuffixThinking = normalize(agentModel?.match(suffixRe)?.[1]);
 
   const baseModel = rawModel?.replace(suffixRe, "");
+  // The parent's thinking level is a per-model setting: carrying it onto a model the role
+  // chose forces a level tuned for a different one. Inherit it only with the model.
   const thinking =
     normalize(agentCfg.thinking) ??
     agentSuffixThinking ??
-    normalize(inheritedThinking);
+    (agentModel ? undefined : normalize(inheritedThinking));
 
   const rawTools = item.tools ?? agentCfg.tools;
   const tools =
