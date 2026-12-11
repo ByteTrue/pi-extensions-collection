@@ -122,7 +122,10 @@ describe("reapOrphans", () => {
         }),
       );
 
-      await reapOrphans((task) => seen.push({ id: task.id, parentSessionId: task.parentSessionId, status: task.status, error: task.error }));
+      await reapOrphans((task) => {
+        seen.push({ id: task.id, parentSessionId: task.parentSessionId, status: task.status, error: task.error });
+        return true;
+      });
 
       expect(seen).toEqual([
         {
@@ -136,6 +139,34 @@ describe("reapOrphans", () => {
       expect(existsSync(outputPath)).toBe(true);
     } finally {
       for (const path of [journalPath, outputPath, join(DIR, `${id}.pid`)]) rmSync(path, { force: true });
+    }
+  });
+
+  it("keeps the journal when the notice could not be written", async () => {
+    // Dropping the journal without a durable notice loses the report for good: nothing else
+    // knows that task existed.
+    const id = "bg_0123456789abcdff";
+    const journalPath = join(DIR, `${id}.journal.json`);
+    try {
+      writeFileSync(join(DIR, `${id}.pid`), "");
+      writeFileSync(
+        journalPath,
+        JSON.stringify({
+          taskId: id,
+          ownerPid: 999_999,
+          command: "npm test",
+          outputPath: join(DIR, `${id}.log`),
+          pidPath: join(DIR, `${id}.pid`),
+          startedAt: Date.now() - 60_000,
+          parentSessionId: "reap-orphan-parent",
+        }),
+      );
+
+      await reapOrphans(() => false);
+
+      expect(existsSync(journalPath)).toBe(true);
+    } finally {
+      for (const path of [journalPath, join(DIR, `${id}.pid`), join(DIR, `${id}.log`)]) rmSync(path, { force: true });
     }
   });
 

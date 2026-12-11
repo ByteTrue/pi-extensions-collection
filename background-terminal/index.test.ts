@@ -654,10 +654,12 @@ describe("reload safety", () => {
     const globals = globalThis as unknown as Record<symbol, unknown>;
     expect(globals[MANAGER_TASKS_KEY]).toBeInstanceOf(Map);
     const first = manager;
+    const pinned = globals[MANAGER_TASKS_KEY];
     vi.resetModules();
     const reloaded = await import("./background-terminal.js");
     expect(reloaded.manager).not.toBe(first);
+    // The pin is the task map and it is the same map across the reload; the manager is new.
+    expect(globals[MANAGER_TASKS_KEY]).toBe(pinned);
     expect(globals[MANAGER_TASKS_KEY]).toBeInstanceOf(Map);
-    expect(reloaded.manager).not.toBe(globals[MANAGER_TASKS_KEY]);
   });
 });

@@ -7,7 +7,7 @@ import subagentExtension, { runSubagentCommand, subagentManager, SUBAGENT_ORPHAN
 type CommandContext = Parameters<typeof runSubagentCommand>[0];
 
 // Durable completion notices are written under `<agentDir>/completion-notices`, so without
-// this the suite deposits one fixture per run into the real ~/.pi/agent — 91 of them had
+// this the suite deposits one fixture per run into the real ~/.pi/agent — 90 of them had
 // accumulated before anyone noticed. Stubbing the agent dir before any registration keeps
 // the fake child's transcript under the same root, so both sides still agree.
 const agentDir = mkdtempSync(join(tmpdir(), "subagent-steer-agent-"));

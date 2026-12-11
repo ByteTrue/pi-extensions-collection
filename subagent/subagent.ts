@@ -3443,10 +3443,10 @@ export default function subagentExtension(pi: {
     if (!agentBusy) delivery.schedule();
     await reapSubagentOrphans();
     // /reload and a crash both empty the in-memory repo set, so the shutdown prune never ran for
-    // whatever was left. Report what is kept: deleting it could destroy another Pi's work.
-    const { removed, kept } = await sweepOrphanedWorktrees();
-    for (const item of removed) console.warn(`Removed an orphaned worktree: ${item.path}`);
-    for (const item of kept) console.warn(`Kept an orphaned worktree (its repository still lists it): ${item.path}`);
+    // whatever was left. These are reported, never removed: ADR 0005 keeps them for inspection.
+    for (const item of await sweepOrphanedWorktrees()) {
+      console.warn(`Worktree left behind by an earlier run (its work is on a pi-agent-* branch): ${item.path}`);
+    }
   });
 
   pi.on?.("session_switch", (_event, ctx) => {

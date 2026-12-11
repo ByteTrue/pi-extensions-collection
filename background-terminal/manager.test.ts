@@ -278,7 +278,7 @@ describe("BackgroundManager", () => {
   it("replaces a stale instance that an older copy of this module left on the global", async () => {
     // What happens with an outdated npm cache: the older copy evaluates first and pins an
     // instance without the newer methods; this module must not crash on manager.listAll().
-    const KEY = Symbol.for("@bytetrue/pi-background-terminal.manager");
+    const KEY = Symbol.for("@bytetrue/pi-background-terminal.manager.v2");
     const stale = { listSession: () => [] } as unknown as BackgroundManager;
     (globalThis as unknown as Record<symbol, unknown>)[KEY] = stale;
     try {
@@ -288,6 +288,23 @@ describe("BackgroundManager", () => {
       expect(typeof mod.manager.listAll).toBe("function");
     } finally {
       (globalThis as unknown as Record<symbol, unknown>)[KEY] = undefined;
+    }
+  });
+
+  it("keeps the tasks an older build pinned, so the first reload after an upgrade does not orphan them", async () => {
+    const legacyKey = Symbol.for("@bytetrue/pi-background-terminal.manager.v2");
+    const tasksKey = Symbol.for("@bytetrue/pi-background-terminal.tasks");
+    const globals = globalThis as unknown as Record<symbol, unknown>;
+    const legacyTask = { id: "bg_00000000000000aa", parentSessionId: SESSION_A, status: "running" };
+    globals[legacyKey] = { tasks: new Map([[legacyTask.id, legacyTask]]) };
+    globals[tasksKey] = undefined;
+    try {
+      vi.resetModules();
+      const mod = await import("./background-terminal.js");
+      expect(mod.manager.listAll().map((task) => task.id)).toContain(legacyTask.id);
+    } finally {
+      globals[legacyKey] = undefined;
+      globals[tasksKey] = undefined;
     }
   });
 

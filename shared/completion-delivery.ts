@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 
 type Message = { customType: string; content: string; display: boolean; details?: unknown };
@@ -89,9 +89,33 @@ function persist(id: string, source: Source, sessionId: string, completion: Comp
   renameSync(tmp, path);
 }
 
+/** A notice nobody will collect: its session never opened again. This is the only sweep the
+ * store has, and it runs where the directory is already being read. */
+const NOTICE_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000;
+
+function sweepOldNotices(profile: string): void {
+  const cutoff = Date.now() - NOTICE_MAX_AGE_MS;
+  let names: string[];
+  try {
+    names = readdirSync(profile);
+  } catch {
+    return;
+  }
+  for (const name of names) {
+    if (!name.endsWith(".json")) continue;
+    const path = join(profile, name);
+    try {
+      if (statSync(path).mtimeMs < cutoff) unlinkSync(path);
+    } catch {
+      // A read-only store keeps the file; the next flush tries again.
+    }
+  }
+}
+
 function restore(id: string, source: Source, sessionId: string): Notice[] {
   const profile = source.storageDir;
   if (!profile || !existsSync(profile)) return [];
+  sweepOldNotices(profile);
   const start = prefix(profile, id, sessionId);
   return readdirSync(profile)
     .filter((name) => name.startsWith(start) && name.endsWith(".json"))
@@ -143,7 +167,17 @@ function flush(profile: string | undefined, sessionId: string, triggerTurn: bool
     for (const [id, source] of state.sources) {
       if (source.storageDir !== profile || source.sessionId() !== sessionId) continue;
       const covered = new Map<string, (typeof batch)[number]>();
-      for (const completion of source.pending(sessionId)) {
+      // Building the batch reaches into every source; one whose runtime was invalidated by a
+      // reload used to abort the whole flush before anything was sent.
+      let pending: Completion[];
+      let notices: Notice[];
+      try {
+        pending = source.pending(sessionId);
+        notices = restore(id, source, sessionId);
+      } catch {
+        continue;
+      }
+      for (const completion of pending) {
         const ids = [...new Set(completion.ids ?? [])];
         const previous = ids.map((taskId) => covered.get(taskId));
         if (previous.some(Boolean)) {
@@ -156,7 +190,7 @@ function flush(profile: string | undefined, sessionId: string, triggerTurn: bool
         batch.push(entry);
         for (const taskId of ids) covered.set(taskId, entry);
       }
-      for (const notice of restore(id, source, sessionId)) {
+      for (const notice of notices) {
         if (covered.has(notice.taskId)) continue;
         const entry = { id, source, completion: { message: notice.message, delivered: () => {} }, ids: [notice.taskId], callbacks: [] };
         batch.push(entry);
@@ -175,14 +209,17 @@ function flush(profile: string | undefined, sessionId: string, triggerTurn: bool
     for (let index = 0; index < deliverable.length; index++) {
       const { id, source, completion, ids, callbacks } = deliverable[index]!;
       if (failed.has(id)) continue;
+      // send, acknowledge and the callbacks are one step: an acknowledge that throws used to
+      // escape flush and stop every later source, and a callback that throws left the notice on
+      // disk after it had already been delivered.
       try {
         source.send(completion.message, { deliverAs: "steer", triggerTurn: triggerTurn && index === deliverable.length - 1 });
+        acknowledge(id, source, sessionId, ids);
+        for (const delivered of new Set(callbacks)) delivered();
       } catch {
         failed.add(id);
         continue;
       }
-      acknowledge(id, source, sessionId, ids);
-      for (const delivered of new Set(callbacks)) delivered();
     }
   } finally {
     flushing.delete(timerId);

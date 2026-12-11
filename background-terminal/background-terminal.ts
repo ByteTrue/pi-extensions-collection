@@ -515,14 +515,14 @@ function cleanupOrphan(record: Pick<JournalRecord, "journalPath" | "pidPath">): 
 
 let reaping: Promise<void> | undefined;
 
-export function reapOrphans(onOrphan?: (task: BackgroundTask) => void): Promise<void> {
+export function reapOrphans(onOrphan?: (task: BackgroundTask) => boolean): Promise<void> {
   if (reaping) return reaping;
   ensureOutputDir();
   reaping = reapOrphanPass(onOrphan).finally(() => { reaping = undefined; });
   return reaping;
 }
 
-async function reapOrphanPass(onOrphan?: (task: BackgroundTask) => void): Promise<void> {
+async function reapOrphanPass(onOrphan?: (task: BackgroundTask) => boolean): Promise<void> {
   let names: string[];
   try {
     names = readdirSync(OUTPUT_DIR);
@@ -562,8 +562,10 @@ async function reapOrphanPass(onOrphan?: (task: BackgroundTask) => void): Promis
       if (!hasPid || !isProcessAlive(pid) || await killTaskTree(pid)) {
         // The tool's contract says the exit arrives as a message. A task whose owner died never
         // gets to report, so the reaper reports for it to the session that started it.
+        let reported = true;
         if (onOrphan && record.parentSessionId) {
-          onOrphan({
+          try {
+            reported = onOrphan({
             id: record.taskId,
             command: record.command,
             cwd: record.cwd ?? "",
@@ -575,9 +577,13 @@ async function reapOrphanPass(onOrphan?: (task: BackgroundTask) => void): Promis
             lineCount: 0,
             tail: "",
             error: "the session that started it exited before the command finished",
-          });
+            });
+          } catch {
+            reported = false;
+          }
         }
-        cleanupOrphan(record);
+        // A journal dropped without a durable notice cannot be reported later, so keep it.
+        if (reported) cleanupOrphan(record);
       }
     } catch {}
   }
@@ -856,8 +862,15 @@ export class BackgroundManager {
 }
 
 export const MANAGER_TASKS_KEY = Symbol.for("@bytetrue/pi-background-terminal.tasks");
+/** The key older builds used for the manager *instance*. Read once so the first reload after an
+ * upgrade keeps the tasks that build had pinned, instead of orphaning them. */
+const LEGACY_MANAGER_KEY = Symbol.for("@bytetrue/pi-background-terminal.manager.v2");
 const globalStore = globalThis as unknown as Record<symbol, Map<string, InternalTask> | undefined>;
-export const manager = new BackgroundManager((globalStore[MANAGER_TASKS_KEY] ??= new Map()));
+const legacyTasks = (): Map<string, InternalTask> | undefined => {
+  const legacy = (globalThis as unknown as Record<symbol, { tasks?: unknown } | undefined>)[LEGACY_MANAGER_KEY];
+  return legacy?.tasks instanceof Map ? (legacy.tasks as Map<string, InternalTask>) : undefined;
+};
+export const manager = new BackgroundManager((globalStore[MANAGER_TASKS_KEY] ??= legacyTasks() ?? new Map()));
 
 registerBackgroundWorkProvider("background-terminal", (sessionId) =>
   manager
@@ -1215,8 +1228,10 @@ export default function registerBackgroundTerminal(pi: ExtensionAPI): void {
       const completion = completionEntries([task])[0]!;
       completion.message.details = summaryDetails(task);
       delivery.persist(task.parentSessionId, completion);
+      return true;
     } catch (error) {
       console.warn(`Could not persist background completion ${task.id}: ${error}`);
+      return false;
     }
   };
 
@@ -1292,11 +1307,16 @@ export default function registerBackgroundTerminal(pi: ExtensionAPI): void {
     flushPendingExits();
   });
 
+  let recoveredOrphans = false;
   pi.on("session_start", async (_event, ctx) => {
     // Recover crashed owners before new work, without blocking timers or the UI. A recovered
     // orphan is reported to the session that started it; without that the parent never learns
-    // its command died.
-    await reapOrphans((task) => enqueueExit(task));
+    // its command died. Once per process: the disk state it reads does not change under /reload
+    // or /new, and a scan costs up to 5s per repository.
+    if (!recoveredOrphans) {
+      await reapOrphans((task) => enqueueExit(task));
+      recoveredOrphans = true;
+    }
     sweepOrphanLogs();
     const sessionId = ctx.sessionManager.getSessionId();
     agentBusy = false;

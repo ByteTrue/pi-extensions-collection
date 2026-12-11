@@ -187,5 +187,9 @@ describe("unreadable and failing notices", () => {
     broken.delivery.flush();
     expect(healthy.send).toHaveBeenCalledTimes(1);
     expect(healthy.send.mock.calls[0]![0].content).toBe("task-c");
+    // The last entry that is actually delivered carries the turn request; recording it is what
+    // keeps a skipped entry from silently dropping the one thing that wakes the model.
+    expect(healthy.send.mock.calls[0]![1]).toEqual({ deliverAs: "steer", triggerTurn: true });
+    expect(broken.send).not.toHaveBeenCalledWith(expect.anything(), expect.objectContaining({ triggerTurn: true }));
   });
 });
