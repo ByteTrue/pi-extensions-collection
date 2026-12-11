@@ -150,3 +150,42 @@ describe("durable shared completion delivery", () => {
     expect(recordFiles(storageDir)).toHaveLength(0);
   });
 });
+
+describe("unreadable and failing notices", () => {
+  it("rewrites a notice whose stored file is corrupt instead of trusting it", () => {
+    const storageDir = directory();
+    const shell = source(storageDir);
+    const item = completion("task-a");
+    shell.delivery.persist("parent", item);
+    const [path] = recordFiles(storageDir);
+    fs.writeFileSync(path!, "{ this is not json");
+    // A corrupt leftover must not become a permanent tombstone for this task.
+    shell.delivery.persist("parent", item);
+    expect(JSON.parse(fs.readFileSync(path!, "utf8")).taskId).toBe("task-a");
+  });
+
+  it("drops an unreadable notice file during restore so the task can be written again", () => {
+    const storageDir = directory();
+    const shell = source(storageDir);
+    shell.delivery.persist("parent", completion("task-b"));
+    const [path] = recordFiles(storageDir);
+    fs.writeFileSync(path!, "not json at all");
+    shell.delivery.flush();
+    expect(shell.send).not.toHaveBeenCalled();
+    expect(recordFiles(storageDir)).toEqual([]);
+  });
+
+  it("delivers one source's notice when another source throws", () => {
+    const storageDir = directory();
+    const broken = source(storageDir, "parent", "shell", vi.fn(() => {
+      throw new Error("stale runtime");
+    }));
+    const healthy = source(storageDir, "parent", "tasks", vi.fn());
+    healthy.add("task-c");
+    // The broken source is registered first, so a batch-level abort would swallow task-c.
+    broken.add("task-d");
+    broken.delivery.flush();
+    expect(healthy.send).toHaveBeenCalledTimes(1);
+    expect(healthy.send.mock.calls[0]![0].content).toBe("task-c");
+  });
+});

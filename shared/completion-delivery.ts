@@ -75,7 +75,15 @@ function persist(id: string, source: Source, sessionId: string, completion: Comp
   const notice: Notice = { version: 1, profile, source: id, sessionId, taskId, message: { customType, content, display, details } };
   mkdirSync(profile, { recursive: true, mode: 0o700 });
   const path = join(profile, filename(notice));
-  if (existsSync(path)) return;
+  // A leftover that cannot be read is not a record of this task: it would block the notice
+  // forever, because this function never overwrites. Replace it instead of trusting it.
+  if (existsSync(path)) {
+    try {
+      if (readNotice(path, profile, id, sessionId)) return;
+    } catch {
+      // Unreadable: fall through and rewrite it.
+    }
+  }
   const tmp = join(profile, "." + randomUUID() + ".tmp");
   writeFileSync(tmp, JSON.stringify(notice), { mode: 0o600 });
   renameSync(tmp, path);
@@ -88,12 +96,21 @@ function restore(id: string, source: Source, sessionId: string): Notice[] {
   return readdirSync(profile)
     .filter((name) => name.startsWith(start) && name.endsWith(".json"))
     .flatMap((name) => {
+      const path = join(profile, name);
       try {
-        const notice = readNotice(join(profile, name), profile, id, sessionId);
-        return notice ? [notice] : [];
+        const notice = readNotice(path, profile, id, sessionId);
+        if (notice) return [notice];
       } catch {
-        return [];
+        // Unreadable: handled below, never swallowed silently.
       }
+      // Drop it. persist() will not overwrite an existing file, so a corrupt notice would
+      // otherwise be a permanent tombstone for this task, and an invalid one is unusable.
+      try {
+        unlinkSync(path);
+      } catch {
+        // Best effort: a read-only store keeps the file and the next flush tries again.
+      }
+      return [];
     });
 }
 
@@ -146,13 +163,23 @@ function flush(profile: string | undefined, sessionId: string, triggerTurn: bool
         covered.set(notice.taskId, entry);
       }
     }
-    for (let index = 0; index < batch.length; index++) {
-      const { id, source, completion, ids, callbacks } = batch[index]!;
-      if (!current(id, source) || source.sessionId() !== sessionId) return;
+    // Resolve which entries will actually be sent before deciding which one carries the
+    // turn: a stale source is dropped from the batch, not allowed to abort it.
+    const deliverable = batch.filter(
+      (entry) => current(entry.id, entry.source) && entry.source.sessionId() === sessionId,
+    );
+    // Isolate failures per source, not per batch: one extension whose send throws must not
+    // swallow another's notices. Inside one source the order still holds, and a failed entry
+    // stops the rest of that source so its retry keeps the original sequence.
+    const failed = new Set<string>();
+    for (let index = 0; index < deliverable.length; index++) {
+      const { id, source, completion, ids, callbacks } = deliverable[index]!;
+      if (failed.has(id)) continue;
       try {
-        source.send(completion.message, { deliverAs: "steer", triggerTurn: triggerTurn && index === batch.length - 1 });
+        source.send(completion.message, { deliverAs: "steer", triggerTurn: triggerTurn && index === deliverable.length - 1 });
       } catch {
-        return;
+        failed.add(id);
+        continue;
       }
       acknowledge(id, source, sessionId, ids);
       for (const delivered of new Set(callbacks)) delivered();
