@@ -37,6 +37,11 @@ there, so any package an extension imports resolves normally. Updating is
 `pi update git:github.com/ByteTrue/pi-extensions-collection`: Pi fetches, resets
 the checkout, and reinstalls dependencies.
 
+The root `package.json` declares an `allowScripts` policy, because npm
+blocks install scripts it has no decision about. It covers the two entries the local
+embedding model brings in, and a project policy replaces a machine's `~/.npmrc`
+`allow-scripts` list rather than merging with it.
+
 `pi config` turns individual extensions off. The setting is a filter on the package
 entry in `~/.pi/agent/settings.json`, for example
 `-subagent/subagent.ts`; nothing is deleted.

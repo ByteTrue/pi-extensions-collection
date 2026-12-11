@@ -1,6 +1,14 @@
 # Coding Standards
 
-Read during `/code-review`. Mechanical rules (manifest sync, host-coupled identifiers, glossary avoid terms in paths, TypeScript types) are enforced by `npm test`.
+Read during `/code-review`. Mechanical rules (manifest sync, install scripts decided in `allowScripts`, host-coupled identifiers, glossary avoid terms in paths, TypeScript types) are enforced by `npm test`.
+
+## Dependency install scripts
+
+npm runs only the install scripts the root `package.json#allowScripts` policy decides on; every other one is blocked, and the only report is a warning printed after the install finished. A dependency that grows a postinstall therefore lands that warning on every user's `pi update`, after the fact. `scripts/check-allow-scripts.mjs` fails first, in CI and in `npm test`, naming the package to decide on.
+
+A `false` entry is a decision too: it records a script reviewed and refused. Only production dependencies count — the extension install is prod-only, and a script carried by a dev- or optional-only package (`fsevents`, reached through vitest's chokidar) runs nowhere on a user's machine.
+
+The policy **replaces** a machine's `~/.npmrc` allowlist instead of merging with it: the root `package.json` layer wins outright for the whole install, so an entry that machine allows but this list omits stops running.
 
 ## Host-agnostic surfaces
 
