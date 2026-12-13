@@ -1,6 +1,6 @@
 # AGENTS.md
 
-pi-extensions-collection: Pi coding-agent extensions installed as one git package. Each extension is an npm workspace (`ask-user`, `auto-compact`, `background-terminal`, `bash-timeout`, `compacted-history`, `goal`, `subagent`) with shared code in `shared/`. No build step, no npm publishing.
+pi-extensions-collection: Pi coding-agent extensions installed as one git package. Each extension is an npm workspace (`ask-user`, `background-terminal`, `bash-timeout`, `compacted-history`, `goal`, `subagent`) with shared code in `shared/`. No build step, no npm publishing.
 
 ## Commands
 

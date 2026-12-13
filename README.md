@@ -52,7 +52,6 @@ entry in `~/.pi/agent/settings.json`, for example
 | --- | --- |
 | [`background-terminal`](./background-terminal/) | `background_run` / `background_status` / `background_kill` tools plus the `/background` menu: pure-background execution whose exit wakes the agent with a `<shell>` notice; no lifetime by default, killed at session exit. Built-in `bash`/`powershell` stay untouched |
 | [`bash-timeout`](./bash-timeout/) | Optional 120s default timeout for the built-in `bash`/`powershell` tools; explicit `timeout: 0` disables it and larger values are honored, and a `before_agent_start` section tells the model the default exists (two event hooks; registers no tools) |
-| [`auto-compact`](./auto-compact/) | Large-window models compact at 400k tokens; registers no tools and no commands |
 | [`compacted-history`](./compacted-history/) | `search_compacted_history`: keyword search over the original text compaction replaced. `/compacted-history-setup` downloads a local model; until then there is no semantic group |
 | [`ask-user`](./ask-user/) | `ask_user` tool: single- or multi-select decision questions (required options), with an in-place multiselect checklist and back-navigation |
 | [`goal`](./goal/) | `/goal`: one durable objective per session, continued automatically at Pi's settle boundary until `goal_done` with evidence; untrusted-objective wrapper, 50-round and 3-stall guards, background-work wait, restart pause |
