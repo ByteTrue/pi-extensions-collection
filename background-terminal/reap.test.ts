@@ -187,19 +187,23 @@ describe("reapOrphans", () => {
   });
 
   it("survives a log it cannot stat, and one it cannot delete", () => {
-    // Both are races with another process or a hostile fixture: a dangling symlink makes statSync
-    // throw, a non-empty directory makes rmSync throw. Neither may abort the sweep.
+    // Both are races with another process or a hostile fixture: a dangling symlink (or NTFS
+    // junction on Windows, which needs no symlink privilege) makes statSync throw, and an aged
+    // non-empty directory makes rmSync throw. Neither may abort the sweep.
+    mkdirSync(DIR, { recursive: true });
     const dangling = join(DIR, "bg_0123456789abcdf0.log");
     const directoryLog = join(DIR, "bg_0123456789abcdf1.log");
+    const old = new Date(Date.now() - 8 * 24 * 60 * 60 * 1000);
     try {
-      symlinkSync(join(DIR, "gone-target"), dangling);
+      symlinkSync(join(DIR, "gone-target"), dangling, process.platform === "win32" ? "junction" : undefined);
       mkdirSync(directoryLog);
       writeFileSync(join(directoryLog, "inside"), "x");
+      utimesSync(directoryLog, old, old);
 
       expect(() => sweepOrphanLogs()).not.toThrow();
       expect(existsSync(directoryLog)).toBe(true);
     } finally {
-      rmSync(dangling, { force: true });
+      rmSync(dangling, { recursive: true, force: true });
       rmSync(directoryLog, { recursive: true, force: true });
     }
   });

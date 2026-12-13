@@ -1,10 +1,14 @@
-import { describe, it, expect, beforeEach, afterEach } from "vitest";
+import { afterAll, describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import subagentExtension, { subagentManager, type JsonObject } from "./subagent.js";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { tmpdir } from "node:os";
 import { writeFakePiScript } from "./test-helpers/fake-pi.js";
 import { gitSync, makeRepo } from "./test-helpers/git-repo.js";
+import { removeIsolatedTmpdir } from "./test-helpers/isolated-tmpdir.js";
+
+vi.mock("node:os", async (importOriginal) => (await import("./test-helpers/isolated-tmpdir.js")).isolatedTmpdir(importOriginal));
+afterAll(removeIsolatedTmpdir);
 
 // macOS resolves /var to /private/var, so a child process reports its own resolved cwd
 // while the test holds the path it created. The worktree is gone by the time we compare,

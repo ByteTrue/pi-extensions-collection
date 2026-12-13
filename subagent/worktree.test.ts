@@ -1,9 +1,18 @@
-import { describe, it, expect } from "vitest";
+import { afterAll, describe, it, expect, vi } from "vitest";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import { tmpdir } from "node:os";
 import { cleanupWorktree, createWorktree, describeWorktreeOutcome, findOrphanedWorktrees, pruneWorktrees, rememberWorktreeRepo, sweepOrphanedWorktrees, worktreeWorkPath, type WorktreeCleanupResult, type WorktreeInfo } from "./worktree.js";
 import { gitSync, makeRepo } from "./test-helpers/git-repo.js";
+import { removeIsolatedTmpdir } from "./test-helpers/isolated-tmpdir.js";
+
+vi.mock("node:os", async (importOriginal) => (await import("./test-helpers/isolated-tmpdir.js")).isolatedTmpdir(importOriginal));
+afterAll(removeIsolatedTmpdir);
+
+/** Removes a temporary directory, retrying transient Windows file locks. */
+function removeDir(dir: string): void {
+  rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+}
 
 /** Asserts that settling preserved the work on a branch, and narrows the result to that case. */
 function expectBranch(result: WorktreeCleanupResult): Extract<WorktreeCleanupResult, { kind: "branch" }> {
@@ -17,7 +26,7 @@ describe("createWorktree", () => {
     try {
       await expect(createWorktree(dir, "sub_000000000000")).rejects.toThrow(/not a git repository/i);
     } finally {
-      rmSync(dir, { recursive: true, force: true });
+      removeDir(dir);
     }
   });
 
@@ -27,7 +36,7 @@ describe("createWorktree", () => {
       gitSync(dir, "init", "-q");
       await expect(createWorktree(dir, "sub_000000000000")).rejects.toThrow(/no commits/i);
     } finally {
-      rmSync(dir, { recursive: true, force: true });
+      removeDir(dir);
     }
   });
 
@@ -54,8 +63,8 @@ describe("createWorktree", () => {
       expect(gitSync(repo, "rev-parse", "--abbrev-ref", "HEAD")).toBe("main");
       expect(gitSync(repo, "worktree", "list", "--porcelain")).toContain(basename(info.path));
     } finally {
-      if (info) rmSync(info.path, { recursive: true, force: true });
-      rmSync(repo, { recursive: true, force: true });
+      if (info) removeDir(info.path);
+      removeDir(repo);
     }
   });
 });
@@ -87,8 +96,8 @@ describe("cleanupWorktree", () => {
       // The parent's own branch never moved.
       expect(gitSync(repo, "rev-parse", "HEAD")).toBe(info.baseSha);
     } finally {
-      rmSync(info.path, { recursive: true, force: true });
-      rmSync(repo, { recursive: true, force: true });
+      removeDir(info.path);
+      removeDir(repo);
     }
   });
 
@@ -105,7 +114,7 @@ describe("cleanupWorktree", () => {
       // "Clean" would mean "the task left no changes", which nothing checked here.
       expect(describeWorktreeOutcome(result)).toContain("never inspected");
     } finally {
-      rmSync(repo, { recursive: true, force: true });
+      removeDir(repo);
     }
   });
 
@@ -136,8 +145,8 @@ describe("cleanupWorktree", () => {
       expect(gitSync(repo, "rev-parse", "HEAD")).toBe(info.baseSha);
       expect(gitSync(repo, "status", "--porcelain")).toBe("");
     } finally {
-      rmSync(info.path, { recursive: true, force: true });
-      rmSync(repo, { recursive: true, force: true });
+      removeDir(info.path);
+      removeDir(repo);
     }
   });
 
@@ -158,8 +167,8 @@ describe("cleanupWorktree", () => {
       expect(gitSync(repo, "rev-list", "--count", `${info.baseSha}..pi-agent-sub_committed`)).toBe("1");
       expect(existsSync(info.path)).toBe(false);
     } finally {
-      rmSync(info.path, { recursive: true, force: true });
-      rmSync(repo, { recursive: true, force: true });
+      removeDir(info.path);
+      removeDir(repo);
     }
   });
 
@@ -179,8 +188,8 @@ describe("cleanupWorktree", () => {
       expect(gitSync(repo, "rev-parse", "pi-agent-sub_taken")).toBe(info.baseSha);
       expect(existsSync(info.path)).toBe(false);
     } finally {
-      rmSync(info.path, { recursive: true, force: true });
-      rmSync(repo, { recursive: true, force: true });
+      removeDir(info.path);
+      removeDir(repo);
     }
   });
 
@@ -216,8 +225,8 @@ describe("cleanupWorktree", () => {
       else process.env.GIT_CONFIG_GLOBAL = prevGlobal;
       if (prevNoSystem === undefined) delete process.env.GIT_CONFIG_NOSYSTEM;
       else process.env.GIT_CONFIG_NOSYSTEM = prevNoSystem;
-      rmSync(info.path, { recursive: true, force: true });
-      rmSync(repo, { recursive: true, force: true });
+      removeDir(info.path);
+      removeDir(repo);
     }
   });
 
@@ -245,8 +254,8 @@ describe("cleanupWorktree", () => {
       try {
         gitSync(repo, "worktree", "unlock", info.path);
       } catch {}
-      rmSync(info.path, { recursive: true, force: true });
-      rmSync(repo, { recursive: true, force: true });
+      removeDir(info.path);
+      removeDir(repo);
     }
   });
 
@@ -269,8 +278,8 @@ describe("cleanupWorktree", () => {
       try {
         gitSync(repo, "worktree", "unlock", info.path);
       } catch {}
-      rmSync(info.path, { recursive: true, force: true });
-      rmSync(repo, { recursive: true, force: true });
+      removeDir(info.path);
+      removeDir(repo);
     }
   });
 });
@@ -293,8 +302,8 @@ describe("pruneWorktrees", () => {
       expect(listed).toContain("sub_live");
       expect(existsSync(live.path)).toBe(true);
     } finally {
-      rmSync(live.path, { recursive: true, force: true });
-      rmSync(repo, { recursive: true, force: true });
+      removeDir(live.path);
+      removeDir(repo);
     }
   });
 
@@ -303,7 +312,7 @@ describe("pruneWorktrees", () => {
     try {
       await expect(pruneWorktrees(dir)).resolves.toBeUndefined();
     } finally {
-      rmSync(dir, { recursive: true, force: true });
+      removeDir(dir);
     }
   });
 });
@@ -348,9 +357,9 @@ describe("repository markers", () => {
 
       expect(gitSync(repo, "worktree", "list", "--porcelain")).not.toContain("sub_pruned");
     } finally {
-      rmSync(root, { recursive: true, force: true });
-      rmSync(info.path, { recursive: true, force: true });
-      rmSync(repo, { recursive: true, force: true });
+      removeDir(root);
+      removeDir(info.path);
+      removeDir(repo);
     }
   });
 });
@@ -362,18 +371,25 @@ describe("worktrees a crash left behind", () => {
     const repo = makeRepo();
     const root = mkdtempSync(join(tmpdir(), "pi-agent-orphan-root-"));
     const orphan = join(root, "pi-agent-sub_dddddddddddd-11111111");
+    const posixOrphan = join(root, "pi-agent-sub_eeeeeeeeeeee-22222222");
     try {
       mkdirSync(orphan);
       writeFileSync(join(orphan, ".git"), `gitdir: ${join(repo, ".git", "worktrees", "nowhere")}\n`);
+      mkdirSync(posixOrphan);
+      writeFileSync(join(posixOrphan, ".git"), `gitdir: ${repo.replaceAll("\\", "/")}/.git/worktrees/nowhere\n`);
       // The repository knows nothing about it; ADR 0005 still keeps it for inspection, so a
       // sweep that must never delete is what protects another Pi process's live worktree.
-      expect(findOrphanedWorktrees(root).map((item) => item.path)).toEqual([orphan]);
+      expect(findOrphanedWorktrees(root)).toEqual([
+        { path: orphan, repo },
+        { path: posixOrphan, repo },
+      ]);
       const swept = await sweepOrphanedWorktrees(root);
-      expect(swept.map((item) => item.path)).toEqual([orphan]);
+      expect(swept.map((item) => item.path)).toEqual([orphan, posixOrphan]);
       expect(existsSync(orphan)).toBe(true);
+      expect(existsSync(posixOrphan)).toBe(true);
     } finally {
-      rmSync(root, { recursive: true, force: true });
-      rmSync(repo, { recursive: true, force: true });
+      removeDir(root);
+      removeDir(repo);
     }
   });
 });
