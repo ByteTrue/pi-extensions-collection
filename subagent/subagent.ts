@@ -1286,7 +1286,7 @@ export function reapSubagentOrphans(orphanDir = SUBAGENT_ORPHAN_DIR): Promise<vo
 type ContinuationRecord = Pick<
   SubagentTaskRecord,
   "parentSessionId" | "sessionId" | "cwd" | "description" | "agent" | "budget" | "tools" | "startedAt" | "worktree" | "transcriptCwd"
-> & { taskId: string };
+> & { taskId: string; agentDir?: string };
 
 function continuationRecordPath(runDir: string): string {
   return join(runDir, "continuation.json");
@@ -1295,6 +1295,7 @@ function continuationRecordPath(runDir: string): string {
 function writeContinuationRecord(runDir: string, task: SubagentTaskRecord): void {
   const record: ContinuationRecord = {
     taskId: task.id,
+    agentDir: getAgentDir(),
     parentSessionId: task.parentSessionId,
     sessionId: task.sessionId,
     cwd: task.cwd,
@@ -1309,38 +1310,25 @@ function writeContinuationRecord(runDir: string, task: SubagentTaskRecord): void
   writeJsonAtomic(continuationRecordPath(runDir), record);
 }
 
-/**
- * Rebuilds the in-memory record of a run the previous Pi process left behind so that a
- * Continuation Message can start a new run of its child session. Only a run the reaper
- * marked interrupted qualifies: a live-looking status.json may still belong to a run
- * another process owns.
- */
-export function rehydrateInterruptedTask(
-  id: string,
-  parentSessionId: string,
-  orphanDir = SUBAGENT_ORPHAN_DIR,
-): SubagentTaskRecord | undefined {
+/** Startup delivery and explicit continuation use the same ownership and session checks. */
+function* interruptedTasks(parentSessionId: string, orphanDir: string, taskId?: string): Generator<SubagentTaskRecord> {
   let entries: string[];
   try {
     entries = readdirSync(orphanDir);
   } catch {
-    return undefined;
+    return;
   }
   for (const name of entries) {
     if (!ORPHAN_RUN_DIR_PATTERN.test(name)) continue;
     const runDir = join(orphanDir, name);
-    let sidecar: Partial<ContinuationRecord>;
-    try {
-      sidecar = JSON.parse(readFileSync(continuationRecordPath(runDir), "utf8")) as Partial<ContinuationRecord>;
-    } catch {
-      continue;
-    }
-    if (sidecar.taskId !== id || sidecar.parentSessionId !== parentSessionId) continue;
-    // A continuation needs the child session to reopen. Without it the caller would launch a new
-    // child under a task id that already exists, which is a different run dressed as this one.
-    if (typeof sidecar.sessionId !== "string" || !sidecar.sessionId.startsWith("sub_")) continue;
+    const sidecar = readJsonFile(continuationRecordPath(runDir)) as Partial<ContinuationRecord> | undefined;
+    if (!sidecar || sidecar.parentSessionId !== parentSessionId) continue;
+    if (sidecar.agentDir && sidecar.agentDir !== getAgentDir()) continue;
+    const id = sidecar.taskId;
+    if (typeof id !== "string" || !SESSION_ID_PATTERN.test(id) || (taskId !== undefined && id !== taskId)) continue;
+    if (typeof sidecar.sessionId !== "string" || !sidecar.sessionId.startsWith("sub_") || !SESSION_ID_PATTERN.test(sidecar.sessionId)) continue;
     const status = readJsonFile(join(runDir, "status.json"));
-    if (!status || status.state !== "failed" || status.limitReason !== "interrupted") return undefined;
+    if (status?.state !== "failed" || status.limitReason !== "interrupted") continue;
     const record: SubagentTaskRecord = {
       id,
       parentSessionId,
@@ -1353,10 +1341,8 @@ export function rehydrateInterruptedTask(
       startedAt: typeof sidecar.startedAt === "number" ? sidecar.startedAt : Date.now(),
       finishedAt: typeof status.endedAt === "number" ? status.endedAt : undefined,
       controller: new AbortController(),
-      // A restart interrupted the task, and the tool's own contract says the exit arrives as a
-      // message. Silencing it left the parent holding a task it could never learn had died, so
-      // the notice now goes out at the next start and the parent can continue or discard it.
       notifyOnExit: true,
+      notificationPending: false,
       done: Promise.resolve(),
       limitReason: "interrupted",
       partial: true,
@@ -1370,6 +1356,17 @@ export function rehydrateInterruptedTask(
       transcriptCwd: typeof sidecar.transcriptCwd === "string" ? sidecar.transcriptCwd : undefined,
       asyncRun: { dir: runDir, settled: true },
     };
+    record.output = limitNotice(record, "interrupted when the parent process exited");
+    yield record;
+  }
+}
+
+export function rehydrateInterruptedTask(
+  id: string,
+  parentSessionId: string,
+  orphanDir = SUBAGENT_ORPHAN_DIR,
+): SubagentTaskRecord | undefined {
+  for (const record of interruptedTasks(parentSessionId, orphanDir, id)) {
     subagentManager.register(record);
     return record;
   }
@@ -2182,7 +2179,7 @@ export interface SubagentTaskRecord {
   control?: SubagentRunControl;
   notifyOnExit: boolean;
   done?: Promise<void>;
-  /** Set when the run ended at a budget limit; the output is partial and the task can be continued. */
+  /** The output is partial; an Isolated Worktree can still rule out continuation. */
   limitReason?: LimitReason;
   partial?: boolean;
   /** Set on a task started by a Continuation Message: the settled task it continues. */
@@ -2213,7 +2210,7 @@ function asyncRunSessionFile(task: SubagentTaskRecord): string | undefined {
 }
 
 function publishAsyncRunStatus(task: SubagentTaskRecord): boolean {
-  if (!task.asyncRun) return false;
+  if (!task.asyncRun || task.limitReason === "interrupted") return false;
   const outcome = asyncRunOutcome(task);
   const state = !task.asyncRun.settled ? "running" : outcome === "completed" ? "complete" : outcome;
   const sessionFile = asyncRunSessionFile(task);
@@ -2348,8 +2345,9 @@ export function formatSubagentTaskStatus(
   const elapsed = fmtDur(
     Math.max(0, (task.finishedAt ?? now) - task.startedAt),
   );
+  const status = task.limitReason ? limitedTaskStatus(task) : task.status;
   const lines = [
-    `[${task.id}] ${task.agent ?? "subagent"} · ${task.limitReason ? `failed (${task.limitReason}) — partial output available; continue with subagent_steer` : task.status} · ${elapsed}`,
+    `[${task.id}] ${task.agent ?? "subagent"} · ${status} · ${elapsed}`,
     `Task: ${task.description}`,
   ];
   const run = task.progress?.runs[0];
@@ -2479,10 +2477,7 @@ export class SubagentTaskManager {
     if (limit) {
       t.limitReason = limit.reason;
       t.partial = true;
-      const notice = [
-        `⚠️ [Subagent task ${id} failed: ${limit.text} — partial output available]`,
-        `💡 To continue from where it left off, call: subagent_steer({ id: ${JSON.stringify(id)}, message: "Continue remaining work" })`,
-      ].join("\n");
+      const notice = limitNotice(t, limit.text);
       output = output ? `${output}\n\n---\n${notice}` : notice;
     }
     t.output = output;
@@ -2614,7 +2609,8 @@ function isolationNote(repoCwd: string, workPath: string): string {
 }
 
 /** Why a task that ran in an **Isolated Worktree** cannot be continued, or undefined when it can (ADR 0005). */
-function continuationRefusal(taskId: string, worktree: TaskWorktree): string | undefined {
+function continuationRefusal({ id: taskId, worktree }: SubagentTaskRecord): string | undefined {
+  if (!worktree) return undefined;
   if (!worktree.settled) {
     return `Cannot continue task ${taskId}: its worktree at ${worktree.worktreePath} was never settled because the parent exited mid-run. Inspect it, then start a new task.`;
   }
@@ -2633,6 +2629,16 @@ function continuationRefusal(taskId: string, worktree: TaskWorktree): string | u
 }
 
 // ── Orchestrator ──────────────────────────────────────────────────────
+function limitedTaskStatus(task: SubagentTaskRecord): string {
+  return `failed (${task.limitReason}) — partial output available; ${continuationRefusal(task) ?? "continue with subagent_steer"}`;
+}
+
+function limitNotice(task: SubagentTaskRecord, reason: string): string {
+  const advice = continuationRefusal(task) ??
+    `To continue from where it left off, call: subagent_steer({ id: ${JSON.stringify(task.id)}, message: "Continue remaining work" })`;
+  return `⚠️ [Subagent task ${task.id} failed: ${reason} — partial output available]\n💡 ${advice}`;
+}
+
 export async function runSubagent(
   cwd: string,
   input: SubagentInput,
@@ -2877,7 +2883,7 @@ export default function subagentExtension(pi: {
     let content = header;
     let tasks: BackgroundSubagentTask[] = [];
     for (const task of batch) {
-      const state = task.status === "succeeded" ? "completed" : task.status;
+      const state = task.limitReason ? limitedTaskStatus(task) : task.status === "succeeded" ? "completed" : task.status;
       const details = summaryDetails(task);
       const sessionFile = typeof details.sessionFile === "string" ? details.sessionFile : undefined;
       const sessionId = typeof details.sessionId === "string" ? details.sessionId : undefined;
@@ -3256,7 +3262,7 @@ export default function subagentExtension(pi: {
     // A continuation never gets a worktree (ADR 0005): a fresh copy would not hold
     // the task's edits, so one that left work is refused and one that left none
     // continues in the parent's checkout.
-    const refusal = task.worktree && continuationRefusal(task.id, task.worktree);
+    const refusal = continuationRefusal(task);
     if (refusal) throw new Error(refusal);
     const continued = await executeSubagent(
       "continuation",
@@ -3445,6 +3451,18 @@ export default function subagentExtension(pi: {
     flushPendingExits();
   });
 
+  // Only the owning session hands off an interrupted run. Once persisted, retries belong
+  // to completion delivery, even if the next process opens a different session first.
+  const reportInterruptions = (sessionId: string) => {
+    for (const task of interruptedTasks(sessionId, SUBAGENT_ORPHAN_DIR)) {
+      try {
+        delivery.persist(sessionId, { ...completionEntries([task])[0]!, retainReceipt: true });
+      } catch (error) {
+        console.warn(`Could not persist interrupted task ${task.id}: ${error}`);
+      }
+    }
+  };
+
   let recoveredOrphans = false;
   pi.on?.("session_start", async (_event, ctx) => {
     agentBusy = false;
@@ -3456,7 +3474,6 @@ export default function subagentExtension(pi: {
       if (task.notificationPending) enqueueExit(task);
     }
     updateStatus();
-    if (!agentBusy) delivery.schedule();
     // Once per process: /new, resume and fork all fire session_start, and the disk state this
     // reads does not change between them. A report of the same worktree on every new session
     // would be noise, and the sweep is not free.
@@ -3466,14 +3483,18 @@ export default function subagentExtension(pi: {
       // /reload and a crash both empty the in-memory repo set, so the shutdown prune never ran for
       // whatever was left. These are reported, never removed: ADR 0005 keeps them for inspection.
       for (const item of await sweepOrphanedWorktrees()) {
-        console.warn(`Worktree left behind by an earlier run (its work is on a pi-agent-* branch): ${item.path}`);
+        console.warn(`Isolated worktree found; inspect it before assuming its work was preserved: ${item.path}`);
       }
     }
+    reportInterruptions(sessionId);
+    if (!agentBusy && currentSessionId === sessionId) delivery.schedule();
   });
 
   pi.on?.("session_switch", (_event, ctx) => {
     syncContext(ctx);
     updateStatus();
+    if (currentSessionId) reportInterruptions(currentSessionId);
+    if (!agentBusy) delivery.schedule();
   });
 
   pi.on?.("before_agent_start", (event, ctx) => {

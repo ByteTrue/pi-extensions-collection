@@ -170,6 +170,29 @@ function semanticFromVectors(stored: readonly StoredChunk[], queryVector: readon
 export function createHistoryIndex(embedder?: Embedder): HistoryIndex {
   const entries = new Map<string, TranscriptEntry[]>();
   const chunksByBranch = new Map<string, StoredChunk[]>();
+  const backfills = new Map<string, Promise<void>>();
+
+  async function fill(branch: string, embed: Parameters<HistoryIndex["backfill"]>[1]) {
+    const stored = chunksByBranch.get(branch) ?? [];
+    chunksByBranch.set(branch, stored);
+    // Reuse vectors by text, but retain a hit for each occurrence in transcript order.
+    const vectors = new Map(stored.map(({ text, vector }) => [text, vector]));
+    let position = 0;
+    for (const entry of entries.get(branch) ?? []) {
+      if (!inCompactedHistory(entry)) continue;
+      for (const text of chunks(entry.text)) {
+        if (stored[position]?.text !== text) {
+          const vector = vectors.get(text) ?? await embed(text);
+          if (!vector) return;
+          vectors.set(text, vector);
+          stored[position] = { text, vector };
+        }
+        position++;
+      }
+    }
+    stored.length = position;
+  }
+
   return {
     add(branch, incoming) {
       const stored = entries.get(branch) ?? [];
@@ -194,19 +217,15 @@ export function createHistoryIndex(embedder?: Embedder): HistoryIndex {
       return { keyword, semantic: semanticFromVectors(chunksByBranch.get(branch) ?? [], vector) };
     },
     async backfill(branch, embed) {
-      const storedChunks = chunksByBranch.get(branch) ?? [];
-      const have = new Set(storedChunks.map((chunk) => chunk.text));
-      for (const entry of entries.get(branch) ?? []) {
-        if (!inCompactedHistory(entry)) continue;
-        for (const text of chunks(entry.text)) {
-          if (have.has(text)) continue;
-          const vector = await embed(text);
-          if (!vector) return;
-          storedChunks.push({ text, vector });
-          have.add(text);
-        }
+      const previous = backfills.get(branch) ?? Promise.resolve();
+      const run = () => fill(branch, embed);
+      const work = previous.then(run, run);
+      backfills.set(branch, work);
+      try {
+        await work;
+      } finally {
+        if (backfills.get(branch) === work) backfills.delete(branch);
       }
-      chunksByBranch.set(branch, storedChunks);
     },
     snapshot() {
       const names = new Set([...entries.keys(), ...chunksByBranch.keys()]);

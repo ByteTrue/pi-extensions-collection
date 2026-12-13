@@ -228,6 +228,22 @@ describe("durable shared completion delivery", () => {
     expect(fs.readdirSync(storageDir)).toEqual([]);
   });
 
+  it("keeps every saved notice after a grouped send fails and memory is lost", () => {
+    const storageDir = directory();
+    const shell = source(storageDir, "parent", "shell", vi.fn(() => { throw new Error("offline"); }));
+    for (const id of ["one", "two"]) shell.delivery.persist("parent", completion(id));
+    const group = shell.add("one", "two");
+    shell.delivery.flush();
+    expect(group.delivered).not.toHaveBeenCalled();
+
+    const restored = source(storageDir);
+    restored.delivery.flush();
+    restored.delivery.flush();
+    expect(restored.send.mock.calls.map(([message]) => message.content).sort()).toEqual(["one", "two"]);
+    expect(restored.send.mock.calls.map(([, options]) => options.triggerTurn)).toEqual([false, true]);
+    expect(fs.readdirSync(storageDir)).toEqual([]);
+  });
+
   it("deduplicates grouped memory, repeated IDs, and disk while batching all sources", () => {
     const storageDir = directory();
     const send = vi.fn();

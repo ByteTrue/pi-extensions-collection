@@ -1,12 +1,12 @@
 import { validateToolArguments, type ToolCall } from "@earendil-works/pi-ai";
 import type { SessionBeforeCompactEvent } from "@earendil-works/pi-coding-agent";
 import { describe, expect, it } from "vitest";
-import { nodeFiles, registerCompactedHistory, SEARCH_TOOL } from "./compacted-history.js";
+import { nodeFiles, registerCompactedHistory, SEARCH_TOOL, type CompactedHistoryDeps } from "./compacted-history.js";
 import { createDeferredEmbedder, type VectorFn } from "./local-model.js";
 
 type Handler = (event: any, ctx: any) => any;
 
-function harness(files: Map<string, string>, sessionFile: string, sessionId: string) {
+function harness(files: Map<string, string>, sessionFile: string, sessionId: string, deps: Pick<CompactedHistoryDeps, "embedder" | "onBackground"> = {}) {
   const handlers: Record<string, Handler> = {};
   const tools: Record<string, any> = {};
   const embedded: string[] = [];
@@ -32,6 +32,7 @@ function harness(files: Map<string, string>, sessionFile: string, sessionId: str
         return text.includes("沙盒") ? [1, 0] : [0, 1];
       },
     },
+    ...deps,
     files: {
       read(path: string) {
         return files.get(path);
@@ -250,6 +251,44 @@ describe("session wiring", () => {
     await Promise.all(background);
     const later = await tools[SEARCH_TOOL].execute("call", { query: "沙盒" }, undefined, undefined, ctx);
     expect(later.details.semantic.join("\n")).toContain("可以用沙盒");
+  });
+
+  it("indexes overlapping compactions once per occurrence, including after restore", async () => {
+    const files = new Map<string, string>();
+    const background: Promise<void>[] = [];
+    const embedder = createDeferredEmbedder(async () => async () => [1, 0]);
+    const host = harness(files, "a", "a", { embedder, onBackground: (work) => background.push(work) });
+    for (const content of ["one", "two", "one"]) {
+      const preparation = { messagesToSummarize: [{ role: "user", content }], turnPrefixMessages: [] };
+      host.handlers.session_before_compact!({ preparation }, host.ctx);
+      host.handlers.session_compact!({}, host.ctx);
+    }
+    await Promise.all(background);
+    const restored = harness(files, "a", "a", { embedder });
+    restored.handlers.session_start!({}, restored.ctx);
+    for (const h of [host, restored]) {
+      const result = await h.tools[SEARCH_TOOL].execute("call", { query: "o" }, undefined, undefined, h.ctx);
+      expect(result.details.semantic).toEqual(["one", "two", "one"]);
+      expect(result.details.keyword).toEqual(result.details.semantic);
+    }
+  });
+
+  it("finishes indexing when the parent returns after switching away during model load", async () => {
+    const files = new Map<string, string>();
+    const background: Promise<void>[] = [];
+    const embedder = createDeferredEmbedder(async () => async () => [1, 0]);
+    const host = harness(files, "a", "a", { embedder, onBackground: (work) => background.push(work) });
+    const other = { sessionManager: { getSessionId: () => "b", getSessionFile: () => "b" } };
+    const preparation = { messagesToSummarize: [{ role: "user", content: "original" }], turnPrefixMessages: [] };
+    host.handlers.session_before_compact!({ preparation }, host.ctx);
+    host.handlers.session_compact!({}, host.ctx);
+    host.handlers.session_start!({}, other);
+    await Promise.all(background);
+    expect(files.has("b.compacted-history.json")).toBe(false);
+    host.handlers.session_start!({}, host.ctx);
+    await Promise.all(background);
+    const result = await host.tools[SEARCH_TOOL].execute("call", { query: "related" }, undefined, undefined, host.ctx);
+    expect(result.details.semantic).toEqual(["original"]);
   });
 
   it("loads the cached model when a resumed session already has vectors", async () => {

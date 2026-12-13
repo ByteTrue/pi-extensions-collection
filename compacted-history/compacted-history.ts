@@ -115,6 +115,19 @@ export function registerCompactedHistory(pi: ExtensionAPI, deps: CompactedHistor
     }
   }
 
+  function scheduleBackfill() {
+    if (!isDeferred(embedder) || !embedder.installed()) return;
+    embedder.ensure();
+    const target = index;
+    const branch = sessionId;
+    const work = embedder.settled().then(async () => {
+      if (!embedder.ready() || index !== target) return;
+      await target.backfill(branch, (text) => embedder.store(text, "passage"));
+      if (index === target && sessionId === branch) persist();
+    });
+    deps.onBackground?.(work);
+  }
+
   pi.registerTool({
     name: SEARCH_TOOL,
     label: "Search Compacted History",
@@ -156,8 +169,9 @@ export function registerCompactedHistory(pi: ExtensionAPI, deps: CompactedHistor
     bind(ctx);
     remind = false;
     load();
-    if (isDeferred(embedder) && embedder.installed() && index.snapshot().branches.some((branch) => branch.chunks.length > 0)) {
-      embedder.ensure();
+    // A previous session may have closed after saving text but before embedding it.
+    if (isDeferred(embedder) && index.snapshot().branches.some((branch) => branch.branch === sessionId && branch.entries.length > 0)) {
+      scheduleBackfill();
     }
   });
 
@@ -176,14 +190,7 @@ export function registerCompactedHistory(pi: ExtensionAPI, deps: CompactedHistor
     if (added.length > 0) index.add(sessionId, added);
     remind = true;
     persist();
-    if (!isDeferred(embedder) || !embedder.installed() || added.length === 0) return;
-    embedder.ensure();
-    const work = embedder.settled().then(async () => {
-      if (!embedder.ready()) return;
-      await index.backfill(sessionId, (text) => embedder.store(text, "passage"));
-      persist();
-    });
-    deps.onBackground?.(work);
+    if (added.length > 0) scheduleBackfill();
   });
 
   pi.on("session_compact_failed", () => {

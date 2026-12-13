@@ -1,21 +1,26 @@
-import { mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { MessageRenderer } from "@earendil-works/pi-coding-agent";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
-import registerSubagent, { SubagentTaskManager, subagentManager, type SubagentTaskRecord } from "./subagent.js";
+import registerSubagent, { formatSubagentTaskStatus, SUBAGENT_ORPHAN_DIR, SubagentTaskManager, subagentManager, type SubagentTaskRecord } from "./subagent.js";
+import { removeIsolatedTmpdir } from "./test-helpers/isolated-tmpdir.js";
+
+vi.mock("node:os", async (importOriginal) => (await import("./test-helpers/isolated-tmpdir.js")).isolatedTmpdir(importOriginal));
 
 const agentDir = mkdtempSync(join(tmpdir(), "subagent-notices-"));
 beforeAll(() => vi.stubEnv("PI_CODING_AGENT_DIR", agentDir));
 afterAll(() => {
   vi.unstubAllEnvs();
   rmSync(agentDir, { recursive: true, force: true });
+  removeIsolatedTmpdir();
 });
 
 type Handler = (event?: unknown, ctx?: unknown) => unknown;
 
 function harness() {
   const sent: Array<{ customType?: string; content: string; details?: unknown }> = [];
+  const options: unknown[] = [];
   let sendFailures = 0;
   let sendCalls = 0;
   let failOnCall = 0;
@@ -25,7 +30,8 @@ function harness() {
   delete process.env.PI_SUBAGENT_CHILD;
   try {
     registerSubagent({
-      sendMessage: (message: { customType?: string; content: string; details?: unknown }) => {
+      sendMessage: (message: { customType?: string; content: string; details?: unknown }, opts) => {
+        options.push(opts);
         sendCalls++;
         if (sendCalls === failOnCall) throw new Error("transient shard failure");
         if (sendFailures > 0) {
@@ -41,7 +47,7 @@ function harness() {
     if (previousChild === undefined) delete process.env.PI_SUBAGENT_CHILD;
     else process.env.PI_SUBAGENT_CHILD = previousChild;
   }
-  return { sent, handlers, renderers, failNextSend: () => { sendFailures++; }, failSendOnCall: (call: number) => { failOnCall = call; } };
+  return { sent, options, handlers, renderers, failNextSend: () => { sendFailures++; }, failSendOnCall: (call: number) => { failOnCall = call; } };
 }
 
 const ctxFor = (sessionId: string) => ({
@@ -91,6 +97,100 @@ describe("subagent completion delivery", () => {
     const expanded = renderer(message, { ...options, expanded: true }, theme)!.render(120).join("\n");
     expect(expanded).toContain("SECOND_LINE");
   });
+  it("reports a dead owner's run once to its parent without a task lookup", async () => {
+    mkdirSync(SUBAGENT_ORPHAN_DIR, { recursive: true });
+    const dir = mkdtempSync(join(SUBAGENT_ORPHAN_DIR, "run-99999999-"));
+    const parentSessionId = "interrupted-parent";
+    const taskId = "sub_interrupted";
+    writeFileSync(join(dir, "status.json"), JSON.stringify({ state: "running" }));
+    writeFileSync(join(dir, "continuation.json"), JSON.stringify({ taskId, parentSessionId, sessionId: "sub_child" }));
+    const runtime = harness();
+    const kill = vi.spyOn(process, "kill").mockImplementation(() => {
+      throw Object.assign(new Error("owner exited"), { code: "ESRCH" });
+    });
+    try {
+      await runtime.handlers.get("session_start")?.({}, ctxFor("other-parent"));
+      expect(kill).toHaveBeenCalledWith(99999999, 0);
+    } finally {
+      kill.mockRestore();
+    }
+    await runtime.handlers.get("agent_settled")?.();
+    expect(runtime.sent).toHaveLength(0);
+    await runtime.handlers.get("session_start")?.({}, ctxFor(parentSessionId));
+    await runtime.handlers.get("agent_settled")?.();
+    expect(runtime.sent).toHaveLength(1);
+    expect(runtime.options).toEqual([{ deliverAs: "steer", triggerTurn: true }]);
+    expect(runtime.sent[0]?.content).toContain("Background task failed: **sub_interrupted**");
+    expect(runtime.sent[0]?.content).toContain("interrupted");
+    expect(runtime.sent[0]?.details).toMatchObject({ id: taskId, partial: true, limitReason: "interrupted" });
+    const next = harness();
+    await next.handlers.get("session_start")?.({}, ctxFor(parentSessionId));
+    await next.handlers.get("agent_settled")?.();
+    expect(next.sent).toHaveLength(0);
+    await subagentManager.clearSession(parentSessionId);
+  });
+
+  it("retries interrupted notices after storage and send failures without replaying success", async () => {
+    const parentSessionId = "interrupted-retry";
+    const profile = mkdtempSync(join(tmpdir(), "retry-"));
+    const store = join(profile, "completion-notices");
+    writeFileSync(store, "not a directory");
+    mkdirSync(SUBAGENT_ORPHAN_DIR, { recursive: true });
+    const dir = mkdtempSync(join(SUBAGENT_ORPHAN_DIR, `run-${process.pid}-`));
+    writeFileSync(join(dir, "status.json"), JSON.stringify({ state: "failed", limitReason: "interrupted" }));
+    writeFileSync(join(dir, "continuation.json"), JSON.stringify({
+      taskId: "sub_retry", parentSessionId, sessionId: "sub_retry_child", agentDir: profile,
+    }));
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    process.env.PI_CODING_AGENT_DIR = profile;
+    try {
+      const first = harness();
+      await first.handlers.get("session_start")?.({}, ctxFor(parentSessionId));
+      await first.handlers.get("agent_settled")?.();
+      expect(warn).toHaveBeenCalledWith(expect.stringContaining("Could not persist interrupted task sub_retry"));
+      expect(first.sent).toHaveLength(0);
+      rmSync(store);
+      first.failNextSend();
+      await first.handlers.get("session_switch")?.({}, ctxFor(parentSessionId));
+      await first.handlers.get("agent_settled")?.();
+      expect(first.options).toHaveLength(1);
+      expect(first.sent).toHaveLength(0);
+      const next = harness();
+      for (let i = 0; i < 2; i++) {
+        await next.handlers.get("session_start")?.({}, ctxFor(parentSessionId));
+        await next.handlers.get("agent_settled")?.();
+      }
+      expect(next.sent).toHaveLength(1);
+      expect(next.sent[0]?.details).toMatchObject({ id: "sub_retry" });
+    } finally {
+      warn.mockRestore();
+      process.env.PI_CODING_AGENT_DIR = agentDir;
+    }
+  });
+
+  it("only suggests continuing a limited isolated task after verified clean settlement", async () => {
+    const parent = "limited-isolation";
+    const runtime = harness();
+    await runtime.handlers.get("session_start")?.({}, ctxFor(parent));
+    for (const result of [{ kind: "branch", branch: "saved", mergeCommand: "git merge saved" }, { kind: "clean" }] as const) {
+      const record = task("sub_" + result.kind, parent);
+      record.worktree = { settled: true, repoCwd: "/repo", worktreePath: "/tmp/isolated", result };
+      subagentManager.register(record);
+      subagentManager.complete(record.id, "work", true, false, { reason: "max_turns", text: "turn limit" });
+      await runtime.handlers.get("agent_settled")?.();
+      expect(record).toMatchObject({ partial: true, status: "failed" });
+      expect(runtime.options.at(-1)).toEqual({ deliverAs: "steer", triggerTurn: true });
+      for (const text of [runtime.sent.at(-1)!.content, formatSubagentTaskStatus(record)]) {
+        if (result.kind === "clean") expect(text).toContain("subagent_steer");
+        else {
+          expect(text).toContain("branch saved");
+          expect(text).not.toContain("subagent_steer");
+        }
+      }
+    }
+    await subagentManager.clearSession(parent);
+  });
+
   it("requeues a completion that lands between reload shutdown and the new session_start", async () => {
     const sessionId = "subagent-reload-handoff";
     const oldRuntime = harness();
@@ -185,8 +285,11 @@ describe("subagent completion delivery", () => {
     await runtime.handlers.get("agent_start")?.();
     for (let index = 0; index < 101; index++) {
       const id = `sub_bounded_${index}`;
-      subagentManager.register(task(id, sessionId));
-      subagentManager.complete(id, "x".repeat(5000), false);
+      const record = task(id, sessionId);
+      if (index === 0) record.worktree = { settled: false, repoCwd: "/repo", worktreePath: "/isolated" };
+      subagentManager.register(record);
+      const limit = index < 2 ? { reason: "max_turns" as const, text: "turn limit" } : undefined;
+      subagentManager.complete(id, "x".repeat(5000), !!limit, false, limit);
     }
 
     await runtime.handlers.get("agent_settled")?.({ aborted: false });
@@ -194,6 +297,8 @@ describe("subagent completion delivery", () => {
     expect(runtime.sent).toHaveLength(1);
     expect(runtime.sent[0]?.content.length).toBeLessThanOrEqual(50_000);
     expect(runtime.sent[0]?.content).toContain("101 background subagent tasks completed");
+    expect(runtime.sent[0]?.content).toContain("Cannot continue task sub_bounded_0");
+    expect(runtime.sent[0]?.content).toMatch(/sub_bounded_1 .*continue with subagent_steer/);
     expect(runtime.sent[0]?.details).toBeDefined();
     expect(JSON.stringify(runtime.sent[0]?.details)).not.toContain("xxxx");
     await subagentManager.clearSession(sessionId);

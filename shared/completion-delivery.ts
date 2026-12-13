@@ -4,10 +4,10 @@ import { join, resolve } from "node:path";
 
 type Message = { customType: string; content: string; display: boolean; details?: unknown };
 type Send = (message: Message, options: { deliverAs: "steer"; triggerTurn: boolean }) => void;
-export type Completion = { ids?: string[]; message: Message; delivered: () => void };
+export type Completion = { ids?: string[]; message: Message; delivered: () => void; retainReceipt?: boolean };
 type Source = { storageDir?: string; sessionId: () => string | null; pending: (sessionId: string) => Completion[]; send: Send };
 type State = { sources: Map<string, Source>; timers: Map<string, ReturnType<typeof setTimeout>>; flushing?: Set<string> };
-type Notice = { version: 1; profile: string; source: string; sessionId: string; taskId: string; message: Message };
+type Notice = { version: 1; profile: string; source: string; sessionId: string; taskId: string; message: Message; retainReceipt?: boolean };
 
 // Process-global registry for active background work (shared across goal, background-terminal, subagent).
 export interface BackgroundWorkItem {
@@ -72,9 +72,11 @@ function persist(id: string, source: Source, sessionId: string, completion: Comp
   const taskId = completion.ids?.[0];
   if (!profile || !sessionId || completion.ids?.length !== 1 || !taskId) return;
   const { customType, content, display, details } = completion.message;
-  const notice: Notice = { version: 1, profile, source: id, sessionId, taskId, message: { customType, content, display, details } };
+  const notice: Notice = { version: 1, profile, source: id, sessionId, taskId, message: { customType, content, display, details }, retainReceipt: completion.retainReceipt };
   mkdirSync(profile, { recursive: true, mode: 0o700 });
   const path = join(profile, filename(notice));
+  // Interrupted runs can be rediscovered until their run directory expires.
+  if (notice.retainReceipt && existsSync(path.replace(/\.json$/, ".sent"))) return;
   // A notice another process is delivering right now is not missing: leave it claimed.
   if (existsSync(path.replace(/\.json$/, ".claim"))) return;
   // A leftover that cannot be read is not a record of this task: it would block the notice
@@ -105,7 +107,7 @@ function sweepOldNotices(profile: string): void {
     return;
   }
   for (const name of names) {
-    if (!name.endsWith(".json") && !name.endsWith(".claim")) continue;
+    if (!name.endsWith(".json") && !name.endsWith(".claim") && !name.endsWith(".sent")) continue;
     const path = join(profile, name);
     try {
       const age = Date.now() - statSync(path).mtimeMs;
@@ -122,7 +124,7 @@ function sweepOldNotices(profile: string): void {
   }
 }
 
-type Restored = { notice: Notice; claim?: string };
+type Restored = { notice: Notice; claim: string };
 
 function restore(id: string, source: Source, sessionId: string): Restored[] {
   const profile = source.storageDir;
@@ -145,6 +147,11 @@ function restore(id: string, source: Source, sessionId: string): Restored[] {
         const claim = path.replace(/\.json$/, ".claim");
         try {
           renameSync(path, claim);
+          // Another process may have sent the notice between our receipt check and persist.
+          if (notice.retainReceipt && existsSync(path.replace(/\.json$/, ".sent"))) {
+            unlinkSync(claim);
+            return [];
+          }
           // rename keeps the mtime, so a notice older than CLAIM_STALE_MS would look like a claim
           // whose owner died and be handed back at once - delivering the same task twice.
           const now = new Date();
@@ -165,24 +172,13 @@ function restore(id: string, source: Source, sessionId: string): Restored[] {
     });
 }
 
-function acknowledge(id: string, source: Source, sessionId: string, ids: string[], claim?: string): void {
-  const profile = source.storageDir;
-  if (!profile) return;
-  if (claim) {
-    try {
-      unlinkSync(claim);
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
-    }
-    return;
-  }
-  if (!existsSync(profile)) return;
-  for (const taskId of ids) {
-    try {
-      unlinkSync(join(profile, filename({ profile, source: id, sessionId, taskId })));
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
-    }
+function acknowledge(claim: string, retainReceipt?: boolean): void {
+  try {
+    // One rename both removes the pending notice and records successful delivery.
+    if (retainReceipt) renameSync(claim, claim.replace(/\.claim$/, ".sent"));
+    else unlinkSync(claim);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
   }
 }
 
@@ -203,8 +199,7 @@ function flush(profile: string | undefined, sessionId: string, triggerTurn: bool
   let triggerSent = false;
   // A claim held by an entry that is never delivered hides its notice until the stale-claim
   // sweep. Every claim is handed back unless its delivery acknowledged it.
-  const claims = new Set<string>();
-  const settled = new Set<string>();
+  const claims = new Map<string, boolean | undefined>();
   const handBack = (claim: string): void => {
     try {
       renameSync(claim, claim.replace(/\.claim$/, ".json"));
@@ -213,7 +208,7 @@ function flush(profile: string | undefined, sessionId: string, triggerTurn: bool
     }
   };
   try {
-    const batch: { id: string; source: Source; completion: Completion; ids: string[]; callbacks: (() => void)[]; claim?: string }[] = [];
+    const batch: { id: string; source: Source; completion: Completion; callbacks: (() => void)[]; claims: string[] }[] = [];
     for (const [id, source] of state.sources) {
       if (source.storageDir !== profile || source.sessionId() !== sessionId) continue;
       const covered = new Map<string, (typeof batch)[number]>();
@@ -224,6 +219,7 @@ function flush(profile: string | undefined, sessionId: string, triggerTurn: bool
       try {
         pending = source.pending(sessionId);
         notices = restore(id, source, sessionId);
+        for (const { claim, notice } of notices) claims.set(claim, notice.retainReceipt);
       } catch {
         continue;
       }
@@ -236,24 +232,18 @@ function flush(profile: string | undefined, sessionId: string, triggerTurn: bool
           first.callbacks.push(completion.delivered);
           continue;
         }
-        const entry = { id, source, completion, ids, callbacks: [completion.delivered] };
+        const entry = { id, source, completion, callbacks: [completion.delivered], claims: [] as string[] };
         batch.push(entry);
         for (const taskId of ids) covered.set(taskId, entry);
       }
       for (const { notice, claim } of notices) {
-        if (covered.has(notice.taskId)) {
-          // The in-memory copy wins this delivery, so the claim must go now: left behind, a
-          // stale claim is handed back after CLAIM_STALE_MS and the task is reported twice.
-          if (claim) {
-            try {
-              unlinkSync(claim);
-            } catch {
-              // Already gone.
-            }
-          }
+        const live = covered.get(notice.taskId);
+        if (live) {
+          // The live message can cover several saved notices. Keep all of them until send succeeds.
+          live.claims.push(claim);
           continue;
         }
-        const entry = { id, source, completion: { message: notice.message, delivered: () => {} }, ids: [notice.taskId], callbacks: [], claim };
+        const entry = { id, source, completion: { message: notice.message, delivered: () => {} }, callbacks: [], claims: [claim] };
         batch.push(entry);
         covered.set(notice.taskId, entry);
       }
@@ -263,7 +253,6 @@ function flush(profile: string | undefined, sessionId: string, triggerTurn: bool
     const deliverable = batch.filter(
       (entry) => current(entry.id, entry.source) && entry.source.sessionId() === sessionId,
     );
-    for (const entry of batch) if (entry.claim) claims.add(entry.claim);
     // An entry dropped here still holds its claim; the finally hands it back.
     // Isolate failures per source, not per batch: one extension whose send throws must not
     // swallow another's notices. Inside one source the order still holds, and a failed entry
@@ -272,7 +261,7 @@ function flush(profile: string | undefined, sessionId: string, triggerTurn: bool
     // The turn rides on the last card. If that card's send throws, no card carries it and the
     // notice sits until the user happens to type something; retry so it still wakes the model.
     for (let index = 0; index < deliverable.length; index++) {
-      const { id, source, completion, ids, callbacks, claim } = deliverable[index]!;
+      const { id, source, completion, callbacks, claims: held } = deliverable[index]!;
       if (failed.has(id)) continue;
       // send, acknowledge and the callbacks are one step: an acknowledge that throws used to
       // escape flush and stop every later source, and a callback that throws left the notice on
@@ -282,8 +271,10 @@ function flush(profile: string | undefined, sessionId: string, triggerTurn: bool
         source.send(completion.message, { deliverAs: "steer", triggerTurn: carriesTurn });
         sentAny = true;
         if (carriesTurn) triggerSent = true;
-        acknowledge(id, source, sessionId, ids, claim);
-        if (claim) settled.add(claim);
+        for (const claim of held) {
+          acknowledge(claim, claims.get(claim));
+          claims.delete(claim);
+        }
         for (const delivered of new Set(callbacks)) delivered();
       } catch {
         failed.add(id);
@@ -291,7 +282,7 @@ function flush(profile: string | undefined, sessionId: string, triggerTurn: bool
       }
     }
   } finally {
-    for (const claim of claims) if (!settled.has(claim)) handBack(claim);
+    for (const claim of claims.keys()) handBack(claim);
     flushing.delete(timerId);
   }
   if (triggerTurn && sentAny && !triggerSent) scheduleFlush(profile, sessionId);
