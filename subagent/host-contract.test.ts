@@ -2,8 +2,12 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "nod
 import { writeFakePiScript } from "./test-helpers/fake-pi.js";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { afterEach, expect, it, vi } from "vitest";
+import { afterAll, afterEach, expect, it, vi } from "vitest";
 import register, { subagentManager } from "./subagent.js";
+import { removeIsolatedTmpdir } from "./test-helpers/isolated-tmpdir.js";
+
+vi.mock("node:os", async (importOriginal) => (await import("./test-helpers/isolated-tmpdir.js")).isolatedTmpdir(importOriginal));
+afterAll(removeIsolatedTmpdir);
 
 // Host contract (ADR 0002, docs/adr/0002-budget-per-async-run.md).
 //

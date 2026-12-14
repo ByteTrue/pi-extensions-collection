@@ -38,6 +38,25 @@ describe("background_status tool", () => {
     expect(text).toContain("Use the read tool");
   });
 
+  it("reminds on an unchanged running preview, then shows new output normally", async () => {
+    const tool = registerOne(registerBackgroundStatusTool);
+    let write!: (chunk: Buffer) => unknown;
+    const task = manager.start("fixture", process.cwd(), SESSION_ID, {
+      operations: { exec: (_command, _cwd, { signal, onData }) => new Promise((_resolve, reject) => {
+        write = onData;
+        signal?.addEventListener("abort", () => reject(new Error("aborted")), { once: true });
+      }) },
+    });
+    const preview = async () => (await call(tool, { id: task.id }, SESSION_ID)).content[0]!.text;
+    write(Buffer.from("initial"));
+    expect(await preview()).toContain("initial");
+    const repeated = await preview();
+    expect(repeated).toContain("end your turn");
+    expect(repeated).not.toContain("initial");
+    write(Buffer.from(" progress"));
+    expect(await preview()).toContain("initial progress");
+  });
+
   it("throws for an unknown task id", async () => {
     await expect(call(registerOne(registerBackgroundStatusTool), { id: "bg_nope" }, SESSION_ID)).rejects.toThrow(
       /No background task found/,

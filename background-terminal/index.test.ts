@@ -81,13 +81,43 @@ describe("background-terminal extension", () => {
     const { toolNames, commandNames, events, rendererTypes } = harness();
     expect(toolNames.sort()).toEqual(["background_kill", "background_run", "background_status"]);
     expect(commandNames).toEqual(["background"]);
-    // No tool_call/tool_result subscription: the foreground-timeout hook moved to the
-    // separate small-extensions/bash-timeout extension (BYTE-10) — this package's
-    // installed source contains no hook code at all.
-    expect(events.sort()).toEqual(["agent_settled", "agent_start", "session_shutdown", "session_start", "turn_end"]);
+    expect(events.sort()).toEqual(["agent_settled", "agent_start", "context", "session_shutdown", "session_start", "tool_result", "turn_end"]);
     expect(rendererTypes).toEqual(["background-exit"]);
     expect(toolNames).not.toContain("bash");
     expect(toolNames).not.toContain("powershell");
+  });
+
+  it("hints on repeated live log reads without changing the read result or other sessions", async () => {
+    const { handlers, sent } = harness();
+    const session = "read-progress";
+    const ctx = { ...ctxFor(session), cwd: process.cwd() };
+    await handlers.session_start!({}, ctx);
+    await handlers.agent_start!({}, ctx);
+    const task = manager.start("fixture", ctx.cwd, session, {
+      operations: { exec: (_command, _cwd, { signal }) => new Promise((_resolve, reject) => {
+        signal?.addEventListener("abort", () => reject(new Error("aborted")), { once: true });
+      }) },
+    });
+    const read = (offset: number, path = task.outputPath, owner = ctx) => handlers.tool_result!({
+      toolName: "read", input: { path, offset, limit: 10 }, content: [{ type: "text", text: "result" }],
+    }, owner);
+    const next = () => handlers.context!({ messages: [] }, ctx);
+    try {
+      expect(await read(1)).toBeUndefined();
+      await read(11);
+      await read(11, join(ctx.cwd, task.id + ".log"));
+      await read(11, task.outputPath, { ...ctx, ...ctxFor("foreign") });
+      expect(await next()).toBeUndefined();
+      expect(await read(11)).toBeUndefined();
+      expect(await next()).toMatchObject({ messages: [{ role: "custom", content: expect.stringContaining("end your turn") }] });
+      expect(await next()).toBeUndefined();
+      expect(sent).toEqual([]);
+      await read(11);
+      await manager.stopAndWait(task.id, session);
+      expect(await next()).toBeUndefined();
+    } finally {
+      await manager.clearSession(session);
+    }
   });
 
   it("claims no fact owned by the separate bash-timeout entry", () => {
@@ -657,6 +687,32 @@ describe("background-terminal extension", () => {
 });
 
 describe("reload safety", () => {
+  it("publishes RPC changes and completion when another module copy starts the task", async () => {
+    const { handlers, sent } = harness();
+    const sessionId = "rpc-second-copy";
+    const setStatus = vi.fn();
+    const ctx = { ...ctxFor(sessionId, setStatus), mode: "rpc" };
+    await handlers.session_start!({}, ctx);
+    await handlers.agent_start!({}, ctx);
+    vi.resetModules();
+    const second = await import("./background-terminal.js");
+    expect(second.manager).not.toBe(manager);
+    const task = second.manager.start("fixture", process.cwd(), sessionId, {
+      operations: { exec: async () => ({ exitCode: 0 }) },
+    });
+    try {
+      expect(setStatus).toHaveBeenLastCalledWith("background-terminal", JSON.stringify([
+        { id: task.id, command: "fixture", status: "running", createdAt: task.createdAt },
+      ]));
+      await vi.waitFor(() => expect(setStatus.mock.lastCall?.[1]).toContain('"status":"exited"'));
+      await handlers.agent_settled!({}, ctx);
+      expect(sent).toHaveLength(1);
+      expect(sent[0]?.message.content).toContain(task.id);
+    } finally {
+      await manager.clearSession(sessionId);
+    }
+  });
+
   it("pins the task map, not the manager instance, so a reload picks up new methods", async () => {
     // /reload re-evaluates the module. If the instance were pinned, the old prototype would
     // keep serving calls after an upgrade-reload — the failure subagent.ts documents.

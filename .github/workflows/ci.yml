@@ -25,24 +25,27 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v5
-      - uses: actions/setup-node@v5
-        with:
-          cache: npm
-      # npm 10 crashes in Arborist when overriding workspace peers on Windows.
-      - name: Use npm 11 for workspace peer overrides
-        shell: bash
-        run: |
-          npm install --prefix "$RUNNER_TEMP/npm11" --no-save npm@11.21.3
-          node -e "require('node:fs').appendFileSync(process.env.GITHUB_PATH, require('node:path').join(process.env.RUNNER_TEMP, 'npm11', 'node_modules', '.bin') + require('node:os').EOL)"
-      # Distribution gate: every extension directory has an entry in the root pi manifest.
-      - run: node scripts/check-manifest.mjs
-      - run: npm ci
-      # Always run against the newest Pi release, whatever the lockfile resolved.
-      - run: npm install --no-save --package-lock=false @earendil-works/pi-coding-agent@latest @earendil-works/pi-tui@latest
-      - name: Load the git package through Pi
-        run: node scripts/check-loaded-extensions.mjs
-      # Type-check any workspace that defines a `typecheck` script.
-      - run: npm run typecheck --workspaces --if-present
-      # Run every workspace's test suite (vitest).
+      - uses: ./.github/actions/setup-pi
       - timeout-minutes: 10
         run: npm test
+
+  byspace:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v5
+      - uses: ./.github/actions/setup-pi
+      - uses: actions/checkout@v5
+        with:
+          repository: ByteTrue/byspace
+          ref: 89f5a26aa017fd89ae47255d1eba6b254d348d83
+          path: byspace
+          persist-credentials: false
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: byspace/go.mod
+          cache-dependency-path: byspace/go.sum
+      - name: Check Pi RPC contracts
+        env:
+          BYSPACE_TEST_DIR: ${{ github.workspace }}/byspace
+        run: npm run test:byspace

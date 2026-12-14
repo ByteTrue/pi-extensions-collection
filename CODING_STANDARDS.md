@@ -37,6 +37,10 @@ Make every swallowed error reachable from a test: a path that catches, ignores o
 
 Never let two test files share a directory under the OS temp directory. Vitest runs test files in parallel workers, so one file's cleanup or sweep deletes another file's fixtures. Create a root with `mkdtempSync(join(tmpdir(), …))`; when the code under test keeps its state in a fixed path there, isolate `tmpdir()` per file instead, as `isolatedTmpdir()` in `background-terminal/test-helpers.ts` does.
 
+## Reviewing asynchronous and persisted state
+
+For changes to asynchronous work or persisted state, trace the ordinary path and the relevant interruptions: failed writes, retry, process restart, and switching away from a session and back. Check what the owning session actually receives, what other sessions must not receive, and whether replay loses or duplicates a result. A flag or a file alone does not prove delivery.
+
 ## Contract and README co-update
 
 When a change modifies a tool's parameters, tool `details` shape, slash command arguments, or RPC status payload inside `<workspace>/`, update `<workspace>/README.md` in the same diff.

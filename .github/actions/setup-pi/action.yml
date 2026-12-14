@@ -1,0 +1,19 @@
+name: Install Pi dependencies
+description: Install workspace dependencies and test against the newest Pi release.
+runs:
+  using: composite
+  steps:
+    - uses: actions/setup-node@v5
+      with:
+        cache: npm
+    # npm 10 crashes in Arborist when overriding workspace peers on Windows.
+    - name: Use npm 11 for workspace peer overrides
+      shell: bash
+      run: |
+        npm install --prefix "$RUNNER_TEMP/npm11" --no-save npm@11.21.3
+        node -e "require('node:fs').appendFileSync(process.env.GITHUB_PATH, require('node:path').join(process.env.RUNNER_TEMP, 'npm11', 'node_modules', '.bin') + require('node:os').EOL)"
+    - shell: bash
+      run: npm ci
+    # Always run against the newest Pi release, whatever the lockfile resolved.
+    - shell: bash
+      run: npm install --no-save --package-lock=false @earendil-works/pi-coding-agent@latest @earendil-works/pi-tui@latest

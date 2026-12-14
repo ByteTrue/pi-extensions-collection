@@ -4,7 +4,7 @@ import { once } from "node:events";
 import { createWriteStream, mkdirSync, readdirSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { access, rm } from "node:fs/promises";
 import { constants as osConstants, tmpdir } from "node:os";
-import { delimiter, join } from "node:path";
+import { basename, delimiter, join, resolve } from "node:path";
 import { StringDecoder } from "node:string_decoder";
 import type { Readable } from "node:stream";
 import { finished } from "node:stream/promises";
@@ -628,23 +628,26 @@ async function reapOrphanPass(onOrphan?: (task: BackgroundTask) => boolean): Pro
   }
 }
 
+interface ManagerCallbacks {
+  onExit?: (task: BackgroundTask) => void;
+  onChange?: () => void;
+}
+
 export class BackgroundManager {
-  private readonly tasks: Map<string, InternalTask>;
-  private onExit?: (task: BackgroundTask) => void;
-  private onChange?: () => void;
 
   /** `tasks` is the caller's map: /reload re-evaluates this module, so the task data is
    * pinned to a process global while the manager itself is built fresh each load. Pinning
    * the instance instead left an old prototype alive after an upgrade-reload, which is the
    * failure subagent documents at its own pin (`subagent/subagent.ts`). */
-  constructor(tasks: Map<string, InternalTask> = new Map()) {
-    this.tasks = tasks;
-  }
+  constructor(
+    private readonly tasks: Map<string, InternalTask> = new Map(),
+    private readonly callbacks: ManagerCallbacks = {},
+  ) {}
 
   /** Registers callbacks for completion notifications and task-count changes. */
   init(onExit: (task: BackgroundTask) => void, onChange?: () => void): void {
-    this.onExit = onExit;
-    this.onChange = onChange;
+    this.callbacks.onExit = onExit;
+    this.callbacks.onChange = onChange;
   }
 
   /**
@@ -822,7 +825,7 @@ export class BackgroundManager {
     if (!task.notifyOnExit) return;
     task.notified = true;
     task.notificationPending = true;
-    this.onExit?.(this.toPublic(task));
+    this.callbacks.onExit?.(this.toPublic(task));
     this.pruneSettledHistory();
   }
 
@@ -870,7 +873,7 @@ export class BackgroundManager {
 
   private emitChange(): void {
     try {
-      this.onChange?.();
+      this.callbacks.onChange?.();
     } catch {
       // UI callbacks must not disrupt process lifecycle.
     }
@@ -909,7 +912,14 @@ const legacyTasks = (): Map<string, InternalTask> | undefined => {
   const legacy = (globalThis as unknown as Record<symbol, { tasks?: unknown } | undefined>)[LEGACY_MANAGER_KEY];
   return legacy?.tasks instanceof Map ? (legacy.tasks as Map<string, InternalTask>) : undefined;
 };
-export const manager = new BackgroundManager((globalStore[MANAGER_TASKS_KEY] ??= legacyTasks() ?? new Map()));
+// Pi can load the entry and an importing extension as separate module copies. Both
+// must publish through the current runtime, including tasks started before /reload.
+const callbacksKey = Symbol.for("@bytetrue/pi-background-terminal.callbacks");
+const callbackStore = globalThis as unknown as Record<symbol, ManagerCallbacks | undefined>;
+export const manager = new BackgroundManager(
+  globalStore[MANAGER_TASKS_KEY] ??= legacyTasks() ?? new Map(),
+  callbackStore[callbacksKey] ??= {},
+);
 
 registerBackgroundWorkProvider("background-terminal", (sessionId) =>
   manager
@@ -949,14 +959,14 @@ export function registerBackgroundRunTool(pi: ExtensionAPI): void {
   pi.registerTool({
     name: "background_run",
     label: "Run Command in Background",
-    description: `Starts a shell command in the background and returns immediately with a task id; the command keeps running on its own. Use it for work that should run hands-off — builds, test suites, dev servers, watch mode. When you need the output to decide your next step, use bash instead. After it starts, continue with other work or end your turn: its exit — natural, failed, or timed-out — arrives as a new message that starts your next turn. That notification is how you wait. There is no lifetime by default; pass timeout to set one (0 also means no timeout), and a task that hits it is killed and reported. Full output streams to a file (path in the result); use read on that path.`,
+    description: `Starts a shell command in the background and returns immediately with a task id; the command keeps running on its own. Use it for work that should run hands-off — builds, test suites, dev servers, watch mode. When you need the output to decide your next step, use bash instead. After it starts, continue with other work or end your turn: its exit — natural, failed, or timed-out — arrives as a new message that starts your next turn. That notification is how you wait. There is no lifetime by default; pass timeout to set one (0 also means no timeout), and a task that hits it is killed and reported. The exit notice includes recent output. Read the log file only for missing details, not to wait for completion.`,
     promptSnippet: `Start a command in the background; its exit arrives later as a new message. Use bash when you need the result now.`,
     // Positive-first wording (decision 001): each line says what to do; the wait model is stated
     // explicitly because a bare "do not poll" left a vacuum the model filled with `sleep`.
     promptGuidelines: [
       "Use background_run for work that should run hands-off — builds, test suites, dev servers, watch mode — anything you can leave running while you do other things",
       "When you need a command's output to decide your next step, use bash — it blocks and returns the output",
-      "After background_run returns, the command is already running: continue with other work or end your turn. Its exit arrives as a new message that starts your next turn — that notification is how you wait. background_status is for a one-off look at partial output, not a polling loop",
+      "After background_run returns, the command is already running: continue with other work or end your turn. Its exit arrives as a new message that starts your next turn — that notification is how you wait. If nothing else is ready, end your turn instead of repeatedly checking background_status or reading the log",
       "There is no lifetime by default; pass timeout (seconds) only when the command must be killed at a bound, and restart with background_run when that timeout notification arrives to renew a long-running service. Pi kills every task when the session exits",
       "For a command that may outlive bash's 120-second default, use background_run instead of blocking on bash",
     ],
@@ -998,7 +1008,7 @@ export function registerBackgroundRunTool(pi: ExtensionAPI): void {
               `status: running`,
               `Output file: ${task.outputPath}`,
               lifetime,
-              "Its exit will arrive as a new message. Do not poll or sleep on it: continue with other work, or end your turn if there is nothing else to do.",
+              "Its exit will arrive as a new message with recent output. Do not poll or sleep on it: continue with other work, or end your turn instead of rereading the log.",
             ].join("\n"),
           },
         ],
@@ -1063,11 +1073,12 @@ function sessionEnv(ctx: ExtensionContext): NodeJS.ProcessEnv {
 // ---------------------------------------------------------------------------
 
 export function registerBackgroundStatusTool(pi: ExtensionAPI): void {
+  let lastPreview: Pick<BackgroundTask, "id" | "lineCount" | "tail"> | undefined;
   pi.registerTool({
     name: "background_status",
     label: "Background Task Status",
     description:
-      "Check a background task by id. Returns status, exit code, output-file path, line count, and recent output. Read the file for full output; completion is reported automatically, so don't poll.",
+      "Check a background task by id. Returns status, exit code, output-file path, line count, and recent output. Use once for a progress check. Unchanged running previews are abbreviated. End your turn to await the exit notice.",
     promptSnippet: "Check one background task.",
     parameters: Type.Object({
       id: Type.String({ minLength: 1, description: "Task id from background_run." }),
@@ -1077,23 +1088,28 @@ export function registerBackgroundStatusTool(pi: ExtensionAPI): void {
       const task = manager.get(params.id, parentSessionId);
       if (!task) throw new Error(`No background task found with id "${params.id}".`);
 
+      const unchanged = task.status === "running" && lastPreview?.id === task.id &&
+        lastPreview.lineCount === task.lineCount && lastPreview.tail === task.tail;
+      lastPreview = task.status === "running" ? { id: task.id, lineCount: task.lineCount, tail: task.tail } : undefined;
       const text = [
         formatSummary(task),
         `Output file: ${task.outputPath}`,
         `Lines so far: ${task.lineCount}`,
-        task.status === "running"
-          ? task.tail
-            ? `Output so far (still running):\n${stripTerminal(task.tail)}`
-            : "(no output yet, still running)"
-          : task.tail
-            ? `Recent output:\n${stripTerminal(task.tail)}`
-            : "(no output)",
-        "Use the read tool on the output file path above to see the full output.",
+        formatPreview(task, unchanged),
       ].join("\n");
 
       return { content: [{ type: "text", text }], details: task };
     },
   });
+}
+
+function formatPreview(task: BackgroundTask, unchanged: boolean): string {
+  if (unchanged) return "Preview unchanged. Continue other work or end your turn; the exit notice arrives automatically.";
+  if (task.status === "running") {
+    return task.tail ? `Output so far (still running):\n${stripTerminal(task.tail)}` : "(no output yet, still running)";
+  }
+  const preview = task.tail ? `Recent output:\n${stripTerminal(task.tail)}` : "(no output)";
+  return preview + "\nUse the read tool on the output file path above to see the full output.";
 }
 
 function formatSummary(task: BackgroundTask): string {
@@ -1324,14 +1340,39 @@ export default function registerBackgroundTerminal(pi: ExtensionAPI): void {
   );
 
   registerBackgroundCommand(pi, () => updateStatus?.());
-  // No foreground-timeout hook here: the default for bash/powershell lives in the
-  // separate bash-timeout extension, so an install of this package contains no hook
-  // source at all.
   registerBackgroundRunTool(pi);
   registerBackgroundStatusTool(pi);
   registerBackgroundKillTool(pi);
 
+  // Keep read results byte-for-byte intact, including nested reads in scripts. Only the
+  // model's next request gets a hint when the same live log page was read twice.
+  let lastPage: string | undefined;
+  let remindTask: string | undefined;
+  pi.on("tool_result", (event, ctx) => {
+    if (event.toolName !== "read" || event.isError) return;
+    const { path, offset, limit } = event.input;
+    if (typeof path !== "string") return;
+    const id = basename(path, ".log");
+    if (!id.startsWith("bg_")) return;
+    const task = manager.get(id, ctx.sessionManager.getSessionId());
+    if (task?.status !== "running" || resolve(ctx.cwd, path) !== task.outputPath) return;
+    const page = JSON.stringify([id, offset ?? 1, limit]);
+    if (lastPage === page) remindTask = id;
+    lastPage = page;
+  });
+  pi.on("context", (event, ctx) => {
+    const id = remindTask;
+    remindTask = undefined;
+    if (!id || manager.get(id, ctx.sessionManager.getSessionId())?.status !== "running") return;
+    return { messages: [...event.messages, {
+      role: "custom" as const, customType: "background-wait", display: false, timestamp: Date.now(),
+      content: `Repeated log read for ${id}. Its exit will arrive automatically. Continue other work or end your turn.`,
+    }] };
+  });
+
   pi.on("agent_start", async () => {
+    lastPage = undefined;
+    remindTask = undefined;
     delivery.cancel();
     agentBusy = true;
   });
