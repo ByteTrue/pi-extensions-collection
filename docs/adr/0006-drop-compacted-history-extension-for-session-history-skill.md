@@ -3,6 +3,10 @@
 - Status: Accepted
 - Date: 2026-12-14
 
+## Context
+
+In practice, `search_compacted_history` had zero invocations across 603 sessions (`docs/research/auto-compact-400k-threshold.md`) and failed real multi-word, context-window, and `toolResult` queries unless a local embedding model was downloaded. Meanwhile, Pi natively exposes `$PI_SESSION_FILE` to `bash` and persists entries synchronously, so a model that knows the JSONL v3 format can query the session transcript directly without an extension or native runtime dependency.
+
 ## Decision
 
 Drop the `compacted-history` extension from `pi-extensions-collection` and replace it with a pure reference skill (`session-history`, maintained in `ByteTrue/skills` under `skills/in-progress/session-history/`) documenting Pi's `$PI_SESSION_FILE` JSONL v3 tree format so the agent composes targeted queries directly via shell commands.

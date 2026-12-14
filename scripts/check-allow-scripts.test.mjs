@@ -45,6 +45,6 @@ test("ignores an install script that only a dev or optional install reaches", ()
 });
 
 test("reads the root and the workspace entry as no installed package", () => {
-  const tree = lock({ "compacted-history": { version: "0.0.0", hasInstallScript: true, link: true } });
+  const tree = lock({ subagent: { version: "0.0.0", hasInstallScript: true, link: true } });
   assert.deepEqual(uncoveredScripts(tree, {}), []);
 });
