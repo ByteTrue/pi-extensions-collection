@@ -8,7 +8,6 @@
     "ask-user",
     "background-terminal",
     "bash-timeout",
-    "compacted-history",
     "goal",
     "subagent"
   ],
@@ -17,7 +16,6 @@
       "./ask-user/ask-user.ts",
       "./background-terminal/background-terminal.ts",
       "./bash-timeout/bash-timeout.ts",
-      "./compacted-history/compacted-history.ts",
       "./goal/goal.ts",
       "./subagent/subagent.ts"
     ]
@@ -32,7 +30,6 @@
     "@earendil-works/pi-coding-agent": "*"
   },
   "allowScripts": {
-    "onnxruntime-node": true,
-    "protobufjs": true
+    "protobufjs": false
   }
 }

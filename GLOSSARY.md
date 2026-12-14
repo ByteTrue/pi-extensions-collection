@@ -28,14 +28,6 @@ _Avoid_: Daemon job, BySpace terminal
 Any in-flight **Background Task** or **Subagent Task** registered in the shared process-global registry so `goal` can hold continuations and completion notices can report still-running work.
 _Avoid_: Background job
 
-**Compacted History**:
-The part of a session's transcript that compaction has replaced with a summary, so the model no longer receives it. The original entries remain in the session tree.
-_Avoid_: Memory, forgotten context, archived chat
-
-**History Hit**:
-One passage of **Compacted History** returned for a query, labeled as either a keyword match or a semantic match.
-_Avoid_: Memory, note, search result
-
 **Isolated Worktree**:
 A git worktree created for one **Subagent Task** so that concurrent writers do not share a HEAD, index or working tree. It is temporary: when the task settles, its work is preserved on a branch and the worktree is removed, unless the work could not be preserved or removed, in which case it stays on disk and the result says where.
 _Avoid_: Sandbox, clone, worktree isolation
