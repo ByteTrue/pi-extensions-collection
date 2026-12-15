@@ -432,4 +432,32 @@ describe("subagent isolation: continuation (ADR 0005)", () => {
       removeDir(scratch);
     }
   }, 20000);
+
+  it("merges multiple leftover worktree warnings into one startup notice", async () => {
+    const repo = makeRepo();
+    const first = join(tmpdir(), "pi-agent-sub_warn_a-11111111");
+    const second = join(tmpdir(), "pi-agent-sub_warn_b-22222222");
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const { handlers } = registerTools();
+    try {
+      mkdirSync(first);
+      writeFileSync(join(first, ".git"), `gitdir: ${join(repo, ".git", "worktrees", "missing-a")}\n`);
+      mkdirSync(second);
+      writeFileSync(join(second, ".git"), `gitdir: ${join(repo, ".git", "worktrees", "missing-b")}\n`);
+      await handlers.get("session_start")?.({}, CTX);
+      const calls = warn.mock.calls.map(args => String(args[0])).filter(msg => msg.includes("isolated worktree"));
+      expect(calls).toHaveLength(1);
+      expect(calls[0]).toContain("Found 2 isolated worktree directories");
+      expect(calls[0]).toContain("daily reminder");
+      expect(calls[0]).toContain(first);
+      expect(calls[0]).toContain(second);
+    } finally {
+      warn.mockRestore();
+      removeDir(first + ".pi-reported");
+      removeDir(second + ".pi-reported");
+      removeDir(first);
+      removeDir(second);
+      removeDir(repo);
+    }
+  });
 });

@@ -3,6 +3,9 @@ import { writeFakePiScript } from "./test-helpers/fake-pi.js";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+import { removeIsolatedTmpdir } from "./test-helpers/isolated-tmpdir.js";
+
+vi.mock("node:os", async (importOriginal) => (await import("./test-helpers/isolated-tmpdir.js")).isolatedTmpdir(importOriginal));
 
 import {
   buildPiArgs,
@@ -17,6 +20,7 @@ beforeAll(() => vi.stubEnv("PI_CODING_AGENT_DIR", agentDir));
 afterAll(() => {
   vi.unstubAllEnvs();
   rmSync(agentDir, { recursive: true, force: true });
+  removeIsolatedTmpdir();
 });
 
 // The fake pi CLI logs its argv and exits with a chosen code after a delay, so

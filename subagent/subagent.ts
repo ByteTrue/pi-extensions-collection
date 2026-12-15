@@ -3482,8 +3482,10 @@ export default function subagentExtension(pi: {
       await reapSubagentOrphans();
       // /reload and a crash both empty the in-memory repo set, so the shutdown prune never ran for
       // whatever was left. These are reported, never removed: ADR 0005 keeps them for inspection.
-      for (const item of await sweepOrphanedWorktrees()) {
-        console.warn(`Isolated worktree found; inspect it before assuming its work was preserved: ${item.path}`);
+      const leftovers = await sweepOrphanedWorktrees();
+      if (leftovers.length) {
+        const paths = leftovers.map(item => item.path).join("\n  ");
+        console.warn(`Found ${leftovers.length} isolated worktree director${leftovers.length === 1 ? "y" : "ies"}. Check for unsaved work before deleting (daily reminder):\n  ${paths}`);
       }
     }
     reportInterruptions(sessionId);

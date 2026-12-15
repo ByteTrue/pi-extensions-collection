@@ -1,5 +1,9 @@
 import { validateToolArguments, type ToolCall } from "@earendil-works/pi-ai";
-import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
+import { afterAll, describe, it, expect, beforeEach, afterEach, vi } from "vitest";
+import { removeIsolatedTmpdir } from "./test-helpers/isolated-tmpdir.js";
+
+vi.mock("node:os", async (importOriginal) => (await import("./test-helpers/isolated-tmpdir.js")).isolatedTmpdir(importOriginal));
+afterAll(removeIsolatedTmpdir);
 import subagentExtension from "./subagent.js";
 import {
   parseJsonEvent,

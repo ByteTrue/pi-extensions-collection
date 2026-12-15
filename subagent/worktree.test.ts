@@ -1,11 +1,21 @@
 import { afterAll, describe, it, expect, vi } from "vitest";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { spawn, spawnSync } from "node:child_process";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, renameSync, unlinkSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import { rmdir } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
 import { tmpdir } from "node:os";
-import { cleanupWorktree, createWorktree, describeWorktreeOutcome, findOrphanedWorktrees, pruneWorktrees, rememberWorktreeRepo, sweepOrphanedWorktrees, worktreeWorkPath, type WorktreeCleanupResult, type WorktreeInfo } from "./worktree.js";
+import { cleanupWorktree, createWorktree, describeWorktreeOutcome, discardWorktree, findOrphanedWorktrees, pruneWorktrees, rememberWorktreeRepo, sweepOrphanedWorktrees, worktreeWorkPath, type WorktreeCleanupResult, type WorktreeInfo } from "./worktree.js";
 import { gitSync, makeRepo } from "./test-helpers/git-repo.js";
 import { removeIsolatedTmpdir } from "./test-helpers/isolated-tmpdir.js";
 
+vi.mock("node:fs", async (original) => {
+  const fs = await original<typeof import("node:fs")>();
+  return { ...fs, utimesSync: vi.fn(fs.utimesSync), unlinkSync: vi.fn(fs.unlinkSync), writeFileSync: vi.fn(fs.writeFileSync) };
+});
+vi.mock("node:fs/promises", async (original) => {
+  const fs = await original<typeof import("node:fs/promises")>();
+  return { ...fs, rmdir: vi.fn(fs.rmdir) };
+});
 vi.mock("node:os", async (importOriginal) => (await import("./test-helpers/isolated-tmpdir.js")).isolatedTmpdir(importOriginal));
 afterAll(removeIsolatedTmpdir);
 
@@ -365,6 +375,314 @@ describe("repository markers", () => {
 });
 
 describe("worktrees a crash left behind", () => {
+  it("warns when writing ownership fails and still reports the directory", async () => {
+    const repo = makeRepo();
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const real = vi.mocked(writeFileSync).getMockImplementation()!;
+    vi.mocked(writeFileSync).mockImplementation((path, data, options) => {
+      if (basename(String(path)) === "pi-owner") throw new Error("denied");
+      real(path, data, options);
+    });
+    let info: WorktreeInfo | undefined;
+    try {
+      info = await createWorktree(repo, "sub_denied");
+      expect(warn).toHaveBeenCalledWith(expect.stringContaining("Cannot mark active worktree"));
+      expect(await sweepOrphanedWorktrees(dirname(info.path))).toContainEqual({ path: info.path, repo });
+    } finally {
+      vi.mocked(writeFileSync).mockImplementation(real);
+      warn.mockRestore();
+      if (info) removeDir(info.path);
+      removeDir(repo);
+    }
+  });
+
+  it("renews long-running tasks, recovers from a denied heartbeat and stops on marker loss", async () => {
+    const repo = makeRepo();
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    vi.useFakeTimers({ toFake: ["setInterval", "clearInterval", "Date"] });
+    let info: WorktreeInfo | undefined;
+    try {
+      info = await createWorktree(repo, "sub_long");
+      const root = dirname(info.path);
+      const marker = join(gitSync(info.path, "rev-parse", "--absolute-git-dir"), "pi-owner");
+      vi.setSystemTime(Date.now() + 2 * 86_400_000);
+      vi.mocked(utimesSync).mockImplementationOnce(() => { throw Object.assign(new Error("denied"), { code: "EACCES" }); });
+      vi.advanceTimersByTime(60_000);
+      expect(warn).toHaveBeenCalledWith(expect.stringContaining("Cannot renew worktree owner"));
+      expect(await sweepOrphanedWorktrees(root)).not.toContainEqual({ path: info.path, repo });
+      rmSync(marker);
+      vi.advanceTimersByTime(30_000);
+      expect(vi.getTimerCount()).toBe(0);
+      expect(await sweepOrphanedWorktrees(root)).toContainEqual({ path: info.path, repo });
+    } finally {
+      vi.useRealTimers();
+      warn.mockRestore();
+      if (info) removeDir(info.path);
+      removeDir(repo);
+    }
+  });
+
+  it("reports stale PID reuse and keeps a worktree with a damaged removal journal", async () => {
+    const repo = makeRepo();
+    const info = await createWorktree(repo, "sub_stale");
+    const admin = gitSync(info.path, "rev-parse", "--absolute-git-dir");
+    const journal = info.path + ".pi-removal.json";
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      utimesSync(join(admin, "pi-owner"), new Date(0), new Date(0));
+      writeFileSync(journal, "broken");
+      expect(await sweepOrphanedWorktrees(dirname(info.path))).toContainEqual({ path: info.path, repo });
+      gitSync(repo, "worktree", "lock", info.path);
+      expect(await cleanupWorktree(repo, info, "locked")).toMatchObject({ kind: "kept" });
+      expect(warn).toHaveBeenCalledWith(expect.stringContaining("Cannot journal removal"));
+      expect(existsSync(info.path)).toBe(true);
+    } finally {
+      warn.mockRestore();
+      removeDir(journal);
+      removeDir(info.path);
+      removeDir(repo);
+    }
+  });
+
+  it("recovers partial removal without .git but never deletes remaining files", async () => {
+    const repo = makeRepo();
+    const info = await createWorktree(repo, "sub_partial");
+    const root = dirname(info.path);
+    try {
+      gitSync(repo, "worktree", "lock", info.path);
+      expect(await cleanupWorktree(repo, info, "locked")).toMatchObject({ kind: "kept" });
+      expect(await sweepOrphanedWorktrees(root)).toContainEqual({ path: info.path, repo });
+      const admin = gitSync(info.path, "rev-parse", "--absolute-git-dir");
+      removeDir(admin);
+      for (const name of readdirSync(info.path)) removeDir(join(info.path, name));
+      const file = join(info.path, "unsaved");
+      writeFileSync(file, "keep me");
+      expect(findOrphanedWorktrees(root)).toContainEqual({ path: info.path, repo });
+      await sweepOrphanedWorktrees(root);
+      expect(readFileSync(file, "utf8")).toBe("keep me");
+      rmSync(file);
+      rmSync(info.path + ".pi-reported", { force: true });
+      vi.mocked(rmdir)
+        .mockRejectedValueOnce(Object.assign(new Error("locked"), { code: "EBUSY" }))
+        .mockRejectedValueOnce(Object.assign(new Error("locked"), { code: "EBUSY" }));
+      expect(await sweepOrphanedWorktrees(root)).toContainEqual({ path: info.path, repo });
+      expect(existsSync(info.path)).toBe(true);
+      vi.mocked(rmdir).mockRejectedValueOnce(Object.assign(new Error("locked"), { code: "EBUSY" }));
+      expect(await sweepOrphanedWorktrees(root)).not.toContainEqual({ path: info.path, repo });
+      expect(existsSync(info.path + ".pi-reported")).toBe(false);
+      expect(existsSync(info.path + ".pi-removal.json")).toBe(false);
+      expect(existsSync(info.path)).toBe(false);
+    } finally {
+      removeDir(info.path);
+      removeDir(repo);
+    }
+  });
+
+  it("retries removeWorktree after transient locks and clears existing removal journals", async () => {
+    const repo = makeRepo();
+    const first = await createWorktree(repo, "sub_retry");
+    const second = await createWorktree(repo, "sub_discard");
+    const third = await createWorktree(repo, "sub_exhaust");
+    try {
+      gitSync(repo, "worktree", "lock", first.path);
+      expect(await cleanupWorktree(repo, first, "locked")).toMatchObject({ kind: "kept" });
+      expect(existsSync(first.path + ".pi-removal.json")).toBe(true);
+      removeDir(gitSync(first.path, "rev-parse", "--absolute-git-dir"));
+      for (const name of readdirSync(first.path)) removeDir(join(first.path, name));
+      vi.mocked(rmdir).mockRejectedValueOnce(Object.assign(new Error("locked"), { code: "EBUSY" }));
+      expect(await discardWorktree(repo, first.path)).toBeUndefined();
+      expect(existsSync(first.path)).toBe(false);
+      expect(existsSync(first.path + ".pi-removal.json")).toBe(false);
+
+      gitSync(repo, "worktree", "lock", third.path);
+      await cleanupWorktree(repo, third, "locked");
+      removeDir(gitSync(third.path, "rev-parse", "--absolute-git-dir"));
+      for (const name of readdirSync(third.path)) removeDir(join(third.path, name));
+      for (let i = 0; i < 6; i++) {
+        vi.mocked(rmdir).mockRejectedValueOnce(Object.assign(new Error("busy"), { code: "EBUSY" }));
+      }
+      expect(await discardWorktree(repo, third.path)).toBeTruthy();
+      expect(existsSync(third.path)).toBe(true);
+
+      const holder = spawn(process.execPath, ["-e", "setTimeout(() => {}, 500)"], { cwd: second.path, windowsHide: true });
+      const closed = new Promise<void>(resolve => holder.once("close", () => resolve()));
+      await new Promise<void>(resolve => holder.once("spawn", resolve));
+      try {
+        expect(await discardWorktree(repo, second.path)).toBeUndefined();
+      } finally {
+        await closed;
+      }
+      expect(existsSync(second.path)).toBe(false);
+      expect(existsSync(second.path + ".pi-removal.json")).toBe(false);
+    } finally {
+      for (const path of [first.path, third.path]) {
+        if (existsSync(join(path, ".git"))) {
+          try {
+            gitSync(repo, "worktree", "unlock", path);
+          } catch {}
+        }
+        removeDir(path);
+      }
+      removeDir(second.path);
+      removeDir(repo);
+    }
+  });
+
+  it("ignores directories removed concurrently during a sweep without writing reminders", async () => {
+    const repo = makeRepo();
+    const infoA = await createWorktree(repo, "sub_conc_a");
+    const infoB = await createWorktree(repo, "sub_conc_b");
+    const root = dirname(infoA.path);
+    const realWrite = vi.mocked(writeFileSync).getMockImplementation()!;
+    try {
+      gitSync(repo, "worktree", "lock", infoA.path);
+      await cleanupWorktree(repo, infoA, "locked");
+      removeDir(gitSync(infoA.path, "rev-parse", "--absolute-git-dir"));
+      for (const name of readdirSync(infoA.path)) removeDir(join(infoA.path, name));
+      removeDir(gitSync(infoB.path, "rev-parse", "--absolute-git-dir"));
+
+      const realRmdir = vi.mocked(rmdir).getMockImplementation()!;
+      vi.mocked(rmdir).mockImplementationOnce(async (p) => {
+        removeDir(infoB.path);
+        return realRmdir(p);
+      });
+      const reports = await sweepOrphanedWorktrees(root);
+      expect(reports).not.toContainEqual({ path: infoB.path, repo });
+      expect(existsSync(infoB.path + ".pi-reported")).toBe(false);
+
+      const infoC = await createWorktree(repo, "sub_conc_c");
+      try {
+        removeDir(gitSync(infoC.path, "rev-parse", "--absolute-git-dir"));
+        vi.mocked(writeFileSync).mockImplementationOnce((p, d, o) => {
+          realWrite(p, d, o);
+          removeDir(infoC.path);
+        });
+        expect(await sweepOrphanedWorktrees(root)).not.toContainEqual({ path: infoC.path, repo });
+        expect(existsSync(infoC.path + ".pi-reported")).toBe(false);
+      } finally {
+        removeDir(infoC.path);
+      }
+    } finally {
+      vi.mocked(writeFileSync).mockImplementation(realWrite);
+      removeDir(infoA.path);
+      removeDir(infoB.path);
+      removeDir(repo);
+    }
+  });
+
+  it("keeps a replacement directory and reaps abandoned markers", async () => {
+    const repo = makeRepo();
+    const { path, ...rest } = await createWorktree(repo, "sub_replaced");
+    const root = dirname(path);
+    try {
+      gitSync(repo, "worktree", "lock", path);
+      await cleanupWorktree(repo, { path, ...rest }, "locked");
+      removeDir(gitSync(path, "rev-parse", "--absolute-git-dir"));
+      renameSync(path, path + ".old");
+      mkdirSync(path);
+      expect(await sweepOrphanedWorktrees(root)).not.toContainEqual({ path, repo });
+      expect(existsSync(path)).toBe(true);
+      expect(existsSync(path + ".pi-removal.json")).toBe(false);
+      expect(existsSync(path + ".pi-reported")).toBe(false);
+      removeDir(path);
+      await sweepOrphanedWorktrees(root);
+      expect(existsSync(path + ".pi-removal.json")).toBe(false);
+      expect(existsSync(path + ".pi-reported")).toBe(false);
+    } finally {
+      removeDir(path);
+      removeDir(path + ".old");
+      removeDir(repo);
+    }
+  });
+
+  it("reports a fresh marker once its owner process has exited", async () => {
+    const repo = makeRepo();
+    const info = await createWorktree(repo, "sub_dead_pid");
+    try {
+      const dead = spawnSync(process.execPath, ["-e", ""]);
+      const marker = join(gitSync(info.path, "rev-parse", "--absolute-git-dir"), "pi-owner");
+      writeFileSync(marker, String(dead.pid));
+      expect(await sweepOrphanedWorktrees(dirname(info.path))).toContainEqual({ path: info.path, repo });
+    } finally {
+      await discardWorktree(repo, info.path);
+      removeDir(info.path);
+      removeDir(repo);
+    }
+  });
+
+  it.each(["EEXIST", "EACCES"])("handles reminder creation %s", async code => {
+    const root = mkdtempSync(join(tmpdir(), "reminders-"));
+    const path = join(root, "pi-agent-sub_test-12345678");
+    try {
+      mkdirSync(path);
+      writeFileSync(join(path, ".git"), `gitdir: ${join(root, ".git", "worktrees", "missing")}`);
+      vi.mocked(writeFileSync).mockImplementationOnce(() => { throw Object.assign(new Error(code), { code }); });
+      expect(await sweepOrphanedWorktrees(root)).toHaveLength(code === "EEXIST" ? 0 : 1);
+    } finally {
+      removeDir(root);
+    }
+  });
+
+  it("warns and retries when deleting a stale marker fails", async () => {
+    const root = mkdtempSync(join(tmpdir(), "markers-"));
+    const marker = join(root, "pi-agent-sub_test-12345678.pi-reported");
+    const customReported = join(root, "pi-agent-repo-custom-1234abcd.pi-reported");
+    const customRemoval = join(root, "pi-agent-repo-custom-1234abcd.pi-removal.json");
+    const liveCustomDir = join(root, "pi-agent-repo-live-1234abcd");
+    const liveCustomRemoval = `${liveCustomDir}.pi-removal.json`;
+    const repoMarker = join(root, "pi-agent-repo-0123456789abcdef.json");
+    const repo = makeRepo();
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      mkdirSync(liveCustomDir);
+      writeFileSync(liveCustomRemoval, "{}");
+      writeFileSync(marker, "");
+      writeFileSync(customReported, "");
+      writeFileSync(customRemoval, "{}");
+      writeFileSync(repoMarker, JSON.stringify({ repo }));
+      vi.mocked(unlinkSync).mockImplementationOnce(() => { throw Object.assign(new Error("denied"), { code: "EACCES" }); });
+      await sweepOrphanedWorktrees(root);
+      expect(warn).toHaveBeenCalledWith(expect.stringContaining("Cannot remove marker"));
+      await sweepOrphanedWorktrees(root);
+      expect(existsSync(marker)).toBe(false);
+      expect(existsSync(customReported)).toBe(false);
+      expect(existsSync(customRemoval)).toBe(false);
+      expect(existsSync(liveCustomRemoval)).toBe(true);
+      expect(existsSync(repoMarker)).toBe(true);
+      expect(await sweepOrphanedWorktrees(join(root, "missing"))).toEqual([]);
+    } finally {
+      warn.mockRestore();
+      removeDir(repo);
+      removeDir(root);
+    }
+  });
+
+  it("skips live owners and reports a leftover again only after the reminder interval", async () => {
+    const repo = makeRepo();
+    const info = await createWorktree(repo, "sub_live");
+    const root = dirname(info.path);
+    try {
+      const reported = async () => (await sweepOrphanedWorktrees(root)).map(item => item.path);
+      expect(await reported()).not.toContain(info.path);
+      // Git lost the registration but the directory survived.
+      removeDir(gitSync(info.path, "rev-parse", "--absolute-git-dir"));
+      expect(await reported()).toContain(info.path);
+      expect(await reported()).not.toContain(info.path);
+      const yesterday = new Date(Date.now() - 86_401_000);
+      utimesSync(`${info.path}.pi-reported`, yesterday, yesterday);
+      writeFileSync(`${info.path}.pi-reported.lock`, "");
+      expect(await reported()).not.toContain(info.path);
+      rmSync(`${info.path}.pi-reported.lock`);
+      expect(await reported()).toContain(info.path);
+      expect(await reported()).not.toContain(info.path);
+      expect(existsSync(`${info.path}.pi-reported.lock`)).toBe(false);
+      expect(existsSync(info.path)).toBe(true);
+    } finally {
+      removeDir(info.path);
+      removeDir(repo);
+    }
+  });
+
   it("finds them from disk and never removes a directory, per ADR 0005", async () => {
     // The in-memory repo set is empty after a reload or restart, so the shutdown prune never
     // runs; a worktree's own .git file is the durable link back to its repository.

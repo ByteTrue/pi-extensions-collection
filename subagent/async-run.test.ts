@@ -2,8 +2,12 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "nod
 import { writeFakePiScript } from "./test-helpers/fake-pi.js";
 import { tmpdir } from "node:os";
 import { basename, join, resolve } from "node:path";
-import { expect, it, vi } from "vitest";
+import { afterAll, expect, it, vi } from "vitest";
 import register, { acquireSubagentSession, subagentManager } from "./subagent.js";
+import { removeIsolatedTmpdir } from "./test-helpers/isolated-tmpdir.js";
+
+vi.mock("node:os", async (importOriginal) => (await import("./test-helpers/isolated-tmpdir.js")).isolatedTmpdir(importOriginal));
+afterAll(removeIsolatedTmpdir);
 
 it.each(["normal", "shutdown", "stop-on-shutdown"])("publishes a live pointer and replayable completion (%s)", async (mode) => {
   const stopping = mode === "stop-on-shutdown";

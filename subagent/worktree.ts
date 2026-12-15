@@ -1,9 +1,11 @@
 import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { createHash } from "node:crypto";
-import { existsSync, readdirSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
+import { rmdir } from "node:fs/promises";
+import { setTimeout as delay } from "node:timers/promises";
+import { existsSync, lstatSync, utimesSync, readdirSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, isAbsolute, join, normalize } from "node:path";
+import { basename, dirname, isAbsolute, join, normalize } from "node:path";
 import { promisify } from "node:util";
 
 const execFileAsync = promisify(execFile);
@@ -69,6 +71,14 @@ export async function createWorktree(cwd: string, taskId: string): Promise<Workt
   // The shutdown prune lives in memory; a marker outlives the process so a later sweep can
   // prune entries whose directory is already gone.
   rememberWorktreeRepo(cwd);
+  const admin = linkedWorktreeAdminDir(path);
+  if (admin) {
+    try {
+      markOwner(path, admin);
+    } catch (error) {
+      console.warn(`Cannot mark active worktree ${path}: ${(error as Error).message}`);
+    }
+  }
   return { path, workPath: worktreeWorkPath(path, prefix), branch, baseSha };
 }
 
@@ -109,7 +119,10 @@ export async function cleanupWorktree(
   description: string,
 ): Promise<WorktreeCleanupResult> {
   // Gone before settling: nothing was inspected, so this is not "the task left no changes".
-  if (!existsSync(worktree.path)) return { kind: "vanished", path: worktree.path };
+  if (!existsSync(worktree.path)) {
+    releaseOwner(worktree.path);
+    return { kind: "vanished", path: worktree.path };
+  }
   try {
     const status = await git(worktree.path, ["status", "--porcelain"], 10000);
     const currentSha = await git(worktree.path, ["rev-parse", "HEAD"], 5000);
@@ -142,6 +155,8 @@ export async function cleanupWorktree(
     // Deleting a worktree whose work could not be preserved would destroy it.
     // A directory left in the temp directory is recoverable; lost work is not.
     return { kind: "kept", path: worktree.path, error: `the task's work could not be preserved on a branch: ${(error as Error).message}` };
+  } finally {
+    releaseOwner(worktree.path);
   }
 }
 
@@ -166,7 +181,11 @@ export function describeWorktreeOutcome(result: WorktreeCleanupResult): string {
  * it. Returns undefined once it is gone, or why it could not be removed.
  */
 export async function discardWorktree(repoCwd: string, worktreePath: string): Promise<string | undefined> {
-  return removeWorktree(repoCwd, worktreePath);
+  try {
+    return await removeWorktree(repoCwd, worktreePath);
+  } finally {
+    releaseOwner(worktreePath);
+  }
 }
 
 /**
@@ -177,16 +196,135 @@ export async function pruneWorktrees(repoCwd: string): Promise<void> {
   await git(repoCwd, ["worktree", "prune"], 5000).catch(() => undefined);
 }
 
-/** Force-removes a worktree; returns undefined once it is gone, or why it could not be removed. */
+function linkedWorktreeAdminDir(path: string): string | undefined {
+  try {
+    const pointer = /^gitdir:\s*(.+?)\s*$/.exec(readFileSync(join(path, ".git"), "utf8"))?.[1];
+    if (pointer) return normalize(isAbsolute(pointer) ? pointer : join(path, pointer));
+  } catch {
+    // Not a linked checkout, or already removed.
+  }
+  return undefined;
+}
+
+// Only a running task renews its lease. A recycled PID alone cannot keep it alive.
+const heartbeats = new Map<string, { timer: NodeJS.Timeout; marker: string }>();
+const HEARTBEAT_MS = 30_000;
+const OWNER_MARKER_NAME = "pi-owner";
+function markOwner(path: string, admin: string): void {
+  const marker = join(admin, OWNER_MARKER_NAME);
+  writeFileSync(marker, String(process.pid), { flag: "wx", mode: 0o600 });
+  const timer = setInterval(() => {
+    try {
+      const now = new Date();
+      utimesSync(marker, now, now);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") releaseOwner(path);
+      else console.warn(`Cannot renew worktree owner: ${(error as Error).message}`);
+    }
+  }, HEARTBEAT_MS);
+  heartbeats.set(path, { timer: timer.unref(), marker });
+}
+
+function releaseOwner(path: string): void {
+  const owner = heartbeats.get(path);
+  if (!owner) return;
+  clearInterval(owner.timer);
+  heartbeats.delete(path);
+  removeMarker(owner.marker);
+}
+
+function removeMarker(path: string): void {
+  try {
+    unlinkSync(path);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") console.warn(`Cannot remove marker ${path}: ${(error as Error).message}`);
+  }
+}
+
+// Written only after preservation (or before a child ever ran). The sibling survives
+// partial Git removal, including loss of .git. Never take a deletion path from JSON.
+const PENDING_SUFFIX = ".pi-removal.json";
+const REPORTED_SUFFIX = ".pi-reported";
+const REMINDER_LOCK_SUFFIX = ".pi-reported.lock";
+const REMINDER_LOCK_STALE_MS = 60_000;
+interface RemovalRecord { repo: string; admin: string; identity: string }
+
+function repositoryForAdmin(admin: string, path?: string): string | undefined {
+  const worktrees = dirname(admin);
+  const gitDir = dirname(worktrees);
+  if (basename(worktrees) !== "worktrees" || basename(gitDir) !== ".git" || !isAbsolute(admin)) return;
+  if (path && basename(admin) !== basename(path)) return;
+  return dirname(gitDir);
+}
+
+function directoryIdentity(path: string): string | undefined {
+  const stat = lstatSync(path, { bigint: true, throwIfNoEntry: false });
+  if (stat?.isDirectory() && stat.ino !== 0n) return [stat.dev, stat.ino, stat.birthtimeNs].join(":");
+  return undefined;
+}
+
+function pendingRemoval(path: string): RemovalRecord | undefined {
+  if (!existsSync(path + PENDING_SUFFIX)) return;
+  try {
+    const record = JSON.parse(readFileSync(path + PENDING_SUFFIX, "utf8"));
+    if (typeof record.repo === "string" && typeof record.admin === "string" && typeof record.identity === "string" &&
+        repositoryForAdmin(record.admin, path) === record.repo) return record;
+  } catch {
+    // A damaged journal cannot authorize cleanup.
+  }
+  return undefined;
+}
+
+function clearRemovalMarkers(path: string): void {
+  removeMarker(path + PENDING_SUFFIX);
+  removeMarker(path + REPORTED_SUFFIX);
+}
+
+async function finishRemoval(path: string, record: RemovalRecord, retries: number): Promise<boolean> {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      if (lstatSync(record.admin, { throwIfNoEntry: false }) || directoryIdentity(path) !== record.identity) return false;
+      await rmdir(path); // Atomic empty-only removal, even if a writer races recovery.
+      clearRemovalMarkers(path);
+      return true;
+    } catch (error) {
+      if (attempt >= retries || !["EBUSY", "EPERM", "EACCES"].includes((error as NodeJS.ErrnoException).code ?? "")) return false;
+      await delay(100 * (attempt + 1));
+    }
+  }
+}
+
 async function removeWorktree(repoCwd: string, worktreePath: string): Promise<string | undefined> {
+  const admin = linkedWorktreeAdminDir(worktreePath);
+  const repo = admin && repositoryForAdmin(admin, worktreePath);
+  const existing = pendingRemoval(worktreePath);
+  const identity = directoryIdentity(worktreePath);
+  let recorded: RemovalRecord | undefined =
+    existing && identity && existing.identity === identity && (!admin || !repo || (existing.repo === repo && existing.admin === admin))
+      ? existing
+      : undefined;
+  if (!recorded && admin && repo && identity && !existing) {
+    try {
+      const record = { repo, admin, identity };
+      writeFileSync(worktreePath + PENDING_SUFFIX, JSON.stringify(record), { flag: "wx", mode: 0o600 });
+      recorded = record;
+    } catch (error) {
+      console.warn(`Cannot journal removal of ${worktreePath}: ${(error as Error).message}`);
+    }
+  }
+  let failure = "Git left the directory on disk";
   try {
     await git(repoCwd, ["worktree", "remove", "--force", worktreePath], 10000);
-    return undefined;
   } catch (error) {
-    // A directory that is already gone leaves an administrative entry behind; prune clears it.
+    failure = (error as Error).message;
     await pruneWorktrees(repoCwd);
-    return existsSync(worktreePath) ? (error as Error).message : undefined;
   }
+  if (!existsSync(worktreePath)) {
+    if (recorded || existing) clearRemovalMarkers(worktreePath);
+    return undefined;
+  }
+  if (recorded && await finishRemoval(worktreePath, recorded, 5)) return undefined;
+  return failure;
 }
 
 /** A worktree a previous process left on disk, with the repository that administers it. */
@@ -198,8 +336,7 @@ export interface OrphanedWorktree {
 /**
  * Worktrees a crash left behind, discovered from the disk instead of from this process's
  * memory: `/reload` and a restart both empty the in-memory repo set, so the shutdown prune
- * never runs for them. A linked worktree's `.git` is a file naming the repository that owns
- * it, which is the only durable link back.
+ * never runs for them. A pending removal can outlive the .git pointer.
  */
 export function findOrphanedWorktrees(root = tmpdir()): OrphanedWorktree[] {
   const found: OrphanedWorktree[] = [];
@@ -212,43 +349,39 @@ export function findOrphanedWorktrees(root = tmpdir()): OrphanedWorktree[] {
   for (const name of names) {
     if (!name.startsWith("pi-agent-")) continue;
     const path = join(root, name);
-    let pointer: string;
-    try {
-      pointer = readFileSync(join(path, ".git"), "utf8");
-    } catch {
+    const admin = linkedWorktreeAdminDir(path);
+    if (!admin) {
+      const record = pendingRemoval(path);
+      if (record) found.push({ path, repo: record.repo });
       continue;
     }
-    const match = /^gitdir:\s*(.+?)\s*$/m.exec(pointer);
-    if (!match) continue;
-    // A gitdir can be absolute on Windows too ("C:/..." or "C:\\..."), and join() on Windows
-    // produces backslashes for relative paths; normalize separators before parsing.
-    const admin = (isAbsolute(match[1]!) ? match[1]! : join(path, match[1]!)).replaceAll("\\", "/");
-    const marker = "/worktrees/";
-    const index = admin.lastIndexOf(marker);
-    if (index < 0) continue;
-    const gitdir = admin.slice(0, index);
-    if (!gitdir.endsWith("/.git")) continue;
-    found.push({ path, repo: normalize(dirname(gitdir)) });
+    const repo = repositoryForAdmin(admin);
+    if (repo) found.push({ path, repo });
   }
   return found;
 }
 
 /**
- * Reports worktrees a crash left behind and clears the administrative entries that no longer
- * have a directory. It never removes a directory: ADR 0005 and GLOSSARY's *Isolated Worktree*
- * both say a worktree a killed process left behind stays on disk for inspection, and another
- * Pi process may own it. Discovery is the part that was missing — `/reload` and a restart both
- * empty the in-memory repo set, so the shutdown prune never ran for these.
+ * ADR 0005 protects interrupted tasks. Only finish an already-requested Git removal
+ * when its registration has gone and the directory is empty.
  */
 export async function sweepOrphanedWorktrees(root = tmpdir()): Promise<OrphanedWorktree[]> {
   const orphaned = findOrphanedWorktrees(root);
   // A repository whose every worktree directory is gone cannot be found from disk, and its
   // administrative entries then live forever. Each repository this extension has used leaves one
   // marker, one file per repository so concurrent processes never overwrite each other.
-  const repos = new Set(orphaned.map((item) => item.repo));
+  const repos = new Set(orphaned.filter(item => linkedWorktreeAdminDir(item.path)).map(item => item.repo));
   let markers: string[] = [];
   try {
-    markers = readdirSync(root).filter((name) => name.startsWith(REPO_MARKER_PREFIX) && name.endsWith(".json"));
+    for (const name of readdirSync(root)) {
+      const suffix = [PENDING_SUFFIX, REPORTED_SUFFIX, REMINDER_LOCK_SUFFIX].find(ext => name.endsWith(ext));
+      if (suffix) {
+        const stem = name.slice(0, -suffix.length);
+        if (stem.startsWith("pi-agent-") && !existsSync(join(root, stem))) removeMarker(join(root, name));
+      } else if (name.startsWith(REPO_MARKER_PREFIX) && name.endsWith(".json")) {
+        markers.push(name);
+      }
+    }
   } catch {
     markers = [];
   }
@@ -272,7 +405,74 @@ export async function sweepOrphanedWorktrees(root = tmpdir()): Promise<OrphanedW
     repos.add(repo);
   }
   for (const repo of repos) await pruneWorktrees(repo);
-  return orphaned;
+  const reports: OrphanedWorktree[] = [];
+  for (const item of orphaned) {
+    const pending = pendingRemoval(item.path);
+    if (pending) {
+      if (directoryIdentity(item.path) !== pending.identity) {
+        clearRemovalMarkers(item.path);
+        if (!linkedWorktreeAdminDir(item.path)) continue;
+      } else {
+        if (await finishRemoval(item.path, pending, 1)) continue;
+        if (directoryIdentity(item.path) !== pending.identity) {
+          clearRemovalMarkers(item.path);
+          if (!linkedWorktreeAdminDir(item.path)) continue;
+        }
+      }
+    }
+    if (shouldReport(item)) reports.push(item);
+  }
+  return reports;
+}
+
+function hasLiveOwner(path: string): boolean {
+  const admin = linkedWorktreeAdminDir(path);
+  if (!admin) return false;
+  try {
+    const marker = join(admin, OWNER_MARKER_NAME);
+    const pid = Number(readFileSync(marker, "utf8"));
+    if (!Number.isSafeInteger(pid) || pid <= 0) return false;
+    if (Date.now() - lstatSync(marker).mtimeMs > 3 * HEARTBEAT_MS) return false;
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function shouldReport(item: OrphanedWorktree): boolean {
+  if (!existsSync(item.path) || hasLiveOwner(item.path)) return false;
+  const reminder = item.path + REPORTED_SUFFIX;
+  try {
+    const reminderStat = lstatSync(reminder, { throwIfNoEntry: false });
+    if (!reminderStat) {
+      writeFileSync(reminder, "", { flag: "wx", mode: 0o600 });
+      if (existsSync(item.path)) return true;
+      removeMarker(reminder);
+      return false;
+    }
+    if (Date.now() - reminderStat.mtimeMs < 86_400_000) return false;
+    const lock = item.path + REMINDER_LOCK_SUFFIX;
+    const lockStat = lstatSync(lock, { throwIfNoEntry: false });
+    if (lockStat && Date.now() - lockStat.mtimeMs > REMINDER_LOCK_STALE_MS) removeMarker(lock);
+    writeFileSync(lock, "", { flag: "wx", mode: 0o600 });
+    try {
+      const current = lstatSync(reminder, { throwIfNoEntry: false });
+      if (current && Date.now() - current.mtimeMs < 86_400_000) return false;
+      if (!existsSync(item.path)) {
+        removeMarker(reminder);
+        return false;
+      }
+      if (current) utimesSync(reminder, new Date(), new Date());
+      else writeFileSync(reminder, "", { flag: "wx", mode: 0o600 });
+      return true;
+    } finally {
+      removeMarker(lock);
+    }
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "EEXIST") return false;
+  }
+  return existsSync(item.path);
 }
 
 const REPO_MARKER_PREFIX = "pi-agent-repo-";
