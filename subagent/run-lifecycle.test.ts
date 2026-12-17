@@ -550,9 +550,9 @@ describe("runPi lifecycle boundaries", () => {
       'process.stdout.write(JSON.stringify({ type: "agent_start" }) + "\\n");',
       message("done"),
       'process.stdout.write(JSON.stringify({ type: "agent_settled" }) + "\\n");',
-      // Cleanup hangs for 700 ms — longer than the stall window — before the process exits.
-      'setTimeout(() => process.exit(0), 700);',
-    ], 100, 300);
+      // Cleanup hangs for 1200 ms — longer than the stall window — before the process exits.
+      'setTimeout(() => process.exit(0), 1200);',
+    ], 100, 600);
 
     expect(result.failed).toBe(false);
     expect(result.limit).toBeUndefined();

@@ -15,11 +15,13 @@ List matching files before reading them: `grep -rl <pattern> <dist>`. A `grep -r
 
 Reach for this when a change touches what an RPC host reads — a run directory's `status.json`, the `subagent-notify` custom message, or their notice header lines — and the contract must be checked against pi-subagents, PASEO or BySpace as they are at a release. Their installed CLIs are compiled binaries, so read source at the ref on GitHub:
 
-- File at a tag or commit: `https://raw.githubusercontent.com/<org>/<repo>/refs/tags/<tag>/<path>`; a branch needs `refs/heads/<branch>` (a bare branch name after the last `/` returns 404).
-- Directory listing: `curl -s 'https://api.github.com/repos/<org>/<repo>/contents/<path>?ref=<tag>'`; add `-H 'Accept: application/vnd.github.raw'` to get the file body instead of JSON.
+- Prefer `gh api` (works cleanly in Windows PowerShell without shell-pipeline hangs):
+  - File body: `gh api 'repos/<org>/<repo>/contents/<path>?ref=<tag>' -H 'Accept: application/vnd.github.raw'`
+  - Directory listing: `gh api 'repos/<org>/<repo>/contents/<path>?ref=<tag>' --jq '[.[] | {name, type}]'`
+- Fallback raw URLs (`curl`):
+  - File at a tag or commit: `https://raw.githubusercontent.com/<org>/<repo>/refs/tags/<tag>/<path>`; a branch needs `refs/heads/<branch>` (a bare branch name after the last `/` returns 404).
+  - On Windows, Git Bash's `/tmp` and Node's `C:\tmp` are different directories: pipe `curl` directly rather than writing a file from one and reading it from the other.
 - Quote the ref (tag or commit SHA) in notes and reviews; these repos move within days.
-
-On Windows, Git Bash's `/tmp` and Node's `C:\tmp` are different directories: pipe `curl` into `node` instead of writing a file from one and reading it from the other.
 
 ## Custom TUI dialogs
 

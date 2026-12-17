@@ -1567,8 +1567,8 @@ describe("runPi kill semantics (fake pi cli)", () => {
       expect(r.failed).toBe(true);
       expect(state.status).toBe("failed");
       expect(state.limitReason).toBe("timeout");
-      // Actual elapsed (>= limit) plus the configured limit.
-      expect(r.limit?.text).toMatch(/^timed out after \d+ms \(limit: 400ms, turns: \d+\)$/);
+      // Actual elapsed (>= limit) plus the configured limit; under load fmtDur may reach "1s".
+      expect(r.limit?.text).toMatch(/^timed out after \d+(?:ms|s) \(limit: 400ms, turns: \d+\)$/);
     } finally {
       if (prev === undefined) delete process.env.PI_CLI_JS;
       else process.env.PI_CLI_JS = prev;

@@ -6,5 +6,6 @@ export default defineConfig({
     // slows every other file running beside it, and tests that normally settle in two
     // seconds were exceeding the default five.
     testTimeout: 15_000,
+    maxWorkers: 4,
   },
 });

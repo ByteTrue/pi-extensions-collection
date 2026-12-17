@@ -30,6 +30,6 @@ Three hosts read that output, and the old behavior conflicted with each of them.
 
 ## Consequences
 
-Without opt-in limits a runaway child is bounded only by the stall watchdog; cost control moves to the caller and to role frontmatter. Hosts see limit hits as failures that need attention (PASEO) or as failed runs (byspace), and may continue them. A parent killed mid-run leaves PASEO polling until the next Pi start finalizes the run; persisted `running` rows that survive a PASEO daemon restart are not repaired by this repository and need a PASEO-side change.
+Without opt-in limits a runaway child is bounded only by the stall watchdog; cost control moves to the caller and to role frontmatter. Hosts see limit hits as failures that need attention (PASEO) or as failed runs (byspace), and may continue them. A parent killed mid-run leaves PASEO polling until the next Pi start finalizes the run; persisted `running` rows that survive a PASEO daemon restart are not repaired by this repository and need a PASEO-side change. As of `v0.21.5`, PASEO's `pi-subagents` adapter still routes only `subagent` (matching `action: "resume"`) and `bg_wait`, and maps a grouped `Background tasks completed (N):` notice header to `completed` for every entry in the batch; `subagent_steer` continuations and per-entry batch failure states require PASEO-side adapter updates.
 
 ADR 0001 keeps its RPC and steering-receipt decisions; its budget-reset and post-settlement steering sentences now defer to this ADR.
