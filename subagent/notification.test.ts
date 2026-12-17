@@ -55,6 +55,14 @@ const ctxFor = (sessionId: string) => ({
   ui: { setStatus: () => {} },
 });
 
+function renderNotify(renderer: MessageRenderer, message: { customType?: string; content: string; details?: unknown }, expanded = false): string {
+  return renderer(
+    message as Parameters<MessageRenderer>[0],
+    { expanded, outputPad: 1, keyText: () => "Ctrl+O", keyHint: () => "Ctrl+O" } as Parameters<MessageRenderer>[1],
+    { fg: (_color: string, text: string) => text, bg: (_color: string, text: string) => text, bold: (text: string) => text } as Parameters<MessageRenderer>[2],
+  )!.render(120).join("\n");
+}
+
 function task(id: string, parentSessionId: string): SubagentTaskRecord {
   return {
     id,
@@ -74,15 +82,9 @@ describe("subagent completion delivery", () => {
   it("collapses completion messages by default and expands them with Pi's expanded state", () => {
     const { renderers } = harness();
     const renderer = renderers.get("subagent-notify")!;
-    const message = { customType: "subagent-notify", content: "FIRST_LINE\nSECOND_LINE" } as Parameters<MessageRenderer>[0];
-    const options = { expanded: false, outputPad: 1, keyText: () => "Ctrl+O", keyHint: () => "Ctrl+O" } as Parameters<MessageRenderer>[1];
-    const theme = {
-      fg: (_color: string, text: string) => text,
-      bg: (_color: string, text: string) => text,
-      bold: (text: string) => text,
-    } as Parameters<MessageRenderer>[2];
+    const message = { customType: "subagent-notify", content: "FIRST_LINE\nSECOND_LINE" };
 
-    const collapsed = renderer(message, { ...options, expanded: false }, theme)!.render(120).join("\n");
+    const collapsed = renderNotify(renderer, message, false);
     expect(collapsed).toContain("FIRST_LINE");
     expect(collapsed).toContain("Ctrl+O");
     expect(collapsed).not.toContain("SECOND_LINE");
@@ -90,11 +92,11 @@ describe("subagent completion delivery", () => {
       customType: "subagent-exit",
       content: "<subagent sessionID=\"sub_test\">\nSECOND_LINE",
       details: { id: "sub_test", status: "succeeded", description: "Review patch" },
-    } as Parameters<MessageRenderer>[0];
-    const concise = renderer(structured, options, theme)!.render(120).join("\n");
+    };
+    const concise = renderNotify(renderer, structured, false);
     expect(concise).toContain("sub_test completed — Review patch");
     expect(concise).not.toContain("<subagent");
-    const expanded = renderer(message, { ...options, expanded: true }, theme)!.render(120).join("\n");
+    const expanded = renderNotify(renderer, message, true);
     expect(expanded).toContain("SECOND_LINE");
   });
   it("reports a dead owner's run once to its parent without a task lookup", async () => {
@@ -260,11 +262,7 @@ describe("subagent completion delivery", () => {
       status: "succeeded",
       cwd: "/tmp",
     });
-    const collapsed = restored.renderers.get("subagent-notify")!(
-      restored.sent[0] as Parameters<MessageRenderer>[0],
-      { expanded: false, outputPad: 1, keyText: () => "Ctrl+O", keyHint: () => "Ctrl+O" } as Parameters<MessageRenderer>[1],
-      { fg: (_c: string, text: string) => text, bg: (_c: string, text: string) => text, bold: (text: string) => text } as Parameters<MessageRenderer>[2],
-    )!.render(120).join("\n");
+    const collapsed = renderNotify(restored.renderers.get("subagent-notify")!, restored.sent[0]!);
     expect(collapsed).toContain("sub_durable_restart completed — Check durable metadata");
     await restored.handlers.get("turn_end")?.();
     expect(restored.sent).toHaveLength(1);
