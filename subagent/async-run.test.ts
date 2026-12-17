@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { writeFakePiScript } from "./test-helpers/fake-pi.js";
 import { tmpdir } from "node:os";
 import { basename, join, resolve } from "node:path";
@@ -7,9 +7,13 @@ import register, { acquireSubagentSession, subagentManager } from "./subagent.js
 import { removeIsolatedTmpdir } from "./test-helpers/isolated-tmpdir.js";
 
 vi.mock("node:os", async (importOriginal) => (await import("./test-helpers/isolated-tmpdir.js")).isolatedTmpdir(importOriginal));
+vi.mock("node:fs", async (original) => {
+  const fs = await original<typeof import("node:fs")>();
+  return { ...fs, renameSync: vi.fn(fs.renameSync) };
+});
 afterAll(removeIsolatedTmpdir);
 
-it.each(["normal", "shutdown", "stop-on-shutdown"])("publishes a live pointer and replayable completion (%s)", async (mode) => {
+it.each(["normal", "shutdown", "stop-on-shutdown", "busy-on-completion"])("publishes a live pointer and replayable completion (%s)", async (mode) => {
   const stopping = mode === "stop-on-shutdown";
   const shutdown = mode === "shutdown" || stopping;
   const dir = mkdtempSync(join(tmpdir(), "subagent-async-run-"));
@@ -54,6 +58,18 @@ it.each(["normal", "shutdown", "stop-on-shutdown"])("publishes a live pointer an
       expect(readFileSync(pointer, "utf8")).toBe("{}\n");
     }, { timeout: 3000 });
     expect(pointer).toBe(file);
+    const busy = mode === "busy-on-completion";
+    let collisions = 0;
+    if (busy) {
+      const fs = await vi.importActual<typeof import("node:fs")>("node:fs");
+      vi.mocked(renameSync).mockImplementation((from, to) => {
+        if (collisions === 0 && to === join(details.asyncDir, "status.json") && JSON.parse(readFileSync(from, "utf8")).state === "complete") {
+          collisions++;
+          throw Object.assign(new Error("File in use"), { code: "EPERM" });
+        }
+        fs.renameSync(from, to);
+      });
+    }
     if (shutdown) await handlers.get("agent_start")?.({}, ctx);
     if (!stopping) {
       writeFileSync(released, "");
@@ -63,6 +79,10 @@ it.each(["normal", "shutdown", "stop-on-shutdown"])("publishes a live pointer an
       expect(sendMessage).not.toHaveBeenCalled();
       await handlers.get("session_shutdown")?.({ reason: "quit" }, ctx);
       expect(sendMessage.mock.calls[0]?.[1]).toMatchObject({ triggerTurn: false });
+    }
+    if (busy) {
+      expect(collisions).toBe(1);
+      await vi.waitFor(() => expect(status().state).toBe("complete"));
     }
     expect(status()).toMatchObject({ state: stopping ? "stopped" : "complete", steps: [{ sessionFile: pointer }] });
     await vi.waitFor(() => expect(sendMessage).toHaveBeenCalledTimes(1));
@@ -74,6 +94,7 @@ it.each(["normal", "shutdown", "stop-on-shutdown"])("publishes a live pointer an
       "Session file: " + pointer,
     ]);
   } finally {
+    vi.mocked(renameSync).mockReset();
     await subagentManager.clearSession(session);
     if (asyncDir) rmSync(asyncDir, { recursive: true, force: true });
     vi.unstubAllEnvs();

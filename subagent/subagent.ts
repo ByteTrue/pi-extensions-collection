@@ -2209,7 +2209,7 @@ function asyncRunSessionFile(task: SubagentTaskRecord): string | undefined {
   return run ? sessionLogPath(run) : task.sessionId ? sessionLogPath({ sessionId: task.sessionId, cwd: task.cwd }) : undefined;
 }
 
-function publishAsyncRunStatus(task: SubagentTaskRecord): boolean {
+function publishAsyncRunStatus(task: SubagentTaskRecord, attempt = 0): boolean {
   if (!task.asyncRun || task.limitReason === "interrupted") return false;
   const outcome = asyncRunOutcome(task);
   const state = !task.asyncRun.settled ? "running" : outcome === "completed" ? "complete" : outcome;
@@ -2236,8 +2236,17 @@ function publishAsyncRunStatus(task: SubagentTaskRecord): boolean {
     writeJsonAtomic(join(task.asyncRun.dir, "status.json"), status);
     task.asyncRun.snapshot = snapshot;
     return Boolean(sessionFile);
-  } catch {
-    // A status snapshot failure must not stop the child.
+  } catch (error) {
+    // Progress gets another write on change. A terminal snapshot has no next
+    // change, so a transient Windows sharing violation can strand readers.
+    if (task.asyncRun.settled) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (attempt < 5 && (code === "EBUSY" || code === "EPERM" || code === "EACCES")) {
+        setTimeout(() => publishAsyncRunStatus(task, attempt + 1), 50 * 2 ** attempt);
+      } else {
+        console.warn(`Could not publish final status for ${task.id}:`, error);
+      }
+    }
     return false;
   }
 }
