@@ -2297,10 +2297,19 @@ export function toMessageDetails(
 }
 
 export function toSummaryDetails(
-  task: Pick<SubagentTaskRecord, "id" | "status" | "progress"> & { sessionId?: string; cwd?: string },
+  task: Pick<SubagentTaskRecord, "id" | "status" | "progress"> & {
+    agent?: string;
+    description?: string;
+    revivedFrom?: string;
+    sessionId?: string;
+    cwd?: string;
+  },
 ): {
   id: string;
   status: SubagentTaskRecord["status"];
+  agent?: string;
+  description?: string;
+  revivedFrom?: string;
   sessionId?: string;
   cwd?: string;
   sessionFile?: string;
@@ -2312,6 +2321,9 @@ export function toSummaryDetails(
   return {
     id: task.id,
     status: task.status,
+    ...(task.agent ? { agent: task.agent } : {}),
+    ...(task.description ? { description: task.description } : {}),
+    ...(task.revivedFrom ? { revivedFrom: task.revivedFrom } : {}),
     ...(sessionId ? { sessionId } : {}),
     ...(cwd ? { cwd } : {}),
     ...(sessionFile ? { sessionFile } : {}),
@@ -3251,13 +3263,17 @@ export default function subagentExtension(pi: {
           },
         ],
         // The transcript's launch record doubles as the durable pointer to the
-        // child session. Clone-safe strings only; sessionFile is omitted (the
-        // child jsonl may not exist yet; replay locates it from sessionId + cwd).
+        // child session. Clone-safe strings only; sessionFile is included once
+        // the file is already known on disk (a continuation), and omitted on a
+        // fresh launch where replay locates it from sessionId + cwd.
         details: {
           id: taskId,
           status: "running",
+          agent: record.agent,
+          description: record.description,
           sessionId: childSessionId,
           cwd: childCwd,
+          ...(lease.sessionFile && { sessionFile: lease.sessionFile }),
           ...(record.asyncRun && { mode: "single", runId: taskId, asyncId: taskId, asyncDir: record.asyncRun.dir, results: [] }),
           ...(continuationOf && { revivedFrom: continuationOf.id }),
         },
@@ -3278,7 +3294,7 @@ export default function subagentExtension(pi: {
       {
         agent: task.agent ?? FALLBACK_ROLE,
         task: message,
-        description: `Continue ${task.description}`,
+        description: /^Continue(?:\s|$)/i.test(task.description) ? task.description : `Continue ${task.description}`,
         cwd: task.worktree ? task.worktree.repoCwd : task.cwd,
         continueSession: task.sessionId,
         maxTurns: task.budget?.maxTurns,

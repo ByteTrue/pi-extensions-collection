@@ -96,7 +96,8 @@ it("1+2+3 · a completed run publishes the pinned status.json, details and notic
   const h = await setup("idle");
   const details = await launch(h, h.dir);
   cleanup.push(() => rmSync(details.asyncDir, { recursive: true, force: true }));
-  expect(details).toMatchObject({ ...LAUNCH_FIELDS, asyncId: details.id, runId: details.id });
+  expect(details).toMatchObject({ ...LAUNCH_FIELDS, agent: "explore", description: "Read the fixture", asyncId: details.id, runId: details.id });
+  expect(details).not.toHaveProperty("sessionFile");
   expect(details.asyncDir).toBeTruthy();
 
   await vi.waitFor(() => {
@@ -180,7 +181,14 @@ it("5 · a continuation message to a settled task starts a new run in a new dire
   const steer = await h.tools.get("subagent_steer")!.execute("steer", { id: first.id, message: "Continue remaining work" }, undefined, undefined, h.ctx);
   const second = steer.details as unknown as typeof first & { revivedFrom?: string };
   cleanup.push(() => rmSync(second.asyncDir, { recursive: true, force: true }));
-  expect(second).toMatchObject({ ...LAUNCH_FIELDS, sessionId: first.sessionId, revivedFrom: first.runId });
+  expect(second).toMatchObject({
+    ...LAUNCH_FIELDS,
+    agent: "explore",
+    description: "Continue Read the fixture",
+    sessionId: first.sessionId,
+    sessionFile: statusOf(first.asyncDir).steps[0]?.sessionFile,
+    revivedFrom: first.runId,
+  });
   expect(second.runId).not.toBe(first.runId);
   expect(second.asyncDir).not.toBe(first.asyncDir);
 
@@ -189,6 +197,22 @@ it("5 · a continuation message to a settled task starts a new run in a new dire
   await subagentManager.get(second.id)?.done;
   expect(statusOf(second.asyncDir).state).toBe("complete");
   await vi.waitFor(() => expect(h.sendMessage).toHaveBeenCalledTimes(2));
+
+  rmSync(h.release);
+  const steerAgain = await h.tools.get("subagent_steer")!.execute("steer-again", { id: second.id, message: "Continue once more" }, undefined, undefined, h.ctx);
+  const third = steerAgain.details as unknown as typeof first & { revivedFrom?: string };
+  cleanup.push(() => rmSync(third.asyncDir, { recursive: true, force: true }));
+  expect(third).toMatchObject({
+    ...LAUNCH_FIELDS,
+    agent: "explore",
+    description: "Continue Read the fixture",
+    sessionId: first.sessionId,
+    sessionFile: statusOf(first.asyncDir).steps[0]?.sessionFile,
+    revivedFrom: second.runId,
+  });
+  await vi.waitFor(() => expect(statusOf(third.asyncDir).state).toBe("running"), { timeout: 3000 });
+  writeFileSync(h.release, "");
+  await subagentManager.get(third.id)?.done;
 });
 it("6 · continuing a task that hit its limit runs the same child session with a fresh budget and links the runs", async () => {
   const h = await setup("turns");
@@ -200,7 +224,14 @@ it("6 · continuing a task that hit its limit runs the same child session with a
   const steer = await h.tools.get("subagent_steer")!.execute("steer", { id: first.id, message: "Continue remaining work" }, undefined, undefined, h.ctx);
   const second = steer.details as unknown as typeof first & { revivedFrom?: string };
   cleanup.push(() => rmSync(second.asyncDir, { recursive: true, force: true }));
-  expect(second).toMatchObject({ ...LAUNCH_FIELDS, sessionId: first.sessionId, revivedFrom: first.runId });
+  expect(second).toMatchObject({
+    ...LAUNCH_FIELDS,
+    agent: "explore",
+    description: "Continue Read the fixture",
+    sessionId: first.sessionId,
+    sessionFile: statusOf(first.asyncDir).steps[0]?.sessionFile,
+    revivedFrom: first.runId,
+  });
   expect((steer.content[0] as { text: string }).text).toContain("New task ID: " + second.id);
 
   // The continuation re-applies the original call's budgets to the new run: one fresh turn.

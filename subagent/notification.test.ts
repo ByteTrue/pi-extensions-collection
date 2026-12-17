@@ -234,7 +234,11 @@ describe("subagent completion delivery", () => {
     const runtime = harness();
     await runtime.handlers.get("session_start")?.({}, ctxFor(sessionId));
     await runtime.handlers.get("agent_start")?.();
-    subagentManager.register(task("sub_durable_restart", sessionId));
+    const record = task("sub_durable_restart", sessionId);
+    record.agent = "explore";
+    record.description = "Check durable metadata";
+    record.revivedFrom = "sub_previous";
+    subagentManager.register(record);
     subagentManager.complete("sub_durable_restart", "persisted child result", false);
     await subagentManager.clearSession(sessionId);
     const state = globalThis as unknown as Record<symbol, unknown>;
@@ -247,7 +251,21 @@ describe("subagent completion delivery", () => {
     await restored.handlers.get("session_start")?.({}, ctxFor(sessionId));
     await vi.waitFor(() => expect(restored.sent).toHaveLength(1));
     expect(restored.sent[0]?.content).toContain("persisted child result");
-    expect(restored.sent[0]?.details).toMatchObject({ id: "sub_durable_restart", sessionId: "sub_durable_restart", status: "succeeded", cwd: "/tmp" });
+    expect(restored.sent[0]?.details).toMatchObject({
+      id: "sub_durable_restart",
+      agent: "explore",
+      description: "Check durable metadata",
+      revivedFrom: "sub_previous",
+      sessionId: "sub_durable_restart",
+      status: "succeeded",
+      cwd: "/tmp",
+    });
+    const collapsed = restored.renderers.get("subagent-notify")!(
+      restored.sent[0] as Parameters<MessageRenderer>[0],
+      { expanded: false, outputPad: 1, keyText: () => "Ctrl+O", keyHint: () => "Ctrl+O" } as Parameters<MessageRenderer>[1],
+      { fg: (_c: string, text: string) => text, bg: (_c: string, text: string) => text, bold: (text: string) => text } as Parameters<MessageRenderer>[2],
+    )!.render(120).join("\n");
+    expect(collapsed).toContain("sub_durable_restart completed — Check durable metadata");
     await restored.handlers.get("turn_end")?.();
     expect(restored.sent).toHaveLength(1);
     expect(runtime.sent).toEqual([]);
