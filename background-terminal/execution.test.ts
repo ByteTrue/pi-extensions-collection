@@ -311,6 +311,38 @@ describe("background execution", () => {
   });
 });
 
+describe("kill retry", () => {
+  it("retries a kill that returns false until the process tree is gone", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    const h = controlled();
+    const controller = new AbortController();
+    h.killTree.mockReset();
+    h.killTree.mockResolvedValueOnce(false);
+    h.killTree.mockImplementationOnce(async () => {
+      h.exit(null, true, "SIGKILL");
+      return true;
+    });
+    const result = h.ops.exec("controlled", process.cwd(), { signal: controller.signal, onData: () => {} });
+    const settled = result.then((value) => value, (error) => error);
+    await h.started;
+    try {
+      controller.abort();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(h.killTree).toHaveBeenCalledTimes(1);
+
+      await vi.advanceTimersByTimeAsync(199);
+      expect(h.killTree).toHaveBeenCalledTimes(1);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(h.killTree).toHaveBeenCalledTimes(2);
+      await expect(settled).resolves.toBeInstanceOf(Error);
+    } finally {
+      h.exit(null, true, "SIGKILL");
+      await settled;
+      vi.useRealTimers();
+    }
+  });
+});
+
 // These PIDs come only from shells spawned by this file's real tests.
 async function killRealTree(pid: number): Promise<boolean> {
   if (process.platform === "win32") {

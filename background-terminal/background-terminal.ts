@@ -1,4 +1,4 @@
-import { execFile, spawn, type ChildProcess } from "node:child_process";
+import { spawn, type ChildProcess } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { once } from "node:events";
 import { createWriteStream, mkdirSync, readdirSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
@@ -28,6 +28,8 @@ import {
   type BackgroundWorkItem,
   type Completion,
 } from "../shared/completion-delivery.js";
+import { isProcessAlive, killProcessTree, approximateProcessStartMs, createProcessStartMatcher } from "../shared/process-tree.js";
+import { updateBackgroundJournalIdentity } from "../shared/background-journals.js";
 
 export { registerBackgroundWorkProvider, runningBackgroundWork, type BackgroundWorkItem };
 
@@ -126,10 +128,25 @@ export function createBackgroundBashOperations(
           if (pid && activeExecutions.get(pid) === stopTree) activeExecutions.delete(pid);
         };
         const stopTree = () => {
-          if (!pid) return;
+          if (!pid || exited) return;
+          const retry = () => {
+            if (exited || settled || killRetryTimer) return;
+            const delay = Math.min(5000, 200 * 2 ** Math.min(killAttempts, 4));
+            killRetryTimer = setTimeout(() => {
+              killRetryTimer = undefined;
+              killAttempts += 1;
+              stopTree();
+            }, delay);
+            killRetryTimer.unref?.();
+          };
           try {
-            void Promise.resolve(killProcessTree(pid)).catch(() => {});
-          } catch {}
+            void Promise.resolve(killProcessTree(pid)).then(
+              (ok) => { if (!ok) retry(); },
+              () => retry(),
+            );
+          } catch {
+            retry();
+          }
         };
         if (pid) {
           activeExecutions.set(pid, stopTree);
@@ -147,6 +164,8 @@ export function createBackgroundBashOperations(
         let termination: "aborted" | "timeout" | undefined;
         let timeoutHandle: ReturnType<typeof setTimeout> | undefined;
         let pipeGraceHandle: ReturnType<typeof setTimeout> | undefined;
+        let killRetryTimer: ReturnType<typeof setTimeout> | undefined;
+        let killAttempts = 0;
 
         const armPipeGrace = () => {
           if (!exited || settled || writing || pipes.every((pipe) => pipe.readableEnded || pipe.destroyed)) return;
@@ -160,6 +179,8 @@ export function createBackgroundBashOperations(
         const cleanup = () => {
           clearTimeout(timeoutHandle);
           clearTimeout(pipeGraceHandle);
+          clearTimeout(killRetryTimer);
+          killRetryTimer = undefined;
           unregisterExecution();
           signal?.removeEventListener("abort", onAbort);
           child.removeListener("error", onChildError);
@@ -216,6 +237,8 @@ export function createBackgroundBashOperations(
         };
         const onExit = (exitCodeValue: number | null, signalValue: NodeJS.Signals | null) => {
           exited = true;
+          clearTimeout(killRetryTimer);
+          killRetryTimer = undefined;
           code = exitCodeValue;
           exitSignal = signalValue;
           unregisterExecution();
@@ -347,6 +370,7 @@ interface InternalTask extends BackgroundTask {
   notified: boolean;
   notificationPending: boolean;
   retired?: boolean;
+  pendingCleanup?: boolean;
   settledAt?: number;
   done: Promise<void>;
   pidPath: string;
@@ -358,6 +382,8 @@ interface StartOptions {
   timeoutSeconds?: number;
   /** Shell operations to run the command with; defaults to bash with no custom shellPath. */
   operations?: BackgroundOperations;
+  /** Shell path resolved from the live settings when `operations` is not supplied. */
+  shellPath?: string;
   /** Environment for the child process; omit to let the backend use the default shell env. */
   env?: NodeJS.ProcessEnv;
   /** Prepended to the command (the user's shellCommandPrefix, e.g. venv activation). */
@@ -462,8 +488,6 @@ function shellQuote(value: string): string {
   return `'${value.replaceAll("'", "'\\''")}'`;
 }
 
-const WINDOWS_SYSTEM_DIR = join(process.env.SystemRoot || "C:\\Windows", "System32");
-
 function wrapCommand(command: string, pidPath: string): string {
   const windows = process.platform === "win32";
   return [
@@ -492,51 +516,8 @@ interface JournalRecord {
   /** Session that owns the task. Absent in journals written before this field existed. */
   parentSessionId?: string;
   cwd?: string;
-}
-
-function isProcessAlive(pid: number): boolean {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (error) {
-    return (error as NodeJS.ErrnoException).code !== "ESRCH";
-  }
-}
-
-function execFileAsync(file: string, args: string[]): Promise<string> {
-  return new Promise((resolve, reject) => {
-    execFile(file, args, { encoding: "utf8", timeout: 5000, killSignal: "SIGKILL", windowsHide: true }, (error, stdout) => {
-      if (error) reject(error);
-      else resolve(stdout);
-    });
-  });
-}
-
-async function killTaskTree(pid: number): Promise<boolean> {
-  if (process.platform === "win32") {
-    try {
-      await execFileAsync(join(WINDOWS_SYSTEM_DIR, "taskkill.exe"), ["/PID", String(pid), "/T", "/F"]);
-      return true;
-    } catch {
-      return !isProcessAlive(pid);
-    }
-  }
-  if (process.platform === "darwin") {
-    try {
-      process.kill(-pid, "SIGSTOP");
-    } catch {}
-  }
-  try {
-    process.kill(-pid, "SIGKILL");
-    return true;
-  } catch {
-    try {
-      process.kill(pid, "SIGKILL");
-      return true;
-    } catch {
-      return !isProcessAlive(pid);
-    }
-  }
+  ownerStartMs?: number;
+  childStartMs?: number;
 }
 
 function cleanupOrphan(record: Pick<JournalRecord, "journalPath" | "pidPath">): void {
@@ -562,6 +543,7 @@ async function reapOrphanPass(onOrphan?: (task: BackgroundTask) => boolean): Pro
   } catch {
     return;
   }
+  const matchesStart = createProcessStartMatcher();
   for (const name of names) {
     if (!name.startsWith("bg_") || !name.endsWith(".journal.json")) continue;
     const journalPath = join(OUTPUT_DIR, name);
@@ -570,7 +552,14 @@ async function reapOrphanPass(onOrphan?: (task: BackgroundTask) => boolean): Pro
       const id = name.slice(0, -".journal.json".length);
       if (!TASK_ID_PATTERN.test(id) || parsed.taskId !== id) continue;
       if (!Number.isInteger(parsed.ownerPid) || (parsed.ownerPid ?? 0) <= 0) continue;
-      if (isProcessAlive(parsed.ownerPid!)) continue;
+      const ownerStartMs = typeof parsed.ownerStartMs === "number" && Number.isFinite(parsed.ownerStartMs) ? parsed.ownerStartMs : undefined;
+      if (isProcessAlive(parsed.ownerPid!)) {
+        if (ownerStartMs === undefined) continue;
+        const sameOwner = await matchesStart(parsed.ownerPid!, ownerStartMs);
+        // true = still the original owner; undefined = identity probe failed (conservative skip).
+        if (sameOwner !== false) continue;
+      }
+      const childStartMs = typeof parsed.childStartMs === "number" && Number.isFinite(parsed.childStartMs) ? parsed.childStartMs : undefined;
 
       const record: JournalRecord = {
         taskId: id,
@@ -582,6 +571,8 @@ async function reapOrphanPass(onOrphan?: (task: BackgroundTask) => boolean): Pro
         startedAt: typeof parsed.startedAt === "number" && Number.isFinite(parsed.startedAt) ? parsed.startedAt : 0,
         parentSessionId: typeof parsed.parentSessionId === "string" ? parsed.parentSessionId : undefined,
         cwd: typeof parsed.cwd === "string" ? parsed.cwd : undefined,
+        ownerStartMs,
+        childStartMs,
       };
 
       let pid = 0;
@@ -592,7 +583,15 @@ async function reapOrphanPass(onOrphan?: (task: BackgroundTask) => boolean): Pro
       }
       const hasPid = Number.isInteger(pid) && pid > 0;
       if (!hasPid && record.startedAt > 0 && Date.now() - record.startedAt < ORPHAN_STARTUP_GRACE_MS) continue;
-      if (!hasPid || !isProcessAlive(pid) || await killTaskTree(pid)) {
+      let childAlive = hasPid && isProcessAlive(pid);
+      if (childAlive && childStartMs !== undefined) {
+        const sameChild = await matchesStart(pid, childStartMs);
+        // false means the pid number was reused by an unrelated process: the original task
+        // process is gone, so clean up without killing the unrelated process. undefined means the
+        // platform could not report identity: fall back to liveness so the orphan is not lost.
+        if (sameChild === false) childAlive = false;
+      }
+      if (!hasPid || !childAlive || await killProcessTree(pid)) {
         // The tool's contract says the exit arrives as a message. A task whose owner died never
         // gets to report, so the reaper reports for it to the session that started it.
         let reported = true;
@@ -703,7 +702,10 @@ export class BackgroundManager {
     let fileBytes = 0;
     let fileCapped = false;
 
-    const ops = options?.operations ?? createBackgroundBashOperations(killTaskTree);
+    const recordSpawnedPid = (_pid: number) => {
+      updateBackgroundJournalIdentity(journalPath, { childStartMs: Date.now() });
+    };
+    const ops = options?.operations ?? createBackgroundBashOperations(killProcessTree, options?.shellPath, recordSpawnedPid);
     const outputClosed = finished(fileStream, { cleanup: true }).catch(() => {});
     // The journal lets the next extension load kill a task whose owner Pi was
     // SIGKILLed or crashed (session_shutdown cannot run on those paths).
@@ -718,6 +720,7 @@ export class BackgroundManager {
           outputPath,
           pidPath,
           startedAt: Date.now(),
+          ownerStartMs: approximateProcessStartMs(),
           parentSessionId,
           cwd,
         }),
@@ -774,6 +777,13 @@ export class BackgroundManager {
         cleanupTaskMeta(task);
         this.emitChange();
         this.maybeNotify(task);
+        if (task.pendingCleanup) {
+          cleanupTaskMeta(task);
+          void removeOutput(task.outputPath);
+          task.retired = true;
+          this.tasks.delete(task.id);
+          this.emitChange();
+        }
       })
       // A throwing onExit would otherwise be an unhandled rejection, which Node promotes to an
       // uncaught exception; a failed notification must not take down the host process.
@@ -857,16 +867,28 @@ export class BackgroundManager {
     for (const task of tasks) {
       task.notifyOnExit = false;
       if (task.status === "running") task.controller.abort();
-      this.tasks.delete(task.id);
     }
 
     await Promise.all(
       tasks.map(async (task) => {
-        if (!(await waitForTask(task.done))) return;
+        const done = await waitForTask(task.done);
+        if (!done) {
+          // The kill could not be confirmed in the deadline. Keep the task tracked (and its
+          // journal on disk) so the retry loop / exit hook / next-start reaper can still stop
+          // it; forgetting it here is how a live process outlives its session with nobody left
+          // to report or retry.
+          if (task.status === "running") task.pendingCleanup = true;
+          else {
+            cleanupTaskMeta(task);
+            this.tasks.delete(task.id);
+          }
+          return;
+        }
         cleanupTaskMeta(task);
         if (!preservePending || !task.notificationPending) {
           await removeOutput(task.outputPath);
         }
+        this.tasks.delete(task.id);
       }),
     );
   }
@@ -893,6 +915,7 @@ export class BackgroundManager {
       notified: _notified,
       notificationPending: _notificationPending,
       retired: _retired,
+      pendingCleanup: _pendingCleanup,
       settledAt: _settledAt,
       done: _done,
       pidPath: _pidPath,
@@ -991,7 +1014,7 @@ export function registerBackgroundRunTool(pi: ExtensionAPI): void {
       const timeoutSeconds = explicitTimeout(params.timeout);
       const task = manager.start(params.command, ctx.cwd, ctx.sessionManager.getSessionId(), {
         timeoutSeconds,
-        operations: createBackgroundBashOperations(killTaskTree, cached.settings.shellPath),
+        shellPath: cached.settings.shellPath,
         env: sessionEnv(ctx),
         commandPrefix: cached.settings.commandPrefix,
       });
@@ -1389,16 +1412,13 @@ export default function registerBackgroundTerminal(pi: ExtensionAPI): void {
     flushPendingExits();
   });
 
-  let recoveredOrphans = false;
   pi.on("session_start", async (_event, ctx) => {
     // Recover crashed owners before new work, without blocking timers or the UI. A recovered
     // orphan is reported to the session that started it; without that the parent never learns
-    // its command died. Once per process: the disk state it reads does not change under /reload
-    // or /new, and a scan costs up to 5s per repository.
-    if (!recoveredOrphans) {
-      await reapOrphans((task) => enqueueExit(task));
-      recoveredOrphans = true;
-    }
+    // its command died. Run on every session start, not just the first: a previous pass may
+    // have skipped a journal whose owner was still alive (for example a Subagent child that
+    // was killed later in the same startup), and a failed kill keeps its journal for a retry.
+    await reapOrphans((task) => enqueueExit(task));
     sweepOrphanLogs();
     const sessionId = ctx.sessionManager.getSessionId();
     agentBusy = false;

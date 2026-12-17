@@ -1,9 +1,16 @@
-import { execFileSync, spawn } from "node:child_process";
+import childProcess, { execFileSync, spawn } from "node:child_process";
+import { EventEmitter } from "node:events";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
+import { PassThrough } from "node:stream";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
-import { describe, expect, it, vi } from "vitest";
-import { reapSubagentOrphans, rehydrateInterruptedTask, SUBAGENT_ORPHAN_DIR } from "./subagent.js";
+import { afterAll, describe, expect, it, vi } from "vitest";
+import { reapSubagentOrphans, rehydrateInterruptedTask, runPi, SUBAGENT_ORPHAN_DIR, type RunState } from "./subagent.js";
+import { removeIsolatedTmpdir } from "./test-helpers/isolated-tmpdir.js";
+
+vi.mock("node:os", async (importOriginal) => (await import("./test-helpers/isolated-tmpdir.js")).isolatedTmpdir(importOriginal));
+afterAll(removeIsolatedTmpdir);
 
 function alive(pid: number): boolean {
   try {
@@ -199,6 +206,145 @@ describe("reapSubagentOrphans", () => {
       await reapSubagentOrphans(dir);
       expect(existsSync(run)).toBe(false);
     } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("kills a dead child's detached Background Tasks before dropping its journal", async () => {
+    // A Subagent child can start a Background Task, which is detached into its own process
+    // group. Once the child is gone, killing its group cannot reach that shell; the reaper must
+    // cascade through the background journal owned by the child pid.
+    const dir = mkdtempSync(join(tmpdir(), "subagent-bg-cascade-"));
+    const bgDir = join(tmpdir(), "background-terminal");
+    const child = spawnSleeper("sub_bg_child");
+    const shell = spawnSleeper("sub_bg_shell");
+    const childPid = child.pid!;
+    const shellPid = shell.pid!;
+    const sessionId = "sub_bg_cascade";
+    const journal = writeJournal(sessionId, childPid, 999_999, dir);
+    const taskId = "bg_abcdefabcdefabcd";
+    const bgJournal = join(bgDir, `${taskId}.journal.json`);
+    const bgPid = join(bgDir, `${taskId}.pid`);
+    const bgLog = join(bgDir, `${taskId}.log`);
+    try {
+      killTree(childPid);
+      await vi.waitFor(() => expect(alive(childPid)).toBe(false), { timeout: 8000 });
+      mkdirSync(bgDir, { recursive: true });
+      writeFileSync(bgLog, "from background\n");
+      writeFileSync(bgPid, `${shellPid}\n`);
+      writeFileSync(bgJournal, JSON.stringify({
+        taskId,
+        ownerPid: childPid,
+        command: "sleep 30",
+        outputPath: bgLog,
+        pidPath: bgPid,
+        startedAt: Date.now(),
+        parentSessionId: "child-session",
+      }));
+      expect(alive(shellPid)).toBe(true);
+
+      await reapSubagentOrphans(dir);
+
+      await vi.waitFor(() => expect(alive(shellPid)).toBe(false), { timeout: 8000 });
+      expect(existsSync(bgJournal)).toBe(false);
+      expect(existsSync(bgPid)).toBe(false);
+      expect(existsSync(bgLog)).toBe(true);
+      expect(existsSync(journal)).toBe(false);
+    } finally {
+      killTree(childPid);
+      killTree(shellPid);
+      rmSync(journal, { force: true });
+      rmSync(bgJournal, { force: true });
+      rmSync(bgPid, { force: true });
+      rmSync(bgLog, { force: true });
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("treats a live owner pid with a different start time as reused", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "subagent-owner-reuse-"));
+    const child = spawnSleeper("sub_owner_reuse");
+    const childPid = child.pid!;
+    const sessionId = "sub_owner_reuse";
+    const journal = writeJournal(sessionId, childPid, process.pid, dir, {
+      ownerStartMs: 1,
+    });
+    try {
+      await reapSubagentOrphans(dir);
+      await vi.waitFor(() => expect(alive(childPid)).toBe(false), { timeout: 8000 });
+      expect(existsSync(journal)).toBe(false);
+    } finally {
+      killTree(childPid);
+      rmSync(journal, { force: true });
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+
+  it("waits for the child's Background Tasks to be cleaned up before runPi settles on close", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "subagent-close-cascade-"));
+    const bgDir = join(tmpdir(), "background-terminal");
+    mkdirSync(bgDir, { recursive: true });
+    const childPid = 2147483646;
+    const taskId = "bg_1234567890abcdef";
+    const bgJournal = join(bgDir, `${taskId}.journal.json`);
+    const bgPid = join(bgDir, `${taskId}.pid`);
+    const bgLog = join(bgDir, `${taskId}.log`);
+    let child: (EventEmitter & { pid: number; exitCode: number | null; signalCode: null; stdin: PassThrough; stdout: PassThrough; stderr: PassThrough; kill: ReturnType<typeof vi.fn> }) | undefined;
+    try {
+      writeFileSync(bgLog, "");
+      // A dead pid: cleanup removes the metadata without spawning a kill, letting this test
+      // focus on runPi waiting for the background-cleanup pass before settling.
+      writeFileSync(bgPid, "2147483645\n");
+      writeFileSync(bgJournal, JSON.stringify({
+        taskId,
+        ownerPid: childPid,
+        command: "sleep 30",
+        outputPath: bgLog,
+        pidPath: bgPid,
+        startedAt: Date.now(),
+        parentSessionId: "child-session",
+      }));
+      child = Object.assign(new EventEmitter(), {
+        pid: childPid,
+        exitCode: null as number | null,
+        signalCode: null,
+        stdin: new PassThrough(),
+        stdout: new PassThrough(),
+        stderr: new PassThrough(),
+        kill: vi.fn(() => true),
+      });
+      vi.spyOn(childProcess, "spawn").mockImplementation(() => child as unknown as childProcess.ChildProcess);
+      syncBuiltinESMExports();
+
+      const state: RunState = {
+        id: "close-cascade",
+        agent: "tester",
+        prompt: "test",
+        sessionId: "sub_close_cascade",
+        status: "pending",
+        finalText: "",
+        textTail: "",
+        thinkingTail: "",
+        stderrTail: "",
+        tools: [],
+        usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0, ctxTokens: 0, turns: 0 },
+      };
+      const result = runPi(dir, "test", {}, state, () => {});
+      child.stdout.write(JSON.stringify({
+        type: "message_end",
+        message: { role: "assistant", content: [{ type: "text", text: "done" }] },
+      }) + "\n");
+      child.emit("close", 0);
+
+      await expect(result).resolves.toMatchObject({ failed: false });
+      expect(existsSync(bgJournal)).toBe(false);
+      expect(existsSync(bgPid)).toBe(false);
+    } finally {
+      child?.emit("close", 0);
+      vi.restoreAllMocks();
+      syncBuiltinESMExports();
+      for (const path of [bgJournal, bgPid, bgLog]) rmSync(path, { force: true });
       rmSync(dir, { recursive: true, force: true });
     }
   });

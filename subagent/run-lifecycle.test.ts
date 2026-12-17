@@ -441,6 +441,64 @@ describe("runPi lifecycle boundaries", () => {
     }
   });
 
+  it("settles and releases the run when a grandchild keeps stdio open after exit", async () => {
+    const child = mockChild();
+    vi.spyOn(childProcess, "spawn").mockImplementation(() => child as unknown as childProcess.ChildProcess);
+    vi.spyOn(process, "kill").mockImplementation(() => true);
+    syncBuiltinESMExports();
+    try {
+      const run = state("pipe-grace");
+      const result = runPi(process.cwd(), "test", {}, run, () => {});
+      child.stdout.write(Buffer.from(JSON.stringify({
+        type: "message_end",
+        message: assistantMessage("done"),
+      }) + "\n"));
+      child.emit("exit", 0);
+      const settled = await Promise.race([
+        result,
+        new Promise<never>((_resolve, reject) => setTimeout(() => reject(new Error("runPi hung on an unclosed pipe")), 2000)),
+      ]);
+      expect(settled).toMatchObject({ failed: false });
+      expect(settled.output).toContain("done");
+    } finally {
+      child.emit("close", 0);
+      vi.restoreAllMocks();
+      syncBuiltinESMExports();
+    }
+  });
+
+  it("keeps re-issuing SIGKILL while the POSIX group survives", async () => {
+    const platform = Object.getOwnPropertyDescriptor(process, "platform")!;
+    Object.defineProperty(process, "platform", { value: "linux" });
+    vi.useFakeTimers();
+    const child = mockChild();
+    vi.spyOn(childProcess, "spawn").mockImplementation(() => child as unknown as childProcess.ChildProcess);
+    const kill = vi.spyOn(process, "kill").mockImplementation(() => true);
+    syncBuiltinESMExports();
+    try {
+      const controller = new AbortController();
+      const result = runPi(process.cwd(), "test", {}, state("repeated-kill"), () => {}, controller.signal);
+      const settled = result.then((value) => value, (error) => error);
+      controller.abort();
+      // The group leader is gone while a descendant in its group survives: escalation must
+      // keep re-issuing SIGKILL for the group, not stop because childDead() is true.
+      child.exitCode = 0;
+      await vi.advanceTimersByTimeAsync(1500);
+      const sigkills = () => kill.mock.calls.filter(([pid, signal]) => pid === -child.pid && signal === "SIGKILL").length;
+      expect(sigkills()).toBe(1);
+      await vi.advanceTimersByTimeAsync(1500);
+      expect(sigkills()).toBeGreaterThanOrEqual(2);
+      child.emit("close", 0);
+      await expect(settled).resolves.toMatchObject({ failed: true });
+    } finally {
+      child.emit("close", 0);
+      vi.restoreAllMocks();
+      syncBuiltinESMExports();
+      vi.useRealTimers();
+      Object.defineProperty(process, "platform", platform);
+    }
+  });
+
   it("finishes when journal cleanup is denied", async () => {
     const remove = fs.rmSync;
     const leftovers: string[] = [];

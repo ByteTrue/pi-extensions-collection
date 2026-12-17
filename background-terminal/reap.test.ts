@@ -1,4 +1,4 @@
-import { execFile } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -334,6 +334,64 @@ describe("reapOrphans", () => {
       expect(existsSync(outputPath)).toBe(true);
     } finally {
       for (const path of [journalPath, outputPath, journal.pidPath]) rmSync(path, { force: true });
+    }
+  });
+
+  it("treats a live owner pid with a different start time as reused and reaps its task", async () => {
+    const task = manager.start('node -e "setInterval(() => {}, 1000)"', process.cwd(), SESSION);
+    const journalPath = join(DIR, task.id + ".journal.json");
+    try {
+      await vi.waitFor(() => expect(manager.get(task.id, SESSION)?.tail).toBeDefined(), { timeout: 8000 });
+      await vi.waitFor(() => expect(existsSync(join(DIR, task.id + ".pid"))).toBe(true), { timeout: 8000 });
+      const journal = JSON.parse(readFileSync(journalPath, "utf8")) as Record<string, unknown>;
+      const pid = Number(readFileSync(String(journal.pidPath), "utf8"));
+      expect(alive(pid)).toBe(true);
+
+      writeFileSync(journalPath, JSON.stringify({ ...journal, ownerPid: process.pid, ownerStartMs: 1, childStartMs: undefined }));
+      const seen: string[] = [];
+      await reapOrphans((orphan) => { seen.push(orphan.id); return true; });
+
+      await vi.waitFor(() => expect(alive(pid)).toBe(false), { timeout: 8000 });
+      expect(seen).toEqual([task.id]);
+      expect(existsSync(journalPath)).toBe(false);
+    } finally {
+      await manager.clearSession(SESSION);
+      rmSync(journalPath, { force: true });
+    }
+  });
+
+  it("does not kill an unrelated process when a dead task's child pid was reused", async () => {
+    const id = "bg_0123456789abcd01";
+    const journalPath = join(DIR, `${id}.journal.json`);
+    const pidPath = join(DIR, `${id}.pid`);
+    const stranger = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], {
+      detached: process.platform !== "win32",
+      stdio: "ignore",
+      windowsHide: true,
+    });
+    const strangerPid = stranger.pid!;
+    try {
+      writeFileSync(pidPath, `${strangerPid}\n`);
+      writeFileSync(
+        journalPath,
+        JSON.stringify({
+          taskId: id,
+          ownerPid: 999_999,
+          command: "sleep 30",
+          outputPath: join(DIR, `${id}.log`),
+          pidPath,
+          startedAt: Date.now() - 60_000,
+          childStartMs: 1,
+        }),
+      );
+
+      await reapOrphans(() => true);
+
+      expect(alive(strangerPid)).toBe(true);
+      expect(existsSync(journalPath)).toBe(false);
+    } finally {
+      try { process.kill(strangerPid, "SIGKILL"); } catch {}
+      for (const path of [journalPath, pidPath, join(DIR, `${id}.log`)]) rmSync(path, { force: true });
     }
   });
 });

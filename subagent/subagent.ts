@@ -1,4 +1,4 @@
-import { execFile, spawn } from "node:child_process";
+import { spawn } from "node:child_process";
 import { cleanupWorktree, createWorktree, describeWorktreeOutcome, discardWorktree, pruneWorktrees, sweepOrphanedWorktrees, type WorktreeCleanupResult } from "./worktree.js";
 import { chmodSync, readdirSync, readFileSync, realpathSync, mkdirSync, mkdtempSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { randomBytes } from "node:crypto";
@@ -15,6 +15,8 @@ import {
   type BackgroundWorkItem,
   type Completion,
 } from "../shared/completion-delivery.js";
+import { EMPTY_KILL_RESULT, killBackgroundTasksOwnedBy, killBackgroundTasksOwnedBySync, type KillOwnedBackgroundResult } from "../shared/background-journals.js";
+import { killProcessTree, killProcessTreeSync, approximateProcessStartMs, createProcessStartMatcher } from "../shared/process-tree.js";
 
 export interface AgentConfig {
   description?: string;
@@ -352,6 +354,34 @@ const MAX_TAIL = 256 * 1024;
 const MAX_TOOL_ARG_CHARS = 2048;
 const MAX_TOOLS = 256;
 const ABORT_KILL_GRACE_MS = 1500;
+const POST_EXIT_PIPE_GRACE_MS = 150;
+
+// Active Subagent children live in a process-global map so /reload and a second module copy
+// share them. On normal process exit (no session_shutdown), kill them synchronously on POSIX
+// and best-effort on Windows instead of leaving orphaned child Pi processes behind.
+const ACTIVE_CHILDREN_KEY = Symbol.for("pi-subagent.active-children");
+const CHILD_EXIT_HOOK_KEY = Symbol.for("pi-subagent.exit-hook");
+const subagentGlobals = globalThis as unknown as Record<symbol, unknown>;
+const activeSubagentChildren = (subagentGlobals[ACTIVE_CHILDREN_KEY] ??= new Map<number, number | undefined>()) as Map<number, number | undefined>;
+if (!subagentGlobals[CHILD_EXIT_HOOK_KEY]) {
+  subagentGlobals[CHILD_EXIT_HOOK_KEY] = true;
+  process.on("exit", () => {
+    for (const [pid, childStartMs] of activeSubagentChildren) {
+      try { killBackgroundTasksOwnedBySync(pid, { ownerStartMs: childStartMs }); } catch {}
+      if (process.platform === "win32") {
+        try {
+          spawn("taskkill", ["/pid", String(pid), "/T", "/F"], {
+            stdio: "ignore",
+            windowsHide: true,
+            detached: true,
+          }).unref();
+        } catch {}
+      } else {
+        killProcessTreeSync(pid);
+      }
+    }
+  });
+}
 const THROTTLE_MS = 300;
 const MAX_FALLBACK_OUTPUT_CHARS = 8192;
 // No default turn or wall-clock budget (ADR 0002): a child runs until it settles, until the
@@ -1205,6 +1235,8 @@ interface SubagentJournal {
   childPid: number;
   journalPath: string;
   startedAt: number;
+  ownerStartMs?: number;
+  childStartMs?: number;
 }
 
 function ensureSubagentOrphanDir(dir: string): boolean {
@@ -1225,22 +1257,6 @@ function subagentAlive(pid: number): boolean | undefined {
   }
 }
 
-async function killSubagentTree(pid: number): Promise<boolean> {
-  if (process.platform === "win32") {
-    return new Promise((resolve) => {
-      execFile("taskkill", ["/PID", String(pid), "/T", "/F"], { timeout: 5000, killSignal: "SIGKILL", windowsHide: true }, (error) => resolve(!error));
-    });
-  }
-  try {
-    process.kill(-pid, "SIGKILL");
-    return true;
-  } catch {
-    try {
-      process.kill(pid, "SIGKILL");
-      return true;
-    } catch { return false; }
-  }
-}
 
 function writeSubagentJournal(sessionId: string, childPid: number, sessionFile?: string): SubagentJournal | undefined {
   try {
@@ -1248,12 +1264,14 @@ function writeSubagentJournal(sessionId: string, childPid: number, sessionFile?:
     const id = `sub_${randomBytes(6).toString("hex")}`;
     const journalPath = join(SUBAGENT_ORPHAN_DIR, `${id}.journal.json`);
     const startedAt = Date.now();
+    const ownerStartMs = approximateProcessStartMs();
+    const childStartMs = Date.now();
     writeFileSync(
       journalPath,
-      JSON.stringify({ sessionId, sessionFile, ownerPid: process.pid, childPid, startedAt }),
+      JSON.stringify({ sessionId, sessionFile, ownerPid: process.pid, childPid, startedAt, ownerStartMs, childStartMs }),
       { flag: "wx", mode: 0o600 },
     );
-    return { sessionId, sessionFile, ownerPid: process.pid, childPid, journalPath, startedAt };
+    return { sessionId, sessionFile, ownerPid: process.pid, childPid, journalPath, startedAt, ownerStartMs, childStartMs };
   } catch {
     return undefined;
   }
@@ -1268,11 +1286,15 @@ const reapersKey = Symbol.for("pi-subagent.orphan-reapers");
 const reaperGlobals = globalThis as unknown as Record<symbol, Map<string, Promise<void>> | undefined>;
 const reapers = reaperGlobals[reapersKey] ??= new Map<string, Promise<void>>();
 
-export function reapSubagentOrphans(orphanDir = SUBAGENT_ORPHAN_DIR): Promise<void> {
+export function reapSubagentOrphans(
+  orphanDir = SUBAGENT_ORPHAN_DIR,
+  options: { scanRunDirs?: boolean } = {},
+): Promise<void> {
   const dir = resolve(orphanDir);
+  const scanRunDirs = options.scanRunDirs !== false;
   let active = reapers.get(dir);
   if (!active) {
-    active = scanSubagentOrphans(dir).finally(() => reapers.delete(dir));
+    active = scanSubagentOrphans(dir, scanRunDirs).finally(() => reapers.delete(dir));
     reapers.set(dir, active);
   }
   return active;
@@ -1385,7 +1407,9 @@ function finalizeInterruptedRun(runDir: string): void {
   writeJsonAtomic(statusPath, { ...status, state: "failed", partial: true, limitReason: "interrupted", endedAt: Date.now() });
 }
 
-async function scanSubagentOrphans(orphanDir: string): Promise<void> {
+const finalizedRunDirs = new Set<string>();
+
+async function scanSubagentOrphans(orphanDir: string, scanRunDirs = true): Promise<void> {
   if (!ensureSubagentOrphanDir(orphanDir)) return;
   let names: string[];
   try {
@@ -1394,18 +1418,27 @@ async function scanSubagentOrphans(orphanDir: string): Promise<void> {
     return;
   }
   const terminated = new Set<number>();
+  const matchesStart = createProcessStartMatcher();
   for (const name of names) {
     const runOwner = ORPHAN_RUN_DIR_PATTERN.exec(name);
     if (runOwner) {
+      if (!scanRunDirs) continue;
       const path = join(orphanDir, name);
+      const cacheKey = `${orphanDir}:${name}`;
+      if (finalizedRunDirs.has(cacheKey)) continue;
       try {
+        if (subagentAlive(Number(runOwner[1])) !== false) continue;
         const info = statSync(path);
-        if (!info.isDirectory() || subagentAlive(Number(runOwner[1])) !== false) continue;
+        if (!info.isDirectory()) continue;
         // The owner is gone: a host polling status.json would show the run as running forever
         // (ADR 0002). Settle it as an interrupted, partial failure now; the directory itself is
         // still retention-managed and deleted after a week.
         finalizeInterruptedRun(path);
-        if (Date.now() - info.mtimeMs > 7 * 24 * 60 * 60 * 1000) rmSync(path, { recursive: true, force: true });
+        finalizedRunDirs.add(cacheKey);
+        if (Date.now() - info.mtimeMs > 7 * 24 * 60 * 60 * 1000) {
+          rmSync(path, { recursive: true, force: true });
+          finalizedRunDirs.delete(cacheKey);
+        }
       } catch {}
       continue;
     }
@@ -1427,18 +1460,37 @@ async function scanSubagentOrphans(orphanDir: string): Promise<void> {
         childPid: parsed.childPid,
         journalPath,
         startedAt: parsed.startedAt,
+        ownerStartMs: typeof parsed.ownerStartMs === "number" && Number.isFinite(parsed.ownerStartMs) ? parsed.ownerStartMs : undefined,
+        childStartMs: typeof parsed.childStartMs === "number" && Number.isFinite(parsed.childStartMs) ? parsed.childStartMs : undefined,
       };
-      if (subagentAlive(journal.ownerPid) !== false) continue;
+      if (subagentAlive(journal.ownerPid) !== false) {
+        // The owner pid is still alive: it is either the original owner or PID reuse. Without
+        // a recorded start time we cannot tell, so keep the conservative skip.
+        if (journal.ownerStartMs === undefined) continue;
+        const sameOwner = await matchesStart(journal.ownerPid, journal.ownerStartMs);
+        if (sameOwner !== false) continue;
+      }
       if (terminated.has(journal.childPid)) continue;
-      const childAlive = subagentAlive(journal.childPid);
+      let childAlive = subagentAlive(journal.childPid);
       if (childAlive === undefined) continue;
+      if (childAlive === true && journal.childStartMs !== undefined) {
+        const sameChild = await matchesStart(journal.childPid, journal.childStartMs);
+        // undefined = platform cannot report identity: fall back to liveness so a real orphan is
+        // not skipped forever; false = pid reuse, do not kill the unrelated process.
+        if (sameChild === false) childAlive = false;
+      }
+      // The child's own Background Tasks were spawned detached into separate process groups,
+      // so killing the child's group does not reach them. Stop them first, whether the child
+      // is still alive or already gone. Keep the subagent journal while any background kill is
+      // unconfirmed so the next reaper pass retries the cascade.
+      const background = await killBackgroundTasksOwnedBy(journal.childPid, { ownerStartMs: journal.childStartMs });
       if (childAlive === false) {
-        cleanupSubagentJournal(journal);
+        if (background.pending === 0) cleanupSubagentJournal(journal);
         continue;
       }
-      if (await killSubagentTree(journal.childPid)) {
+      if (await killProcessTree(journal.childPid)) {
         terminated.add(journal.childPid);
-        cleanupSubagentJournal(journal);
+        if (background.pending === 0) cleanupSubagentJournal(journal);
       }
     } catch {}
   }
@@ -1491,11 +1543,17 @@ export function runPi(
       detached: !isWin,
     });
     const journal = cli.pid === undefined ? undefined : writeSubagentJournal(state.sessionId, cli.pid, cfg.resumeSessionFile);
+    if (cli.pid !== undefined) activeSubagentChildren.set(cli.pid, journal?.childStartMs);
+    const unregisterChild = () => {
+      if (cli.pid !== undefined) activeSubagentChildren.delete(cli.pid);
+    };
     const cleanupJournal = () => {
       if (journal) cleanupSubagentJournal(journal);
     };
-    cli.on("close", cleanupJournal);
-    cli.on("error", cleanupJournal);
+    cli.on("error", () => {
+      unregisterChild();
+      cleanupJournal();
+    });
     const stdoutDecoder = new StringDecoder("utf-8");
     const stderrDecoder = new StringDecoder("utf-8");
     let stdoutTail = "";
@@ -1510,6 +1568,38 @@ export function runPi(
     let commandCounter = 0;
     let killTimer: ReturnType<typeof setTimeout> | null = null;
     let timeoutTimer: ReturnType<typeof setTimeout> | null = null;
+    let closeGraceTimer: ReturnType<typeof setTimeout> | null = null;
+    let closeHandled = false;
+    let exitCodeFromEvent: number | null | undefined;
+    let backgroundCleanup: Promise<KillOwnedBackgroundResult> = Promise.resolve(EMPTY_KILL_RESULT);
+    const stopChildBackgroundTasks = (): Promise<KillOwnedBackgroundResult> => {
+      const pid = cli.pid;
+      if (pid === undefined) return backgroundCleanup;
+      backgroundCleanup = backgroundCleanup.then(async (previous) => {
+        try {
+          const next = await killBackgroundTasksOwnedBy(pid, { ownerStartMs: journal?.childStartMs });
+          return { killed: previous.killed + next.killed, pending: next.pending };
+        } catch {
+          return { killed: previous.killed, pending: previous.pending };
+        }
+      });
+      return backgroundCleanup;
+    };
+    let backgroundRetryTimer: ReturnType<typeof setTimeout> | null = null;
+    let backgroundRetryAttempt = 0;
+    const retryChildBackgroundTasks = () => {
+      if (backgroundRetryTimer) return;
+      const delay = Math.min(5000, 200 * 2 ** Math.min(backgroundRetryAttempt, 4));
+      backgroundRetryAttempt += 1;
+      backgroundRetryTimer = setTimeout(() => {
+        backgroundRetryTimer = null;
+        void stopChildBackgroundTasks().then((result) => {
+          if (result.pending === 0) cleanupJournal();
+          else retryChildBackgroundTasks();
+        });
+      }, delay);
+      backgroundRetryTimer.unref?.();
+    };
     const pendingCommands = new Map<string, {
       resolve: (event: JsonObject) => void;
       reject: (error: Error) => void;
@@ -1579,10 +1669,17 @@ export function runPi(
 
     const killSequence = (): void => {
       killTree("SIGTERM");
-      killTimer = setTimeout(() => {
-        if (treeAlive()) killTree("SIGKILL");
-      }, ABORT_KILL_GRACE_MS);
-      killTimer?.unref?.();
+      const escalate = () => {
+        killTimer = setTimeout(() => {
+          killTimer = null;
+          if (!aborted || settled) return;
+          if (!treeAlive()) return;
+          killTree("SIGKILL");
+          if (treeAlive()) escalate();
+        }, ABORT_KILL_GRACE_MS);
+        killTimer?.unref?.();
+      };
+      escalate();
     };
 
     const finishSteer = (disposition: SteerDisposition) => {
@@ -1712,6 +1809,8 @@ export function runPi(
       if (settled) return;
       settled = true;
       if (timeoutTimer) clearTimeout(timeoutTimer);
+      if (killTimer) { clearTimeout(killTimer); killTimer = null; }
+      if (closeGraceTimer) { clearTimeout(closeGraceTimer); closeGraceTimer = null; }
       disarmStall();
       signal?.removeEventListener("abort", onAbort);
       emit();
@@ -1749,6 +1848,7 @@ export function runPi(
     const abort = (reason?: LimitReason) => {
       if (aborted) return;
       aborted = true;
+      void stopChildBackgroundTasks();
       const error = new Error(reason ? `Subagent ${LIMIT_LABEL[reason]}.` : "Subagent is stopping.");
       failSteer(error);
       rejectPendingCommands(error);
@@ -1874,6 +1974,7 @@ export function runPi(
 
     cli.on("error", (e) => {
       if (settled) return;
+      void stopChildBackgroundTasks();
       const error = e instanceof Error ? e : new Error(String(e));
       failSteer(error);
       rejectPendingCommands(error);
@@ -1883,66 +1984,97 @@ export function runPi(
       done({ output: finalizeError(state, state.errorMessage), failed: true });
     });
 
-    cli.on("close", (code) => {
+    const finishOnClose = (code: number | null) => {
+      if (closeHandled) return;
+      closeHandled = true;
+      unregisterChild();
+      if (closeGraceTimer) { clearTimeout(closeGraceTimer); closeGraceTimer = null; }
       if (aborted && !isWin) killTree("SIGKILL");
-      if (killTimer) clearTimeout(killTimer);
+      if (killTimer) { clearTimeout(killTimer); killTimer = null; }
       stdinClosed = true;
-      const closeError = new Error(`Subagent Pi process exited before completing the RPC command (exit ${code ?? "?"}).`);
-      failSteer(closeError);
-      rejectPendingCommands(closeError);
-      if (settled) return;
-      processStdout(stdoutDecoder.end());
-      if (buf.trim()) processLine(buf);
-      buf = "";
-      state.stderrTail = appendTail(state.stderrTail, stderrDecoder.end(), MAX_TAIL);
-      state.finishedAt = Date.now();
+      // Even a settled run can have left detached Background Tasks behind if the child exited
+      // abruptly. Wait for their cleanup before reporting settlement so session shutdown drains
+      // them instead of resolving first and exiting. If a kill is still unconfirmed, keep the
+      // journal and retry on an unref timer so the task is not forgotten.
+      void stopChildBackgroundTasks().then((background) => {
+        if (background.pending === 0) cleanupJournal();
+        else retryChildBackgroundTasks();
+        const closeError = new Error(`Subagent Pi process exited before completing the RPC command (exit ${code ?? "?"}).`);
+        failSteer(closeError);
+        rejectPendingCommands(closeError);
+        if (settled) return;
+        processStdout(stdoutDecoder.end());
+        if (buf.trim()) processLine(buf);
+        buf = "";
+        state.stderrTail = appendTail(state.stderrTail, stderrDecoder.end(), MAX_TAIL);
+        state.finishedAt = Date.now();
 
-      if (streamError) {
-        state.status = "failed";
-        state.errorMessage = streamError;
-        done({ output: finalizeError(state, streamError), failed: true });
-        return;
-      }
-      if (state.limitReason) {
-        state.status = "failed";
-        done(limitResult(state.limitReason));
-        return;
-      }
-      if (aborted) {
-        state.status = "cancelled";
-        state.errorMessage = "cancelled";
-        done({ output: finalize(state, "cancelled"), failed: true });
-        return;
-      }
-      if (state.errorMessage) {
-        state.status = "failed";
-        done({ output: finalizeError(state, state.errorMessage), failed: true });
-        return;
-      }
-      if (code === 0 || (agentSettledSeen && finalStop)) {
-        let output: string;
-        try {
-          output = deliverFinalResult(state, fallbackOutput());
-        } catch (error) {
-          const message = error instanceof Error ? error.message : String(error);
+        if (streamError) {
           state.status = "failed";
-          state.errorMessage = message;
-          done({ output: message, failed: true });
+          state.errorMessage = streamError;
+          done({ output: finalizeError(state, streamError), failed: true });
           return;
         }
-        if (state.status === "pending" || state.status === "running") {
-          state.status = "succeeded";
+        if (state.limitReason) {
+          state.status = "failed";
+          done(limitResult(state.limitReason));
+          return;
         }
-        done({ output, failed: false });
-        return;
-      }
-      state.status = "failed";
-      const errBrief = state.stderrTail.trim() || stdoutTail.trim() || `exit ${code ?? "?"}`;
-      state.errorMessage =
-        errBrief.length > MAX_FALLBACK_OUTPUT_CHARS
-          ? errBrief.slice(-MAX_FALLBACK_OUTPUT_CHARS)
-          : errBrief;
-      done({ output: finalizeError(state, state.errorMessage), failed: true });
+        if (aborted) {
+          state.status = "cancelled";
+          state.errorMessage = "cancelled";
+          done({ output: finalize(state, "cancelled"), failed: true });
+          return;
+        }
+        if (state.errorMessage) {
+          state.status = "failed";
+          done({ output: finalizeError(state, state.errorMessage), failed: true });
+          return;
+        }
+        if (code === 0 || (agentSettledSeen && finalStop)) {
+          let output: string;
+          try {
+            output = deliverFinalResult(state, fallbackOutput());
+          } catch (error) {
+            const message = error instanceof Error ? error.message : String(error);
+            state.status = "failed";
+            state.errorMessage = message;
+            done({ output: message, failed: true });
+            return;
+          }
+          if (state.status === "pending" || state.status === "running") {
+            state.status = "succeeded";
+          }
+          done({ output, failed: false });
+          return;
+        }
+        state.status = "failed";
+        const errBrief = state.stderrTail.trim() || stdoutTail.trim() || `exit ${code ?? "?"}`;
+        state.errorMessage =
+          errBrief.length > MAX_FALLBACK_OUTPUT_CHARS
+            ? errBrief.slice(-MAX_FALLBACK_OUTPUT_CHARS)
+            : errBrief;
+        done({ output: finalizeError(state, state.errorMessage), failed: true });
+      });
+    };
+
+    // A grandchild that inherited the child's stdio pipes keeps `close` from firing even after
+    // the direct child exited. Give the pipes a short drain window, then finalize from what we
+    // have so the run settles and releases its session lease instead of hanging forever.
+    cli.on("exit", (code) => {
+      exitCodeFromEvent = code;
+      if (closeHandled || closeGraceTimer) return;
+      closeGraceTimer = setTimeout(() => {
+        closeGraceTimer = null;
+        for (const stream of [cli.stdout, cli.stderr]) {
+          try { stream?.destroy(); } catch {}
+        }
+        finishOnClose(exitCodeFromEvent ?? null);
+      }, POST_EXIT_PIPE_GRACE_MS);
+    });
+
+    cli.on("close", (code) => {
+      finishOnClose(code);
     });
 
     onControl?.({ steer });
@@ -3499,12 +3631,12 @@ export default function subagentExtension(pi: {
       if (task.notificationPending) enqueueExit(task);
     }
     updateStatus();
-    // Once per process: /new, resume and fork all fire session_start, and the disk state this
-    // reads does not change between them. A report of the same worktree on every new session
-    // would be noise, and the sweep is not free.
+    // Retry journal kills on every session start: a previous pass may have skipped an owner
+    // that was still alive at the time, or failed to confirm a kill and kept the journal. Run
+    // directory / worktree sweeps stay once per process because they cost O(retained runs).
+    await reapSubagentOrphans(SUBAGENT_ORPHAN_DIR, { scanRunDirs: !recoveredOrphans });
     if (!recoveredOrphans) {
       recoveredOrphans = true;
-      await reapSubagentOrphans();
       // /reload and a crash both empty the in-memory repo set, so the shutdown prune never ran for
       // whatever was left. These are reported, never removed: ADR 0005 keeps them for inspection.
       const leftovers = await sweepOrphanedWorktrees();
