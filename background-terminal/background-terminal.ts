@@ -18,6 +18,8 @@ import {
   type ExtensionAPI,
   type ExtensionCommandContext,
   type ExtensionContext,
+  type ToolResultEvent,
+  type ToolResultEventResult,
 } from "@earendil-works/pi-coding-agent";
 import { Box, Text } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
@@ -1367,14 +1369,14 @@ export default function registerBackgroundTerminal(pi: ExtensionAPI): void {
   registerBackgroundStatusTool(pi);
   registerBackgroundKillTool(pi);
 
-  // Keep read results byte-for-byte intact, including nested reads in scripts. Only the
-  // model's next request gets a hint when the same live log page was read twice.
   let lastPage: string | undefined;
   let remindTask: string | undefined;
   pi.on("tool_result", (event, ctx) => {
     if (event.toolName === "bash" && event.isError) {
       return appendBashTimeoutHint(event.content);
     }
+    // Keep read results byte-for-byte intact, including nested reads in scripts. Only the
+    // model's next request gets a hint when the same live log page was read twice.
     if (event.toolName !== "read" || event.isError) return;
     const { path, offset, limit } = event.input;
     if (typeof path !== "string") return;
@@ -1567,7 +1569,7 @@ const BASH_TIMEOUT_STATUS_PATTERN =
 const BASH_TIMEOUT_HINT =
   "If this is a dev server, watcher, or long-running command, use background_run instead of retrying bash with a larger timeout.";
 
-function appendBashTimeoutHint<T extends { type: string; text?: string }>(content: T[]): { content: T[] } | undefined {
+function appendBashTimeoutHint(content: ToolResultEvent["content"]): ToolResultEventResult | undefined {
   let lastTextIndex = -1;
   for (let index = content.length - 1; index >= 0; index--) {
     if (content[index]?.type === "text") {
@@ -1577,7 +1579,7 @@ function appendBashTimeoutHint<T extends { type: string; text?: string }>(conten
   }
   if (lastTextIndex < 0) return undefined;
   const block = content[lastTextIndex]!;
-  if (typeof block.text !== "string" || !BASH_TIMEOUT_STATUS_PATTERN.test(block.text)) return undefined;
+  if (block.type !== "text" || !BASH_TIMEOUT_STATUS_PATTERN.test(block.text)) return undefined;
   const next = content.slice();
   next[lastTextIndex] = { ...block, text: `${block.text.trimEnd()}\n\n${BASH_TIMEOUT_HINT}` };
   return { content: next };

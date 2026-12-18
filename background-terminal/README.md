@@ -5,7 +5,7 @@
 > [!IMPORTANT]
 > The optional 120s foreground shell default is **not part of this extension** — Pi ships with no foreground timeout, and this extension does not add one. The default lives in the separate [`bash-timeout`](../bash-timeout) extension, installed by the same package; disable that entry in `pi config` if you don't want it.
 
-Pi's built-in `bash` is the foreground executor — and this extension never touches it. It adds one standalone tool for the other half of the decision:
+Pi's built-in `bash` stays the foreground executor — this extension never overrides or replaces it (on a timed-out `bash` error it only appends a `background_run` hint to the error text). It adds one standalone tool for the other half of the decision:
 
 - **Need the command's output to continue?** Use `bash` — it blocks and returns the result.
 - **Should it run hands-off (builds, test suites, dev servers, watch mode)?** Use `background_run` — it returns a task id immediately, and the Agent keeps working or ends its turn, and the command's exit arrives as a new message (exit code + bounded output tail) that starts the next turn. That notification is how the Agent waits.
@@ -46,7 +46,7 @@ No built-in tool is overridden, shadowed, or registered under a built-in name.
 
 - The optional 120s default for Pi's built-in `bash` and `powershell` lives in the separate [`bash-timeout`](../bash-timeout) extension.
 - The `background_run` path applies your `shellPath` / `shellCommandPrefix` settings (read through Pi's own `SettingsManager`, honoring project trust) and the same session environment the built-in tools set (`PI_*` variables plus the agent bin dir on `PATH`).
-- Uninstalling removes exactly the three tools above; the built-ins were never touched.
+- Uninstalling removes exactly the three tools above and stops the `tool_result` timeout hint; no built-in tool definition or execution path was replaced.
 
 Pi hands commands to Bash on Windows through the `PI_BASH_COMMAND` environment variable instead of argv (Cygwin command lines truncate at about 8 KB); `background_run` follows Pi's shell configuration, so that transport works as well as the argv one.
 
