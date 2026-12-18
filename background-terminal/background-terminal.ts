@@ -1372,6 +1372,9 @@ export default function registerBackgroundTerminal(pi: ExtensionAPI): void {
   let lastPage: string | undefined;
   let remindTask: string | undefined;
   pi.on("tool_result", (event, ctx) => {
+    if (event.toolName === "bash" && event.isError) {
+      return appendBashTimeoutHint(event.content);
+    }
     if (event.toolName !== "read" || event.isError) return;
     const { path, offset, limit } = event.input;
     if (typeof path !== "string") return;
@@ -1557,6 +1560,27 @@ function formatNotificationOutput(task: BackgroundTask): string {
   const text = lines.join("\n").slice(-TAIL_PREVIEW_CHARS);
   const truncated = Boolean(task.tailTruncated) || truncatedByLines;
   return truncated ? `[earlier output omitted]\n${text}` : text;
+}
+
+const BASH_TIMEOUT_STATUS_PATTERN =
+  /(?:^|\n\n)Command timed out after \d+(?:\.\d+)? seconds(?:\. The shell exited with code [^\n]+)?\s*$/;
+const BASH_TIMEOUT_HINT =
+  "If this is a dev server, watcher, or long-running command, use background_run instead of retrying bash with a larger timeout.";
+
+function appendBashTimeoutHint<T extends { type: string; text?: string }>(content: T[]): { content: T[] } | undefined {
+  let lastTextIndex = -1;
+  for (let index = content.length - 1; index >= 0; index--) {
+    if (content[index]?.type === "text") {
+      lastTextIndex = index;
+      break;
+    }
+  }
+  if (lastTextIndex < 0) return undefined;
+  const block = content[lastTextIndex]!;
+  if (typeof block.text !== "string" || !BASH_TIMEOUT_STATUS_PATTERN.test(block.text)) return undefined;
+  const next = content.slice();
+  next[lastTextIndex] = { ...block, text: `${block.text.trimEnd()}\n\n${BASH_TIMEOUT_HINT}` };
+  return { content: next };
 }
 
 function escapeAttribute(value: string): string {

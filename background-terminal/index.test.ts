@@ -25,7 +25,7 @@ afterAll(() => {
   rmSync(agentDir, { recursive: true, force: true });
 });
 
-type Handler = (event: unknown, ctx: unknown) => Promise<void>;
+type Handler = (event: unknown, ctx: unknown) => Promise<unknown>;
 
 interface SentMessage {
   message: { customType?: string; content?: string; details?: unknown };
@@ -128,6 +128,83 @@ describe("background-terminal extension", () => {
       .join("\n");
     expect(guidelines).not.toContain("bash-timeout");
     expect(guidelines).not.toContain("2-minute");
+  });
+
+  it("appends a background_run hint when a bash command times out", async () => {
+    const { handlers } = harness();
+    const ctx = ctxFor("timeout-hint");
+    const result = await handlers.tool_result!({
+      toolName: "bash",
+      isError: true,
+      input: { command: "npm run dev" },
+      content: [{ type: "text", text: "Server running at http://localhost:3000\n\nCommand timed out after 120 seconds" }],
+    }, ctx) as { content?: Array<{ type: string; text?: string }> } | undefined;
+
+    const text = result?.content?.map((part) => part.text ?? "").join("\n") ?? "";
+    expect(text).toContain("Server running at http://localhost:3000");
+    expect(text).toContain("Command timed out after 120 seconds");
+    expect(text).toContain("background_run");
+    expect(text).not.toContain("bash-timeout");
+    expect(text).not.toContain("120s");
+  });
+
+  it("handles bare bash timeout errors and the shell-exited-early timeout variant", async () => {
+    const { handlers } = harness();
+    const ctx = ctxFor("timeout-variants");
+
+    const bare = await handlers.tool_result!({
+      toolName: "bash",
+      isError: true,
+      input: { command: "sleep 300" },
+      content: [{ type: "text", text: "Command timed out after 120 seconds" }],
+    }, ctx) as { content?: Array<{ type: string; text?: string }> } | undefined;
+    expect(bare?.content?.[0]?.text).toContain("Command timed out after 120 seconds\n\n");
+    expect(bare?.content?.[0]?.text).toContain("background_run");
+
+    const shellExit = await handlers.tool_result!({
+      toolName: "bash",
+      isError: true,
+      input: { command: "npm run dev &" },
+      content: [{
+        type: "text",
+        text: "Command timed out after 120 seconds. The shell exited with code 0 after 0.1 seconds, but background processes it started kept writing output until the timeout.",
+      }],
+    }, ctx) as { content?: Array<{ type: string; text?: string }> } | undefined;
+    expect(shellExit?.content?.[0]?.text).toContain("kept writing output until the timeout.");
+    expect(shellExit?.content?.[0]?.text).toContain("background_run");
+  });
+
+  it("leaves non-timeout bash failures, successful bash output, and other tools untouched", async () => {
+    const { handlers } = harness();
+    const ctx = ctxFor("timeout-ignores");
+
+    expect(await handlers.tool_result!({
+      toolName: "bash",
+      isError: true,
+      input: { command: "echo 'Command timed out after 120 seconds' && exit 1" },
+      content: [{ type: "text", text: "Command timed out after 120 seconds\n\nCommand exited with code 1" }],
+    }, ctx)).toBeUndefined();
+
+    expect(await handlers.tool_result!({
+      toolName: "bash",
+      isError: false,
+      input: { command: "echo 'Command timed out after 120 seconds'" },
+      content: [{ type: "text", text: "Command timed out after 120 seconds" }],
+    }, ctx)).toBeUndefined();
+
+    expect(await handlers.tool_result!({
+      toolName: "powershell",
+      isError: true,
+      input: { command: "Start-Sleep 300" },
+      content: [{ type: "text", text: "Command timed out after 120 seconds" }],
+    }, ctx)).toBeUndefined();
+
+    expect(await handlers.tool_result!({
+      toolName: "read",
+      isError: true,
+      input: { path: "missing.txt" },
+      content: [{ type: "text", text: "Command timed out after 120 seconds" }],
+    }, ctx)).toBeUndefined();
   });
 
   it("collapses completion messages by default and expands them with Pi's expanded state", () => {
