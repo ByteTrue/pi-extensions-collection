@@ -1,11 +1,15 @@
-import { existsSync, mkdtempSync, readFileSync, rmSync, utimesSync } from "node:fs";
+import { existsSync, readFileSync, rmSync, utimesSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
-import { createExtensionHarness, extensionCtxFor, removeIsolatedTmpdir } from "./test-helpers.js";
+import { afterAll, describe, expect, it, vi } from "vitest";
+import {
+  createExtensionHarness,
+  extensionCtxFor as ctxFor,
+  removeIsolatedTmpdir,
+  stubIsolatedAgentDir,
+} from "./test-helpers.js";
 
 vi.mock("node:os", async (importOriginal) => (await import("./test-helpers.js")).isolatedTmpdir(importOriginal));
-afterAll(removeIsolatedTmpdir);
 
 vi.mock("node:fs", async (importOriginal) => {
   const actual = await importOriginal<typeof import("node:fs")>();
@@ -17,15 +21,10 @@ vi.mock("node:fs", async (importOriginal) => {
 import * as fs from "node:fs";
 import registerBackgroundTerminal, { manager, sweepOrphanLogs } from "./background-terminal.js";
 
-const agentDir = mkdtempSync(join(tmpdir(), "background-notices-"));
-beforeAll(() => vi.stubEnv("PI_CODING_AGENT_DIR", agentDir));
-afterAll(() => {
-  vi.unstubAllEnvs();
-  rmSync(agentDir, { recursive: true, force: true });
-});
+stubIsolatedAgentDir("background-notices-");
+afterAll(removeIsolatedTmpdir);
 
 const harness = () => createExtensionHarness(registerBackgroundTerminal);
-const ctxFor = extensionCtxFor;
 
 // Wait long enough for the exit callback chain (stream close -> onExit) to run after the
 // task status flips to "exited", so "nothing was sent" means buffered, not merely late.

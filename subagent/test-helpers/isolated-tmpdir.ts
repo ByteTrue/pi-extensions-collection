@@ -19,7 +19,18 @@ export async function isolatedTmpdir(
   const isolated = mkdtempSync(join(actual.tmpdir(), "pi-subagent-worktree-"));
   isolatedRoots.add(isolated);
   removeIsolatedRoot ??= (path) => rmSync(path, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
-  return { ...actual, tmpdir: () => isolated };
+  const initialTmpEnv = [process.env.TMPDIR, process.env.TMP, process.env.TEMP];
+  return {
+    ...actual,
+    // Honor explicit per-test TMPDIR/TMP/TEMP overrides (e.g. write-failure tests) while
+    // keeping default tmpdir() calls isolated from sibling Vitest workers.
+    tmpdir: () =>
+      process.env.TMPDIR !== initialTmpEnv[0] ||
+      process.env.TMP !== initialTmpEnv[1] ||
+      process.env.TEMP !== initialTmpEnv[2]
+        ? actual.tmpdir()
+        : isolated,
+  };
 }
 
 /** Removes only the temp roots `isolatedTmpdir()` created for this file. */

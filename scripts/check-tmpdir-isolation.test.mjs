@@ -16,7 +16,7 @@ const DEFAULT_ENTRY_IMPORT =
 const BG_MANAGER_IMPORT =
   /\bimport\s+(?:[A-Za-z_$][\w$]*\s*,\s*)?\{[^}]*\bmanager\b[^}]*\}\s*from\s+["']\.\/background-terminal\.js["']/;
 const SHARED_DIR_SYMBOLS =
-  /\b(?:SUBAGENT_ORPHAN_DIR|reapSubagentOrphans|rehydrateInterruptedTask|sweepOrphanLogs|reapOrphans)\b/;
+  /\b(?:SUBAGENT_ORPHAN_DIR|reapSubagentOrphans|rehydrateInterruptedTask|runPi|sweepOrphanLogs|reapOrphans|BackgroundManager)\b/;
 const LITERAL_FIXED_TMPDIR =
   /\btmpdir\s*\(\s*\)\s*,\s*["'](?:pi-subagent|background-terminal)["']/;
 
@@ -30,7 +30,11 @@ export function touchesSharedTempState(source) {
 }
 
 export function hasIsolatedTmpdir(source) {
-  return /\bisolatedTmpdir\s*\(/.test(source) && /\bremoveIsolatedTmpdir\b/.test(source);
+  return (
+    /\bisolatedTmpdir\s*\(/.test(source) &&
+    /\bafterAll\s*\(/.test(source) &&
+    /\bremoveIsolatedTmpdir\s*(?:\(\s*\)|\)|,)/.test(source)
+  );
 }
 
 export function unisolatedTestFiles(files) {
@@ -75,8 +79,20 @@ test("flags unisolated tests touching shared temp dirs or default entries", () =
         path: "background-terminal/c.test.ts",
         content: 'const d = join(tmpdir(), "background-terminal");',
       },
+      {
+        path: "subagent/d.test.ts",
+        content: 'import { runPi } from "./subagent.js";',
+      },
+      {
+        path: "subagent/unused-cleanup.test.ts",
+        content: [
+          'import { removeIsolatedTmpdir } from "./test-helpers/isolated-tmpdir.js";',
+          'vi.mock("node:os", async (importOriginal) => (await import("./test-helpers/isolated-tmpdir.js")).isolatedTmpdir(importOriginal));',
+          'import { SUBAGENT_ORPHAN_DIR } from "./subagent.js";',
+        ].join("\n"),
+      },
     ]),
-    ["subagent/a.test.ts", "background-terminal/b.test.ts", "background-terminal/c.test.ts"],
+    ["subagent/a.test.ts", "background-terminal/b.test.ts", "background-terminal/c.test.ts", "subagent/d.test.ts", "subagent/unused-cleanup.test.ts"],
   );
 });
 

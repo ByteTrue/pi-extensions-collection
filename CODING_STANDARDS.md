@@ -43,4 +43,4 @@ For changes to asynchronous work or persisted state, trace the ordinary path and
 
 ## Contract and README co-update
 
-When a change modifies a tool's parameters, tool `details` shape, slash command arguments, RPC status payload, or a built-in tool interaction / boundary guarantee documented in `<workspace>/README.md` (including `tool_call`, `tool_result`, or `context` hooks altering built-ins and deliberate limits), update `<workspace>/README.md` in the same diff.
+When a change modifies a tool's parameters, tool `details` shape, slash command arguments, RPC status payload, a built-in tool interaction (`tool_call`, `tool_result`, or `context` hooks altering built-ins), or a boundary guarantee / deliberate limit documented in `<workspace>/README.md`, update `<workspace>/README.md` in the same diff.

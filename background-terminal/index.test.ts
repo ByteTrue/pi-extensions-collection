@@ -1,29 +1,22 @@
-import { mkdtempSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { MessageRenderer } from "@earendil-works/pi-coding-agent";
-import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+import { afterAll, describe, expect, it, vi } from "vitest";
 import {
   createExtensionHarness,
-  extensionCtxFor,
+  extensionCtxFor as ctxFor,
   removeIsolatedTmpdir,
+  stubIsolatedAgentDir,
   type ExtensionEventHandler,
 } from "./test-helpers.js";
 
 vi.mock("node:os", async (importOriginal) => (await import("./test-helpers.js")).isolatedTmpdir(importOriginal));
-afterAll(removeIsolatedTmpdir);
 
 import registerBackgroundTerminal, { MANAGER_TASKS_KEY, manager } from "./background-terminal.js";
 
-const agentDir = mkdtempSync(join(tmpdir(), "background-index-"));
-beforeAll(() => vi.stubEnv("PI_CODING_AGENT_DIR", agentDir));
-afterAll(() => {
-  vi.unstubAllEnvs();
-  rmSync(agentDir, { recursive: true, force: true });
-});
+stubIsolatedAgentDir("background-index-");
+afterAll(removeIsolatedTmpdir);
 
 const harness = () => createExtensionHarness(registerBackgroundTerminal);
-const ctxFor = extensionCtxFor;
 
 describe("background-terminal extension", () => {
   it("registers the three background tools; no built-in name is shadowed", () => {

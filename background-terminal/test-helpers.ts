@@ -1,4 +1,4 @@
-import { vi } from "vitest";
+import { afterAll, beforeAll, vi } from "vitest";
 import type { ExtensionAPI, getShellConfig, MessageRenderer } from "@earendil-works/pi-coding-agent";
 
 export type ExtensionEventHandler = (event: unknown, ctx: unknown) => Promise<unknown>;
@@ -8,10 +8,32 @@ export interface SentExtensionMessage {
   options?: { deliverAs?: string; triggerTurn?: boolean };
 }
 
+/**
+ * Stubs PI_CODING_AGENT_DIR into a disposable directory without top-level node:os/node:fs imports
+ * (test-helpers is loaded inside vi.mock("node:os") factories). Call before afterAll(removeIsolatedTmpdir).
+ */
+export function stubIsolatedAgentDir(prefix: string): void {
+  let agentDir: string | undefined;
+  beforeAll(async () => {
+    const { mkdtempSync } = await import("node:fs");
+    const { tmpdir } = await import("node:os");
+    const { join } = await import("node:path");
+    agentDir = mkdtempSync(join(tmpdir(), prefix));
+    vi.stubEnv("PI_CODING_AGENT_DIR", agentDir);
+  });
+  afterAll(async () => {
+    vi.unstubAllEnvs();
+    if (!agentDir) return;
+    const { rmSync } = await import("node:fs");
+    rmSync(agentDir, { recursive: true, force: true });
+  });
+}
+
 /** Registers an extension via a minimal ExtensionAPI test double and exposes its hooks/messages. */
 export function createExtensionHarness(register: (pi: ExtensionAPI) => void) {
   const toolNames: string[] = [];
   const commandNames: string[] = [];
+  const commands: { name: string; options: unknown }[] = [];
   const events: string[] = [];
   const rendererTypes: string[] = [];
   const renderers = new Map<string, MessageRenderer>();
@@ -19,13 +41,15 @@ export function createExtensionHarness(register: (pi: ExtensionAPI) => void) {
   const sent: SentExtensionMessage[] = [];
   let sendFailures = 0;
   const handlers: Record<string, ExtensionEventHandler> = {};
+  const eventHandlers = new Map<string, ExtensionEventHandler[]>();
   const pi = {
     registerTool(tool: { name: string; promptGuidelines?: string[] }) {
       toolNames.push(tool.name);
       tools.push(tool);
     },
-    registerCommand(name: string) {
+    registerCommand(name: string, options: unknown) {
       commandNames.push(name);
+      commands.push({ name, options });
     },
     registerMessageRenderer(type: string, renderer: MessageRenderer) {
       rendererTypes.push(type);
@@ -41,11 +65,26 @@ export function createExtensionHarness(register: (pi: ExtensionAPI) => void) {
     on(event: string, handler: ExtensionEventHandler) {
       events.push(event);
       handlers[event] = handler;
+      const list = eventHandlers.get(event) ?? [];
+      list.push(handler);
+      eventHandlers.set(event, list);
     },
   } as unknown as ExtensionAPI;
 
   register(pi);
-  return { toolNames, commandNames, events, rendererTypes, renderers, sent, handlers, tools, failNextSend: () => { sendFailures++; } };
+  return {
+    toolNames,
+    commandNames,
+    commands,
+    events,
+    rendererTypes,
+    renderers,
+    sent,
+    handlers,
+    eventHandlers,
+    tools,
+    failNextSend: () => { sendFailures++; },
+  };
 }
 
 export const extensionCtxFor = (sessionId: string, setStatus = vi.fn()) => ({
