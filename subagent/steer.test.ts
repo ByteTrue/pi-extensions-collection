@@ -1,7 +1,11 @@
-import { afterAll, afterEach, describe, expect, it } from "vitest";
+import { afterAll, afterEach, describe, expect, it, vi } from "vitest";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import { removeIsolatedTmpdir } from "./test-helpers/isolated-tmpdir.js";
+
+vi.mock("node:os", async (importOriginal) => (await import("./test-helpers/isolated-tmpdir.js")).isolatedTmpdir(importOriginal));
+
 import subagentExtension, { runSubagentCommand, subagentManager, SUBAGENT_ORPHAN_DIR, type JsonObject, type PiToolResult } from "./subagent.js";
 
 type CommandContext = Parameters<typeof runSubagentCommand>[0];
@@ -20,6 +24,7 @@ afterAll(() => {
   if (inheritedAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
   else process.env.PI_CODING_AGENT_DIR = inheritedAgentDir;
   rmSync(agentDir, { recursive: true, force: true });
+  removeIsolatedTmpdir();
 });
 
 type Tool = JsonObject & {

@@ -1,5 +1,57 @@
 import { vi } from "vitest";
-import type { ExtensionAPI, getShellConfig } from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI, getShellConfig, MessageRenderer } from "@earendil-works/pi-coding-agent";
+
+export type ExtensionEventHandler = (event: unknown, ctx: unknown) => Promise<unknown>;
+
+export interface SentExtensionMessage {
+  message: { customType?: string; content?: string; details?: unknown };
+  options?: { deliverAs?: string; triggerTurn?: boolean };
+}
+
+/** Registers an extension via a minimal ExtensionAPI test double and exposes its hooks/messages. */
+export function createExtensionHarness(register: (pi: ExtensionAPI) => void) {
+  const toolNames: string[] = [];
+  const commandNames: string[] = [];
+  const events: string[] = [];
+  const rendererTypes: string[] = [];
+  const renderers = new Map<string, MessageRenderer>();
+  const tools: { name: string; promptGuidelines?: string[] }[] = [];
+  const sent: SentExtensionMessage[] = [];
+  let sendFailures = 0;
+  const handlers: Record<string, ExtensionEventHandler> = {};
+  const pi = {
+    registerTool(tool: { name: string; promptGuidelines?: string[] }) {
+      toolNames.push(tool.name);
+      tools.push(tool);
+    },
+    registerCommand(name: string) {
+      commandNames.push(name);
+    },
+    registerMessageRenderer(type: string, renderer: MessageRenderer) {
+      rendererTypes.push(type);
+      renderers.set(type, renderer);
+    },
+    sendMessage(message: SentExtensionMessage["message"], options?: SentExtensionMessage["options"]) {
+      if (sendFailures > 0) {
+        sendFailures--;
+        throw new Error("transient send failure");
+      }
+      sent.push({ message, options });
+    },
+    on(event: string, handler: ExtensionEventHandler) {
+      events.push(event);
+      handlers[event] = handler;
+    },
+  } as unknown as ExtensionAPI;
+
+  register(pi);
+  return { toolNames, commandNames, events, rendererTypes, renderers, sent, handlers, tools, failNextSend: () => { sendFailures++; } };
+}
+
+export const extensionCtxFor = (sessionId: string, setStatus = vi.fn()) => ({
+  sessionManager: { getSessionId: () => sessionId },
+  ui: { setStatus },
+});
 
 export interface RegisteredTool {
   name: string;

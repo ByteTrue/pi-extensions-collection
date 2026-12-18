@@ -4,10 +4,11 @@ Extensions target the current Pi release. CI installs `@earendil-works/pi-coding
 
 ## Read the host source
 
-Installed releases live at `~/.pi/agent/install/releases/<version>/node_modules/@earendil-works/pi-coding-agent/dist`:
+Installed releases live at `~/.pi/agent/install/releases/<version>/node_modules/@earendil-works/pi-coding-agent/dist`; inside this checkout, the locked host packages also live under `node_modules/@earendil-works/`:
 
-- Declarations: `dist/index.d.ts` and `dist/**/*.d.ts`
-- Implementation: `dist/**/*.js`
+- Declarations: `pi-coding-agent/dist/index.d.ts` and `pi-coding-agent/dist/**/*.d.ts`
+- Implementation: `pi-coding-agent/dist/**/*.js`, plus `pi-agent-core/dist/**/*.js` for the agent/tool execution loop (`runToolCall`, `createErrorToolResult`)
+- Extension docs & examples: `node_modules/@earendil-works/pi-coding-agent/docs/extensions.md` and `node_modules/@earendil-works/pi-coding-agent/examples/`
 
 List matching files before reading them: `grep -rl <pattern> <dist>`. A `grep -rn <pattern> <dist> | head` returns whole bundle lines, because `dist/bundle/chunks/*.js` hold hundreds of kilobytes on one line. Add `--exclude-dir=bundle --exclude-dir=bun` when you need the matching lines.
 
