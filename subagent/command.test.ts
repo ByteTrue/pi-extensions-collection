@@ -27,6 +27,10 @@ describe("/subagent and /subagent-config commands", () => {
     assert.ok(messages[0]!.includes("Current roles:"));
     assert.ok(messages[0]!.includes("- explore ("));
     assert.ok(messages[0]!.includes("- general ("));
+    // Idle invocation: the agent shows an overview and waits instead of calling tools.
+    assert.ok(messages[0]!.includes("do not call any tool"));
+    assert.ok(messages[0]!.includes("Change only the fields the user named"));
+    assert.ok(!messages[0]!.includes("User request:"));
 
     await runSubagentConfigCommand(pi as never, "change explore model to haiku");
     assert.equal(messages.length, 2);

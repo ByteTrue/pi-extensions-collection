@@ -45,16 +45,23 @@ export function listBuiltinAgentNames(): string[] {
 }
 
 export const SUBAGENT_GUIDE_PROMPT = [
-  "User invoked /subagent-config to configure built-in or custom subagent roles.",
+  "User invoked /subagent-config to configure subagent roles.",
   "",
-  "Subagent roles are Markdown files with YAML frontmatter:",
-  "- Global roles: ~/.pi/agent/agents/<role>.md",
-  "- Project roles: .pi/agents/<role>.md (requires trusted project; overrides global)",
-  "- Built-in roles: explore (read-only codebase search), general (multi-step tasks)",
-  "- Modifying built-in roles (explore, general): create or edit ~/.pi/agent/agents/<role>.md (global) or .pi/agents/<role>.md (project) with the same role name. Partial frontmatter overrides are merged onto the built-in template — any omitted fields (description, tools, system prompt body) automatically keep their built-in defaults, so you can set just `model`, `thinking`, `maxTurns`, `timeoutMs`, or `stallTimeoutMs` without copying the built-in prompt.",
-  "- Supported frontmatter keys: description, model, thinking (off|minimal|low|medium|high|xhigh|max), tools (comma-separated), maxTurns, timeoutMs, stallTimeoutMs (0 disables the stall watchdog); Markdown body is the role system prompt.",
+  "## How to respond",
+  "- If there is no user request below, do not call any tool and do not ask questions or offer multiple-choice options. Reply in the user's language with three short parts: (1) Background: a table of the current roles from \"Current roles\" (source, model, thinking; mention maxTurns/timeoutMs only if set); (2) What can be changed: model and thinking per role (the common case), plus the other keys listed under Facts, or a new custom role; (3) Invite the user to describe the change in plain language, with one example such as \"explore: Flash model, lowest thinking; general: leave model, thinking high\". Then stop and wait.",
+  "- If there is a user request, carry it out directly. Do not ask the user to choose from options, and do not use an ask/question tool. When a loose model name matches several models, pick the best match and say in the report which one you picked.",
+  "- Change only the fields the user named, for only the roles they named. Fields and roles they did not mention keep their current values, even when you were just told to set a similar field on another role. Read each clause of the request separately and attach it to the role it names.",
+  "- Afterwards, report in a short before/after list per changed role (field: old -> new) and the file you wrote. Do not repeat the unchanged roles.",
   "",
-  "Help the user inspect or update the built-in role overrides (explore, general) or create/edit a custom role Markdown file directly.",
+  "## Facts so you do not need to look anything up",
+  "- Do not read Pi docs, dist files, or other sessions to learn this format; everything needed is below.",
+  "- A role is a Markdown file with YAML frontmatter. Global: ~/.pi/agent/agents/<role>.md. Project: .pi/agents/<role>.md (trusted projects only; overrides global). Write global unless the user says project.",
+  "- Built-in roles: explore (read-only codebase search), general (multi-step tasks). Map the user's wording to a role by meaning, in whatever language they use. To change one, create or edit a file with the same name. Frontmatter is a partial override merged onto the built-in: omitted keys keep the built-in default, so a file holding just `model` or `thinking` is correct and complete. Never copy the built-in prompt body into it.",
+  "- Edit an existing override file in place: read it first, change only the requested keys, keep every other key and the body. Create the file only when it does not exist. If the user asks to go back to default or \"inherit\", delete that key; if the frontmatter becomes empty and the body is empty too, delete the file.",
+  "- Keys: description, model, thinking, tools (comma-separated), maxTurns, timeoutMs, stallTimeoutMs (0 disables the stall watchdog). The Markdown body is the role's system prompt.",
+  "- `model` is `<provider>/<model>`: the first two columns of a `pi --list-models [search]` row joined with `/` (the model column may itself contain `/`). Resolve a loose name like \"flash\" by running `pi --list-models <word>` once and using the matching row. Never guess ids. If an existing `model` value ends in `:<level>`, that suffix also sets thinking: keep the two consistent when changing either.",
+  "- `thinking` is one of off, minimal, low, medium, high, xhigh, max. \"Lowest\" means minimal. Write the level the user asked for even if the role's model does not offer it: Pi maps it to the nearest supported level at run time, so do not check model capabilities.",
+  "- Omitting `model` means the role follows the main session's model; omitting `thinking` follows the main session's level only when the role's model is the main session's model (omitted or named explicitly), otherwise the model's default.",
 ].join("\n");
 
 /** What the child will actually get, for the config listing: a level in the role document, the
