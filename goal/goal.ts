@@ -33,7 +33,7 @@ import type {
   ExtensionContext,
 } from "@earendil-works/pi-coding-agent";
 import type { TSchema } from "typebox";
-import { runningBackgroundWork } from "../shared/completion-delivery.js";
+import { runningBackgroundWork } from "../shared/background-work.js";
 
 /** Custom-entry tag holding the goal state; also the custom-message tag of continuations. */
 export const GOAL_ENTRY = "goal";
