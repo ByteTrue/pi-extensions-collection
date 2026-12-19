@@ -1,11 +1,16 @@
 import { afterAll, beforeAll, vi } from "vitest";
-import type { ExtensionAPI, getShellConfig, MessageRenderer } from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI, ExtensionCommandContext, getShellConfig, MessageRenderer } from "@earendil-works/pi-coding-agent";
 
 export type ExtensionEventHandler = (event: unknown, ctx: unknown) => Promise<unknown>;
 
 export interface SentExtensionMessage {
   message: { customType?: string; content?: string; details?: unknown };
   options?: { deliverAs?: string; triggerTurn?: boolean };
+}
+
+export interface RegisteredCommandOptions {
+  description?: string;
+  handler: (args: string, ctx: ExtensionCommandContext) => Promise<void> | void;
 }
 
 /**
@@ -33,21 +38,21 @@ export function stubIsolatedAgentDir(prefix: string): void {
 export function createExtensionHarness(register: (pi: ExtensionAPI) => void) {
   const toolNames: string[] = [];
   const commandNames: string[] = [];
-  const commands: { name: string; options: unknown }[] = [];
+  const commands: { name: string; options: RegisteredCommandOptions }[] = [];
   const events: string[] = [];
   const rendererTypes: string[] = [];
   const renderers = new Map<string, MessageRenderer>();
-  const tools: { name: string; promptGuidelines?: string[] }[] = [];
+  const tools: RegisteredTool[] = [];
   const sent: SentExtensionMessage[] = [];
   let sendFailures = 0;
   const handlers: Record<string, ExtensionEventHandler> = {};
   const eventHandlers = new Map<string, ExtensionEventHandler[]>();
   const pi = {
-    registerTool(tool: { name: string; promptGuidelines?: string[] }) {
+    registerTool(tool: RegisteredTool) {
       toolNames.push(tool.name);
       tools.push(tool);
     },
-    registerCommand(name: string, options: unknown) {
+    registerCommand(name: string, options: RegisteredCommandOptions) {
       commandNames.push(name);
       commands.push({ name, options });
     },
@@ -83,6 +88,16 @@ export function createExtensionHarness(register: (pi: ExtensionAPI) => void) {
     handlers,
     eventHandlers,
     tools,
+    tool(name: string): RegisteredTool {
+      const found = tools.find((item) => item.name === name);
+      if (!found) throw new Error(`tool not registered: ${name}`);
+      return found;
+    },
+    command(name: string): RegisteredCommandOptions {
+      const found = commands.find((item) => item.name === name);
+      if (!found) throw new Error(`command not registered: ${name}`);
+      return found.options;
+    },
     failNextSend: () => { sendFailures++; },
   };
 }
@@ -94,6 +109,7 @@ export const extensionCtxFor = (sessionId: string, setStatus = vi.fn()) => ({
 
 export interface RegisteredTool {
   name: string;
+  promptGuidelines?: string[];
   parameters: { properties?: Record<string, unknown>; required?: string[] };
   execute: (
     toolCallId: string,
@@ -102,20 +118,6 @@ export interface RegisteredTool {
     onUpdate: () => void,
     ctx: unknown,
   ) => Promise<{ content: Array<{ type: string; text: string }>; details?: unknown }>;
-}
-
-/** Registers one tool through a minimal ExtensionAPI double and returns it. */
-export function registerOne(register: (pi: ExtensionAPI) => void): RegisteredTool {
-  const tools: RegisteredTool[] = [];
-  const pi = {
-    registerTool(tool: RegisteredTool) {
-      tools.push(tool);
-    },
-  } as unknown as ExtensionAPI;
-  register(pi);
-  const tool = tools[0];
-  if (!tool) throw new Error("no tool was registered");
-  return tool;
 }
 
 /**
