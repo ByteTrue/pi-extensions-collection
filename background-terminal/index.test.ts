@@ -11,7 +11,7 @@ import {
 
 vi.mock("node:os", async (importOriginal) => (await import("./test-helpers.js")).isolatedTmpdir(importOriginal));
 
-import registerBackgroundTerminal, { MANAGER_TASKS_KEY, manager } from "./background-terminal.js";
+import registerBackgroundTerminal, { MANAGER_TASKS_KEY, manager, runningBackgroundWork } from "./background-terminal.js";
 
 stubIsolatedAgentDir("background-index-");
 afterAll(removeIsolatedTmpdir);
@@ -162,6 +162,24 @@ describe("background-terminal extension", () => {
     expect(failed).toContain("bg_test failed — npm test");
     const expanded = renderer(message, { ...options, expanded: true }, theme)!.render(120).join("\n");
     expect(expanded).toContain("SECOND_LINE");
+  });
+
+  it("publishes running shells from the default extension runtime to the shared global background-work registry", async () => {
+    const { handlers } = harness();
+    const sessionId = "global-work-registry-session";
+    const ctx = ctxFor(sessionId);
+    await handlers.session_start?.({}, ctx);
+    let release!: (result: { exitCode: number }) => void;
+    const task = manager.start("fixture-work", process.cwd(), sessionId, {
+      operations: { exec: () => new Promise((resolve) => { release = resolve; }) },
+    });
+    try {
+      expect(runningBackgroundWork(sessionId)).toEqual([{ kind: "shell", id: task.id, label: "fixture-work" }]);
+    } finally {
+      release({ exitCode: 0 });
+      await handlers.session_shutdown?.({ type: "session_shutdown", reason: "quit" }, ctx);
+    }
+    expect(runningBackgroundWork(sessionId)).toEqual([]);
   });
 });
 
