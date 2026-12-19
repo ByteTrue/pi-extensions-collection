@@ -1,9 +1,9 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { once } from "node:events";
-import { createWriteStream, mkdirSync, readdirSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
+import { createWriteStream, mkdirSync, writeFileSync } from "node:fs";
 import { access, rm } from "node:fs/promises";
-import { constants as osConstants, tmpdir } from "node:os";
+import { constants as osConstants } from "node:os";
 import { basename, delimiter, join, resolve } from "node:path";
 import { StringDecoder } from "node:string_decoder";
 import type { Readable } from "node:stream";
@@ -25,15 +25,23 @@ import { Box, Text } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
 import {
   registerBackgroundWork as registerBackgroundWorkProvider,
-  registerCompletionSource,
   runningBackgroundWork,
   type BackgroundWorkItem,
-  type Completion,
+} from "../shared/background-work.js";
+import {
+  attachCompletionDelivery,
+  type CompletionFormatAdapter,
+  type CompletionLifecycleEventTarget,
 } from "../shared/completion-delivery.js";
-import { isProcessAlive, killProcessTree, approximateProcessStartMs, createProcessStartMatcher } from "../shared/process-tree.js";
-import { updateBackgroundJournalIdentity } from "../shared/background-journals.js";
+import {
+  backgroundTaskDir,
+  createKillRetryScheduler,
+  describeOutputLog,
+  processSupervisor,
+  registerProcessExitRegistry,
+} from "../shared/process-supervision.js";
 
-export { registerBackgroundWorkProvider, runningBackgroundWork, type BackgroundWorkItem };
+export { runningBackgroundWork, type BackgroundWorkItem };
 
 // ---------------------------------------------------------------------------
 // background shell execution
@@ -54,16 +62,11 @@ const MAX_TIMEOUT_SECONDS = 2_147_483;
 const POST_EXIT_PIPE_GRACE_MS = 100;
 const EXECUTIONS_KEY = Symbol.for("@bytetrue/pi-background-terminal.executions.v1");
 const EXIT_HOOK_KEY = Symbol.for("@bytetrue/pi-background-terminal.exit-hook.v1");
-const globalExecutionState = globalThis as unknown as Record<symbol, unknown>;
-const activeExecutions = (globalExecutionState[EXECUTIONS_KEY] as Map<number, () => void> | undefined) ??
-  ((globalExecutionState[EXECUTIONS_KEY] = new Map<number, () => void>()) as Map<number, () => void>);
-
-if (!globalExecutionState[EXIT_HOOK_KEY]) {
-  globalExecutionState[EXIT_HOOK_KEY] = true;
-  process.on("exit", () => {
-    for (const killTree of activeExecutions.values()) killTree();
-  });
-}
+const activeExecutions = registerProcessExitRegistry<() => void>(
+  EXECUTIONS_KEY,
+  EXIT_HOOK_KEY,
+  (killTree) => killTree(),
+);
 
 function readAvailable(pipe: Readable | null): Buffer | null {
   if (!pipe) return null;
@@ -129,17 +132,14 @@ export function createBackgroundBashOperations(
         const unregisterExecution = () => {
           if (pid && activeExecutions.get(pid) === stopTree) activeExecutions.delete(pid);
         };
+        const killRetry = createKillRetryScheduler(() => {
+          stopTree();
+        });
         const stopTree = () => {
           if (!pid || exited) return;
           const retry = () => {
-            if (exited || settled || killRetryTimer) return;
-            const delay = Math.min(5000, 200 * 2 ** Math.min(killAttempts, 4));
-            killRetryTimer = setTimeout(() => {
-              killRetryTimer = undefined;
-              killAttempts += 1;
-              stopTree();
-            }, delay);
-            killRetryTimer.unref?.();
+            if (exited || settled) return;
+            killRetry.schedule();
           };
           try {
             void Promise.resolve(killProcessTree(pid)).then(
@@ -166,8 +166,6 @@ export function createBackgroundBashOperations(
         let termination: "aborted" | "timeout" | undefined;
         let timeoutHandle: ReturnType<typeof setTimeout> | undefined;
         let pipeGraceHandle: ReturnType<typeof setTimeout> | undefined;
-        let killRetryTimer: ReturnType<typeof setTimeout> | undefined;
-        let killAttempts = 0;
 
         const armPipeGrace = () => {
           if (!exited || settled || writing || pipes.every((pipe) => pipe.readableEnded || pipe.destroyed)) return;
@@ -181,8 +179,7 @@ export function createBackgroundBashOperations(
         const cleanup = () => {
           clearTimeout(timeoutHandle);
           clearTimeout(pipeGraceHandle);
-          clearTimeout(killRetryTimer);
-          killRetryTimer = undefined;
+          killRetry.cancel();
           unregisterExecution();
           signal?.removeEventListener("abort", onAbort);
           child.removeListener("error", onChildError);
@@ -239,8 +236,7 @@ export function createBackgroundBashOperations(
         };
         const onExit = (exitCodeValue: number | null, signalValue: NodeJS.Signals | null) => {
           exited = true;
-          clearTimeout(killRetryTimer);
-          killRetryTimer = undefined;
+          killRetry.cancel();
           code = exitCodeValue;
           exitSignal = signalValue;
           unregisterExecution();
@@ -395,15 +391,13 @@ interface StartOptions {
 /** Recent-output preview held in memory for background_status; the full output lives in the file. */
 const TAIL_PREVIEW_CHARS = 4000;
 const SETTLED_HISTORY_LIMIT = 100;
-const COMPLETION_BATCH_CAP_CHARS = 50_000;
 /** Output-file cap: beyond this the file stops growing and a truncation marker is appended. */
 export const OUTPUT_FILE_CAP_BYTES = 50 * 1024 * 1024;
 
-const OUTPUT_DIR = join(tmpdir(), "background-terminal");
-const TASK_ID_PATTERN = /^bg_[a-f0-9]{16}$/;
-
-function ensureOutputDir(): void {
-  mkdirSync(OUTPUT_DIR, { recursive: true, mode: 0o700 });
+function ensureOutputDir(): string {
+  const dir = backgroundTaskDir();
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  return dir;
 }
 
 const TASK_SETTLE_WAIT_MS = 5_000;
@@ -420,9 +414,6 @@ async function waitForTask(done: Promise<void>): Promise<boolean> {
   }
 }
 
-const ORPHAN_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000;
-const ORPHAN_STARTUP_GRACE_MS = 10_000;
-
 async function removeOutput(path: string): Promise<void> {
   try {
     await rm(path, { force: true });
@@ -430,60 +421,14 @@ async function removeOutput(path: string): Promise<void> {
 }
 
 export function sweepOrphanLogs(): void {
-  ensureOutputDir();
-  let entries: string[];
-  try {
-    entries = readdirSync(OUTPUT_DIR);
-  } catch {
-    return;
-  }
-  const live = new Set(manager.listAll(true).map((task) => task.outputPath));
-  const journaled = new Set<string>();
-  for (const entry of entries) {
-    if (!entry.startsWith("bg_") || !entry.endsWith(".journal.json")) continue;
-    const taskId = entry.slice(0, -".journal.json".length);
-    // A journal that cannot be read is not a live owner and will never be reaped: treating it as
-    // one would shield its log from this sweep for good.
-    try {
-      const record = JSON.parse(readFileSync(join(OUTPUT_DIR, entry), "utf8")) as { taskId?: string };
-      if (record.taskId === taskId) journaled.add(taskId);
-      else rmSync(join(OUTPUT_DIR, entry), { force: true });
-    } catch {
-      rmSync(join(OUTPUT_DIR, entry), { force: true });
-    }
-  }
-  const cutoff = Date.now() - ORPHAN_MAX_AGE_MS;
-  for (const entry of entries) {
-    if (!entry.startsWith("bg_") || !entry.endsWith(".log")) continue;
-    const path = join(OUTPUT_DIR, entry);
-    const taskId = entry.slice(0, -".log".length);
-    if (live.has(path) || journaled.has(taskId)) continue;
-    try {
-      if (statSync(path).mtimeMs < cutoff) rmSync(path, { force: true });
-    } catch {}
-  }
+  processSupervisor.sweepBackgroundLogs({
+    liveOutputPaths: manager.listAll(true).map((task) => task.outputPath),
+  });
 }
 
 /** What a reaped task's log holds, read once and bounded by the same cap the writer applies. */
 export function describeOutput(outputPath: string): { lineCount: number; tail: string; missing: boolean } {
-  let text: string;
-  try {
-    text = readFileSync(outputPath, "utf8");
-  } catch {
-    return { lineCount: 0, tail: "", missing: true };
-  }
-  const lines = text.split("\n");
-  if (lines.at(-1) === "") lines.pop();
-  return { lineCount: lines.length, tail: lines.slice(-NOTIFICATION_TAIL_LINES).join("\n"), missing: false };
-}
-
-function touchLog(outputPath: string): void {
-  try {
-    const now = new Date();
-    utimesSync(outputPath, now, now);
-  } catch {
-    // The log is already gone; the notice says so.
-  }
+  return describeOutputLog(outputPath, NOTIFICATION_TAIL_LINES);
 }
 
 function shellQuote(value: string): string {
@@ -499,134 +444,25 @@ function wrapCommand(command: string, pidPath: string): string {
   ].join("\n");
 }
 
-function cleanupTaskMeta(task: { pidPath: string; journalPath: string }): void {
-  for (const path of [task.journalPath, task.pidPath]) {
-    try {
-      rmSync(path, { force: true });
-    } catch {}
-  }
-}
-
-interface JournalRecord {
-  taskId: string;
-  ownerPid: number;
-  command: string;
-  outputPath: string;
-  pidPath: string;
-  journalPath: string;
-  startedAt: number;
-  /** Session that owns the task. Absent in journals written before this field existed. */
-  parentSessionId?: string;
-  cwd?: string;
-  ownerStartMs?: number;
-  childStartMs?: number;
-}
-
-function cleanupOrphan(record: Pick<JournalRecord, "journalPath" | "pidPath">): void {
-  // The output log stays: it is the only record of what the command printed, and the notice
-  // that reports the kill points at it. `sweepOrphanLogs` collects it on its 7-day rule.
-  rmSync(record.journalPath, { force: true });
-  rmSync(record.pidPath, { force: true });
-}
-
-let reaping: Promise<void> | undefined;
-
 export function reapOrphans(onOrphan?: (task: BackgroundTask) => boolean): Promise<void> {
-  if (reaping) return reaping;
-  ensureOutputDir();
-  reaping = reapOrphanPass(onOrphan).finally(() => { reaping = undefined; });
-  return reaping;
-}
-
-async function reapOrphanPass(onOrphan?: (task: BackgroundTask) => boolean): Promise<void> {
-  let names: string[];
-  try {
-    names = readdirSync(OUTPUT_DIR);
-  } catch {
-    return;
-  }
-  const matchesStart = createProcessStartMatcher();
-  for (const name of names) {
-    if (!name.startsWith("bg_") || !name.endsWith(".journal.json")) continue;
-    const journalPath = join(OUTPUT_DIR, name);
-    try {
-      const parsed = JSON.parse(readFileSync(journalPath, "utf8")) as Partial<JournalRecord>;
-      const id = name.slice(0, -".journal.json".length);
-      if (!TASK_ID_PATTERN.test(id) || parsed.taskId !== id) continue;
-      if (!Number.isInteger(parsed.ownerPid) || (parsed.ownerPid ?? 0) <= 0) continue;
-      const ownerStartMs = typeof parsed.ownerStartMs === "number" && Number.isFinite(parsed.ownerStartMs) ? parsed.ownerStartMs : undefined;
-      if (isProcessAlive(parsed.ownerPid!)) {
-        if (ownerStartMs === undefined) continue;
-        const sameOwner = await matchesStart(parsed.ownerPid!, ownerStartMs);
-        // true = still the original owner; undefined = identity probe failed (conservative skip).
-        if (sameOwner !== false) continue;
-      }
-      const childStartMs = typeof parsed.childStartMs === "number" && Number.isFinite(parsed.childStartMs) ? parsed.childStartMs : undefined;
-
-      const record: JournalRecord = {
-        taskId: id,
-        ownerPid: parsed.ownerPid!,
-        command: typeof parsed.command === "string" ? parsed.command : "",
-        outputPath: join(OUTPUT_DIR, `${id}.log`),
-        pidPath: join(OUTPUT_DIR, `${id}.pid`),
-        journalPath,
-        startedAt: typeof parsed.startedAt === "number" && Number.isFinite(parsed.startedAt) ? parsed.startedAt : 0,
-        parentSessionId: typeof parsed.parentSessionId === "string" ? parsed.parentSessionId : undefined,
-        cwd: typeof parsed.cwd === "string" ? parsed.cwd : undefined,
-        ownerStartMs,
-        childStartMs,
-      };
-
-      let pid = 0;
-      try {
-        pid = Number(readFileSync(record.pidPath, "utf8").trim());
-      } catch (error) {
-        if ((error as NodeJS.ErrnoException).code !== "ENOENT") continue;
-      }
-      const hasPid = Number.isInteger(pid) && pid > 0;
-      if (!hasPid && record.startedAt > 0 && Date.now() - record.startedAt < ORPHAN_STARTUP_GRACE_MS) continue;
-      let childAlive = hasPid && isProcessAlive(pid);
-      if (childAlive && childStartMs !== undefined) {
-        const sameChild = await matchesStart(pid, childStartMs);
-        // false means the pid number was reused by an unrelated process: the original task
-        // process is gone, so clean up without killing the unrelated process. undefined means the
-        // platform could not report identity: fall back to liveness so the orphan is not lost.
-        if (sameChild === false) childAlive = false;
-      }
-      if (!hasPid || !childAlive || await killProcessTree(pid)) {
-        // The tool's contract says the exit arrives as a message. A task whose owner died never
-        // gets to report, so the reaper reports for it to the session that started it.
-        let reported = true;
-        if (onOrphan && record.parentSessionId) {
-          const output = describeOutput(record.outputPath);
-          try {
-            reported = onOrphan({
-            id: record.taskId,
-            command: record.command,
-            cwd: record.cwd ?? "",
-            parentSessionId: record.parentSessionId,
+  return processSupervisor.reapBackground({
+    onOrphan: onOrphan
+      ? (orphan) =>
+          onOrphan({
+            id: orphan.id,
+            command: orphan.command,
+            cwd: orphan.cwd,
+            parentSessionId: orphan.parentSessionId,
             status: "killed",
             exitCode: null,
-            createdAt: new Date(record.startedAt || Date.now()),
-            outputPath: record.outputPath,
-            lineCount: output.lineCount,
-            tail: output.tail,
-            error: output.missing
-              ? "the session that started it exited before the command finished; its output log is gone"
-              : "the session that started it exited before the command finished",
-            });
-            // The notice points at this log. Keep it from being swept as an old orphan before
-            // the user reads it.
-            if (reported) touchLog(record.outputPath);
-          } catch {
-            reported = false;
-          }
-        }
-        // A journal dropped without a durable notice cannot be reported later, so keep it.
-        if (reported) cleanupOrphan(record);
-      }
-    } catch {}
-  }
+            createdAt: new Date(orphan.startedAt || Date.now()),
+            outputPath: orphan.outputPath,
+            lineCount: orphan.lineCount,
+            tail: orphan.tail,
+            error: orphan.error,
+          })
+      : undefined,
+  });
 }
 
 interface ManagerCallbacks {
@@ -660,11 +496,11 @@ export class BackgroundManager {
   }
 
   private spawn(command: string, cwd: string, parentSessionId: string, options?: StartOptions): InternalTask {
-    ensureOutputDir();
+    const outputDir = ensureOutputDir();
     const id = `bg_${randomBytes(8).toString("hex")}`;
-    const outputPath = join(OUTPUT_DIR, `${id}.log`);
-    const pidPath = join(OUTPUT_DIR, `${id}.pid`);
-    const journalPath = join(OUTPUT_DIR, `${id}.journal.json`);
+    const outputPath = join(outputDir, `${id}.log`);
+    const pidPath = join(outputDir, `${id}.pid`);
+    const journalPath = join(outputDir, `${id}.journal.json`);
     writeFileSync(outputPath, "", { flag: "wx", mode: 0o600 });
     const fileStream = createWriteStream(outputPath, { flags: "a" });
     const controller = new AbortController();
@@ -705,29 +541,22 @@ export class BackgroundManager {
     let fileCapped = false;
 
     const recordSpawnedPid = (_pid: number) => {
-      updateBackgroundJournalIdentity(journalPath, { childStartMs: Date.now() });
+      processSupervisor.updateBackgroundJournalIdentity(journalPath, { childStartMs: Date.now() });
     };
-    const ops = options?.operations ?? createBackgroundBashOperations(killProcessTree, options?.shellPath, recordSpawnedPid);
+    const ops = options?.operations ?? createBackgroundBashOperations((pid) => processSupervisor.killTree(pid), options?.shellPath, recordSpawnedPid);
     const outputClosed = finished(fileStream, { cleanup: true }).catch(() => {});
     // The journal lets the next extension load kill a task whose owner Pi was
     // SIGKILLed or crashed (session_shutdown cannot run on those paths).
     const execution = (async () => {
       controller.signal.throwIfAborted();
-      writeFileSync(
-        journalPath,
-        JSON.stringify({
-          taskId: id,
-          ownerPid: process.pid,
-          command,
-          outputPath,
-          pidPath,
-          startedAt: Date.now(),
-          ownerStartMs: approximateProcessStartMs(),
-          parentSessionId,
-          cwd,
-        }),
-        { flag: "wx", mode: 0o600 },
-      );
+      processSupervisor.writeBackgroundJournal({
+        taskId: id,
+        command,
+        outputPath,
+        pidPath,
+        parentSessionId,
+        cwd,
+      });
       const wrapped = wrapCommand(options?.commandPrefix ? options.commandPrefix + "\n" + command : command, pidPath);
       return ops.exec(wrapped, cwd, {
         signal: controller.signal,
@@ -776,11 +605,11 @@ export class BackgroundManager {
       .then(() => {
         if (task.error) task.status = "failed";
         task.settledAt = Date.now();
-        cleanupTaskMeta(task);
+        processSupervisor.removeBackgroundTaskMeta(task);
         this.emitChange();
         this.maybeNotify(task);
         if (task.pendingCleanup) {
-          cleanupTaskMeta(task);
+          processSupervisor.removeBackgroundTaskMeta(task);
           void removeOutput(task.outputPath);
           task.retired = true;
           this.tasks.delete(task.id);
@@ -881,12 +710,12 @@ export class BackgroundManager {
           // to report or retry.
           if (task.status === "running") task.pendingCleanup = true;
           else {
-            cleanupTaskMeta(task);
+            processSupervisor.removeBackgroundTaskMeta(task);
             this.tasks.delete(task.id);
           }
           return;
         }
-        cleanupTaskMeta(task);
+        processSupervisor.removeBackgroundTaskMeta(task);
         if (!preservePending || !task.notificationPending) {
           await removeOutput(task.outputPath);
         }
@@ -1294,72 +1123,75 @@ export default function registerBackgroundTerminal(pi: ExtensionAPI): void {
     box.addChild(new Text(text, 0, 0));
     return box;
   });
-  let currentSessionId: string | null = null;
   let updateStatus: (() => void) | undefined;
-  let agentBusy = false;
-  const pendingKey = Symbol.for("@bytetrue/pi-background-terminal.pending-exits.v2");
-  const pendingStore = globalThis as unknown as Record<symbol, BackgroundTask[] | undefined>;
-  const pendingExits = (pendingStore[pendingKey] ??= []);
-  const enqueueExit = (task: BackgroundTask) => {
-    const index = pendingExits.findIndex((pending) => pending.id === task.id && pending.parentSessionId === task.parentSessionId);
-    if (index >= 0) pendingExits[index] = task;
-    else pendingExits.push(task);
-    try {
-      const completion = completionEntries([task])[0]!;
-      completion.message.details = summaryDetails(task);
-      delivery.persist(task.parentSessionId, completion);
-      return true;
-    } catch (error) {
-      console.warn(`Could not persist background completion ${task.id}: ${error}`);
-      return false;
-    }
+  const bindStatusUpdater = (ctx: ExtensionContext, sessionId: string) => {
+    updateStatus = () => {
+      if (ctx.mode === "rpc") {
+        const tasks = manager.list(sessionId).map(({ id, command, status, createdAt }) => ({
+          id,
+          command,
+          status,
+          createdAt,
+        }));
+        ctx.ui.setStatus("background-terminal", JSON.stringify(tasks));
+        return;
+      }
+      const running = manager.list(sessionId).filter((task) => task.status === "running").length;
+      ctx.ui.setStatus("background-terminal", running === 0 ? undefined : `bg:${running}`);
+    };
+    updateStatus();
   };
 
-  const completionEntries = (batch: BackgroundTask[]): Completion[] => {
-    if (batch.length === 0) return [];
-    return formatCompletionBatches(batch).map((completion) => {
-      const tasks = completion.tasks;
-      return {
-        ids: tasks.map((task) => task.id),
-        message: {
-          customType: "background-exit",
-          content: completion.content,
-          display: true,
-          details: completion.summarized
-            ? tasks.length === 1 ? summaryDetails(tasks[0]!) : tasks.map(summaryDetails)
-            : tasks.length === 1 ? tasks[0] : tasks,
-        },
-        delivered: () => {
-          for (const task of tasks) {
-            manager.notificationDelivered(task.id);
-            const index = pendingExits.findIndex((pending) => pending.id === task.id && pending.parentSessionId === task.parentSessionId);
-            if (index >= 0) pendingExits.splice(index, 1);
-          }
-        },
-      };
-    });
-  };
-  const delivery = registerCompletionSource("background-terminal", {
+  let lastPage: string | undefined;
+  let remindTask: string | undefined;
+
+  const completions = attachCompletionDelivery<BackgroundTask>({
+    id: "background-terminal",
     storageDir: join(getAgentDir(), "completion-notices"),
-    sessionId: () => currentSessionId,
-    send: (message, options) => pi.sendMessage(message, options),
-    pending: (sessionId) => completionEntries(pendingExits.filter((task) => task.parentSessionId === sessionId)),
+    pendingKey: Symbol.for("@bytetrue/pi-background-terminal.pending-exits.v2"),
+    format: backgroundCompletionFormat,
+    // ExtensionAPI.on overloads omit the legacy "session_switch" event name that tests/hosts still emit.
+    pi: pi as unknown as CompletionLifecycleEventTarget,
+    onDelivered: (task) => manager.notificationDelivered(task.id),
+    pendingOnSessionStart: (sessionId) => manager.pendingNotifications(sessionId),
+    onPersistError: (task, error) => console.warn(`Could not persist background completion ${task.id}: ${error}`),
+    onFlushError: (error) => console.warn("Could not deliver background completions:", error),
+    hooks: {
+      onAgentStart: () => {
+        lastPage = undefined;
+        remindTask = undefined;
+      },
+      onSessionStart: async (_event, ctx) => {
+        // Recover crashed owners before new work, without blocking timers or the UI. A recovered
+        // orphan is reported to the session that started it; without that the parent never learns
+        // its command died. Run on every session start, not just the first: a previous pass may
+        // have skipped a journal whose owner was still alive (for example a Subagent child that
+        // was killed later in the same startup), and a failed kill keeps its journal for a retry.
+        await reapOrphans((task) => completions.enqueue(task));
+        sweepOrphanLogs();
+        bindStatusUpdater(ctx, ctx.sessionManager.getSessionId());
+      },
+      onSessionSwitch: (_event, ctx) => {
+        bindStatusUpdater(ctx, ctx.sessionManager.getSessionId());
+      },
+      onSessionShutdown: async (_event, ctx, info) => {
+        // "reload" re-fires session_shutdown/session_start on the SAME session (extensions and config
+        // hot-reload), it does not end the session. Background tasks must survive a /reload.
+        if (info?.isReload) {
+          updateStatus = undefined;
+          return;
+        }
+        const sessionId = ctx.sessionManager.getSessionId();
+        ctx.ui.setStatus("background-terminal", undefined);
+        updateStatus = undefined;
+        await manager.clearSession(sessionId, true);
+      },
+    },
   });
-  const flushPendingExits = (triggerTurn = true) => {
-    try {
-      delivery.flush(triggerTurn);
-    } catch (error) {
-      console.warn("Could not deliver background completions:", error);
-    }
-  };
 
   manager.init(
     (task) => {
-      enqueueExit(task);
-      if (!currentSessionId || task.parentSessionId !== currentSessionId) return;
-      // While the agent is busy the completion waits for a turn boundary; sending it now would
-      // land a steer in the middle of a run.
-      if (!agentBusy) delivery.schedule();
+      completions.enqueue(task);
     },
     () => updateStatus?.(),
   );
@@ -1369,8 +1201,6 @@ export default function registerBackgroundTerminal(pi: ExtensionAPI): void {
   registerBackgroundStatusTool(pi);
   registerBackgroundKillTool(pi);
 
-  let lastPage: string | undefined;
-  let remindTask: string | undefined;
   pi.on("tool_result", (event, ctx) => {
     if (event.toolName === "bash" && event.isError) {
       return appendBashTimeoutHint(event.content);
@@ -1396,73 +1226,6 @@ export default function registerBackgroundTerminal(pi: ExtensionAPI): void {
       role: "custom" as const, customType: "background-wait", display: false, timestamp: Date.now(),
       content: `Repeated log read for ${id}. Its exit will arrive automatically. Continue other work or end your turn.`,
     }] };
-  });
-
-  pi.on("agent_start", async () => {
-    lastPage = undefined;
-    remindTask = undefined;
-    delivery.cancel();
-    agentBusy = true;
-  });
-
-  // A goal loop keeps `agentBusy` true across continuations and only settles
-  // when the whole loop stops. Flush at each turn boundary so a finished
-  // command reaches the next continuation instead of waiting for the goal to end.
-  pi.on("turn_end", async () => {
-    flushPendingExits();
-  });
-
-  pi.on("agent_settled", async () => {
-    agentBusy = false;
-    flushPendingExits();
-  });
-
-  pi.on("session_start", async (_event, ctx) => {
-    // Recover crashed owners before new work, without blocking timers or the UI. A recovered
-    // orphan is reported to the session that started it; without that the parent never learns
-    // its command died. Run on every session start, not just the first: a previous pass may
-    // have skipped a journal whose owner was still alive (for example a Subagent child that
-    // was killed later in the same startup), and a failed kill keeps its journal for a retry.
-    await reapOrphans((task) => enqueueExit(task));
-    sweepOrphanLogs();
-    const sessionId = ctx.sessionManager.getSessionId();
-    agentBusy = false;
-    currentSessionId = sessionId;
-    for (const task of manager.pendingNotifications(sessionId)) enqueueExit(task);
-    updateStatus = () => {
-      if (ctx.mode === "rpc") {
-        const tasks = manager.list(sessionId).map(({ id, command, status, createdAt }) => ({
-          id,
-          command,
-          status,
-          createdAt,
-        }));
-        ctx.ui.setStatus("background-terminal", JSON.stringify(tasks));
-        return;
-      }
-      const running = manager.list(sessionId).filter((task) => task.status === "running").length;
-      ctx.ui.setStatus("background-terminal", running === 0 ? undefined : `bg:${running}`);
-    };
-    updateStatus();
-    if (!agentBusy) delivery.schedule();
-  });
-
-  pi.on("session_shutdown", async (event, ctx) => {
-    delivery.cancel();
-    // "reload" re-fires session_shutdown/session_start on the SAME session (extensions and config
-    // hot-reload), it does not end the session. Background tasks must survive a /reload.
-    if (event.reason === "reload") {
-      flushPendingExits();
-      currentSessionId = null;
-      updateStatus = undefined;
-      return;
-    }
-
-    const sessionId = ctx.sessionManager.getSessionId();
-    ctx.ui.setStatus("background-terminal", undefined);
-    updateStatus = undefined;
-    if (currentSessionId === sessionId) currentSessionId = null;
-    await manager.clearSession(sessionId, true);
   });
 }
 
@@ -1490,12 +1253,6 @@ function formatExitMessage(task: BackgroundTask): string {
   return `<shell id="${escapeAttribute(task.id)}" state="${state}" command="${escapeAttribute(task.command)}">\n${body.join("\n\n")}\n</shell>`;
 }
 
-interface CompletionMessage {
-  content: string;
-  tasks: BackgroundTask[];
-  summarized: boolean;
-}
-
 function summaryDetails(task: BackgroundTask): Record<string, unknown> {
   return {
     id: task.id,
@@ -1507,41 +1264,21 @@ function summaryDetails(task: BackgroundTask): Record<string, unknown> {
   };
 }
 
-function formatCompletionBatches(batch: BackgroundTask[]): CompletionMessage[] {
-  let full = batch.length === 1 ? "" : `${batch.length} background tasks finished:\n\n`;
-  for (let index = 0; index < batch.length; index++) {
-    const separator = batch.length > 1 && index > 0 ? "\n\n" : "";
-    const formatted = formatExitMessage(batch[index]!);
-    if (full.length + separator.length + formatted.length > COMPLETION_BATCH_CAP_CHARS) {
-      return summarizeCompletionBatches(batch);
-    }
-    full += separator + formatted;
-  }
-  return [{ content: full, tasks: batch, summarized: false }];
-}
-
-function summarizeCompletionBatches(batch: BackgroundTask[]): CompletionMessage[] {
-  const header = `${batch.length} background tasks finished; output summarized to bound this notice:`;
-  const messages: CompletionMessage[] = [];
-  let content = header;
-  let tasks: BackgroundTask[] = [];
-  for (const task of batch) {
+const backgroundCompletionFormat: CompletionFormatAdapter<BackgroundTask> = {
+  customType: "background-exit",
+  fullSeparator: "\n\n",
+  fullHeader: (batch) => `${batch.length} background tasks finished:\n\n`,
+  formatFull: formatExitMessage,
+  summaryHeader: (batch) => `${batch.length} background tasks finished; output summarized to bound this notice:`,
+  formatSummaryLine: (task, maxLineChars) => {
     const error = task.error ? `; Error: ${truncateLine(task.error, 200).text}` : "";
     const raw = `- ${task.id}: ${notificationState(task)}; Output: ${task.outputPath}${error}`;
-    const line = raw.length > COMPLETION_BATCH_CAP_CHARS - header.length - 100
-      ? truncateLine(raw, COMPLETION_BATCH_CAP_CHARS - header.length - 100).text
-      : raw;
-    if (tasks.length > 0 && content.length + line.length + 1 > COMPLETION_BATCH_CAP_CHARS) {
-      messages.push({ content, tasks, summarized: true });
-      content = header;
-      tasks = [];
-    }
-    content += `\n${line}`;
-    tasks.push(task);
-  }
-  if (tasks.length > 0) messages.push({ content, tasks, summarized: true });
-  return messages;
-}
+    const limit = Math.max(0, maxLineChars - 99);
+    return raw.length > limit ? truncateLine(raw, limit).text : raw;
+  },
+  details: (task) => task,
+  summaryDetails,
+};
 
 const NOTIFICATION_TAIL_LINES = 50;
 const CONTROL_PATTERN = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g;

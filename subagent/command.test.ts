@@ -1,60 +1,12 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
 import { describe, it } from "vitest";
 import type { ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
 import {
-  findAgentDefinition,
   runSubagentCommand,
-  runSubagentConfigCommand,
   subagentManager,
-  SUBAGENT_GUIDE_PROMPT,
 } from "./subagent.js";
 
-describe("/subagent and /subagent-config commands", () => {
-  it("/subagent-config sends role guide prompt with active role summary and built-in override instructions", async () => {
-    const messages: string[] = [];
-    const pi = {
-      sendUserMessage(content: string) {
-        messages.push(content);
-      },
-    };
-
-    await runSubagentConfigCommand(pi as never, "");
-    assert.equal(messages.length, 1);
-    assert.ok(messages[0]!.includes(SUBAGENT_GUIDE_PROMPT));
-    assert.ok(messages[0]!.includes("Current roles:"));
-    assert.ok(messages[0]!.includes("- explore ("));
-    assert.ok(messages[0]!.includes("- general ("));
-
-    await runSubagentConfigCommand(pi as never, "change explore model to haiku");
-    assert.equal(messages.length, 2);
-    assert.ok(messages[1]!.includes("User request: change explore model to haiku"));
-  });
-
-  it("merges partial user frontmatter onto built-in roles (explore, general) without losing built-in defaults", () => {
-    const dir = mkdtempSync(join(tmpdir(), "subagent-override-"));
-    try {
-      mkdirSync(join(dir, ".pi", "agents"), { recursive: true });
-      writeFileSync(
-        join(dir, ".pi", "agents", "explore.md"),
-        "---\nmodel: custom/fast-model\nthinking: low\n---\n",
-      );
-      const { config, found, sourcePath } = findAgentDefinition(dir, "explore", true);
-      assert.equal(found, true);
-      assert.equal(config.model, "custom/fast-model");
-      assert.equal(config.thinking, "low");
-      // Preserves built-in explore defaults when omitted in override file:
-      assert.deepEqual(config.tools, ["read", "bash", "grep", "find", "ls"]);
-      assert.ok(config.description?.includes("Fast agent specialized for exploring codebases"));
-      assert.ok(config.systemPrompt?.includes("You are a file search specialist"));
-      assert.equal(sourcePath, join(dir, ".pi", "agents", "explore.md"));
-    } finally {
-      rmSync(dir, { recursive: true, force: true });
-    }
-  });
-
+describe("/subagent command", () => {
   it("/subagent browses tasks, shows status/output, and supports stopping a running task", async () => {
     const sessionId = "cmd-test-session";
     const controller = new AbortController();

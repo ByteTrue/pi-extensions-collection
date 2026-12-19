@@ -4,104 +4,44 @@ import { chmodSync, readdirSync, readFileSync, realpathSync, mkdirSync, mkdtempS
 import { randomBytes } from "node:crypto";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { StringDecoder } from "node:string_decoder";
-import { homedir, tmpdir } from "node:os";
-import { fileURLToPath } from "node:url";
-import { getAgentDir, getPackageDir, type ExtensionAPI, type ExtensionCommandContext, type MessageRenderer } from "@earendil-works/pi-coding-agent";
+import { tmpdir } from "node:os";
+import { getPackageDir, type ExtensionAPI, type ExtensionCommandContext, type MessageRenderer } from "@earendil-works/pi-coding-agent";
 import { Box, Text } from "@earendil-works/pi-tui";
 import {
+  DEFAULT_STALL_TIMEOUT_MS,
+  ROSTER_SECTION,
+  buildAgentRosterText,
+  buildSubagentPrompt,
+  isCodemodeActive,
+  parseNonNegativeInt,
+  resolveAgentDir,
+  resolveAgentRole,
+  resolveRunConfig,
+  runSubagentConfigCommand,
+  splitModelThinking,
+  type PiRunConfig,
+} from "./roles.js";
+import {
   registerBackgroundWork,
-  registerCompletionSource,
   runningBackgroundWork,
-  type BackgroundWorkItem,
-  type Completion,
+} from "../shared/background-work.js";
+import {
+  attachCompletionDelivery,
+  DEFAULT_COMPLETION_BATCH_CAP_CHARS,
+  type CompletionFormatAdapter,
+  type ManagedCompletionController,
 } from "../shared/completion-delivery.js";
-import { EMPTY_KILL_RESULT, killBackgroundTasksOwnedBy, killBackgroundTasksOwnedBySync, type KillOwnedBackgroundResult } from "../shared/background-journals.js";
-import { killProcessTree, killProcessTreeSync, approximateProcessStartMs, createProcessStartMatcher } from "../shared/process-tree.js";
-
-export interface AgentConfig {
-  description?: string;
-  model?: string;
-  thinking?: string;
-  tools?: string[];
-  systemPrompt?: string;
-  maxTurns?: number;
-  timeoutMs?: number;
-  /** Stall watchdog window in ms; 0 disables it. Absent: DEFAULT_STALL_TIMEOUT_MS. */
-  stallTimeoutMs?: number;
-}
-
-export const BUILTIN_AGENTS_DIR = fileURLToPath(new URL("./agents", import.meta.url));
-
-export function listBuiltinAgentNames(): string[] {
-  try {
-    return readdirSync(BUILTIN_AGENTS_DIR, { withFileTypes: true })
-      .filter((entry) => entry.isFile() && entry.name.toLowerCase().endsWith(".md"))
-      .map((entry) => entry.name.slice(0, -3).trim().toLowerCase())
-      .filter(Boolean)
-      .sort();
-  } catch {
-    return [];
-  }
-}
-
-export const SUBAGENT_GUIDE_PROMPT = [
-  "User invoked /subagent-config to configure built-in or custom subagent roles.",
-  "",
-  "Subagent roles are Markdown files with YAML frontmatter:",
-  "- Global roles: ~/.pi/agent/agents/<role>.md",
-  "- Project roles: .pi/agents/<role>.md (requires trusted project; overrides global)",
-  "- Built-in roles: explore (read-only codebase search), general (multi-step tasks)",
-  "- Modifying built-in roles (explore, general): create or edit ~/.pi/agent/agents/<role>.md (global) or .pi/agents/<role>.md (project) with the same role name. Partial frontmatter overrides are merged onto the built-in template — any omitted fields (description, tools, system prompt body) automatically keep their built-in defaults, so you can set just `model`, `thinking`, `maxTurns`, `timeoutMs`, or `stallTimeoutMs` without copying the built-in prompt.",
-  "- Supported frontmatter keys: description, model, thinking (off|minimal|low|medium|high|xhigh|max), tools (comma-separated), maxTurns, timeoutMs, stallTimeoutMs (0 disables the stall watchdog); Markdown body is the role system prompt.",
-  "",
-  "Help the user inspect or update the built-in role overrides (explore, general) or create/edit a custom role Markdown file directly.",
-].join("\n");
-
-/** What the child will actually get, for the config listing: a level in the role document, the
- * parent's level when the child runs the parent's model, or that model's own default. */
-function agentThinkingLabel(config: { model?: string; thinking?: string }, parentModel?: string): string {
-  if (config.thinking) return config.thinking;
-  const level = /:(off|minimal|low|medium|high|xhigh|max)$/i;
-  const roleModel = config.model?.replace(level, "");
-  if (roleModel && roleModel !== parentModel?.replace(level, "")) return "child default";
-  return "inherit";
-}
-
-function describeActiveRolesForPrompt(cwd: string, projectTrusted: boolean, parentModel?: string): string {
-  const names = listDiscoveredAgentNames(cwd, projectTrusted);
-  if (names.length === 0) return "(none)";
-  const builtins = new Set(listBuiltinAgentNames());
-  return names
-    .map((name) => {
-      const { config, sourcePath } = findAgentDefinition(cwd, name, projectTrusted);
-      const parts = [
-        builtins.has(name) ? (sourcePath && !sourcePath.startsWith(BUILTIN_AGENTS_DIR) ? `built-in overridden by ${sourcePath}` : "built-in default") : (sourcePath ?? "custom"),
-        `model=${config.model ?? "inherit"}`,
-        `thinking=${agentThinkingLabel(config, parentModel)}`,
-        `tools=${config.tools ? config.tools.join(",") : "inherit"}`,
-        `maxTurns=${config.maxTurns ?? "none"}`,
-        `timeoutMs=${config.timeoutMs ? fmtDur(config.timeoutMs) : "none"}`,
-      ];
-      return `- ${name} (${parts.join(", ")})`;
-    })
-    .join("\n");
-}
-
-export async function runSubagentConfigCommand(
-  pi: Pick<ExtensionAPI, "sendUserMessage">,
-  args = "",
-  ctx?: Pick<PiExtensionContext, "cwd" | "isProjectTrusted" | "model">,
-): Promise<void> {
-  const cwd = ctx?.cwd ?? process.cwd();
-  const trusted = ctx?.isProjectTrusted?.() ?? true;
-  const parentModel = ctx?.model ? `${ctx.model.provider}/${ctx.model.id}` : undefined;
-  const activeSummary = `Current roles:\n${describeActiveRolesForPrompt(cwd, trusted, parentModel)}`;
-  const trimmed = args.trim();
-  const message = trimmed
-    ? `${SUBAGENT_GUIDE_PROMPT}\n\n${activeSummary}\n\nUser request: ${trimmed}`
-    : `${SUBAGENT_GUIDE_PROMPT}\n\n${activeSummary}`;
-  pi.sendUserMessage(message);
-}
+import {
+  createKillRetryScheduler,
+  createProcessSupervisor,
+  EMPTY_KILL_RESULT,
+  ensurePrivateDir,
+  ORPHAN_RUN_DIR_PATTERN,
+  processSupervisor,
+  registerProcessExitRegistry,
+  subagentOrphanDir,
+  type KillOwnedBackgroundResult,
+} from "../shared/process-supervision.js";
 
 const BACK = "Back";
 const VIEW_STATUS = "View status & output";
@@ -287,68 +227,6 @@ export interface SubagentTaskItem {
   isolation?: "off" | "worktree";
 }
 
-export interface PiRunConfig {
-  model?: string;
-  thinking?: string;
-  tools?: string[];
-  cwd?: string;
-  /** Session display name, derived from the call's description. */
-  name?: string;
-  sessionId?: string;
-  resumeSession?: string;
-  /** Verified transcript path; only the extension entry may supply it. */
-  resumeSessionFile?: string;
-  timeoutMs?: number;
-  maxTurns?: number;
-  /** Stall watchdog window in ms; 0 disables it. */
-  stallTimeoutMs?: number;
-  env?: Record<string, string>;
-}
-
-
-
-const MAX_AGENT_NAME_LENGTH = 128;
-
-export function isValidAgentName(value: string): boolean {
-  const name = value.trim();
-  return (
-    name.length > 0 &&
-    name.length <= MAX_AGENT_NAME_LENGTH &&
-    !/[\u0000-\u001F\u007F-\u009F\u2028\u2029\\/]/.test(name) &&
-    !name.includes("..")
-  );
-}
-
-export function parsePositiveInt(v: unknown): number | undefined {
-  return typeof v === "number" && Number.isInteger(v) && v > 0 ? v : undefined;
-}
-
-/** Like parsePositiveInt, but keeps 0 (it is meaningful for the stall watchdog: disabled). */
-export function parseNonNegativeInt(v: unknown): number | undefined {
-  return typeof v === "number" && Number.isInteger(v) && v >= 0 ? v : undefined;
-}
-
-export function listDiscoveredAgentNames(cwd: string, projectTrusted = false): string[] {
-  const seen = new Set<string>(listBuiltinAgentNames());
-  const agentDir = process.env.PI_CODING_AGENT_DIR?.trim() || getAgentDir();
-  const dirs = [
-    join(homedir(), ".pi", "agents"),
-    join(agentDir, "agents"),
-    ...(projectTrusted ? [join(cwd, ".pi", "agents")] : []),
-  ];
-  for (const dir of dirs) {
-    try {
-      for (const entry of readdirSync(dir, { withFileTypes: true })) {
-        if (!entry.isFile() && !entry.isSymbolicLink()) continue;
-        if (!entry.name.toLowerCase().endsWith(".md")) continue;
-        const name = entry.name.slice(0, -3).trim().toLowerCase();
-        if (isValidAgentName(name)) seen.add(name);
-      }
-    } catch {}
-  }
-  return Array.from(seen).sort();
-}
-
 // ── Constants ─────────────────────────────────────────────────────────
 const MAX_TAIL = 256 * 1024;
 const MAX_TOOL_ARG_CHARS = 2048;
@@ -361,34 +239,16 @@ const POST_EXIT_PIPE_GRACE_MS = 150;
 // and best-effort on Windows instead of leaving orphaned child Pi processes behind.
 const ACTIVE_CHILDREN_KEY = Symbol.for("pi-subagent.active-children");
 const CHILD_EXIT_HOOK_KEY = Symbol.for("pi-subagent.exit-hook");
-const subagentGlobals = globalThis as unknown as Record<symbol, unknown>;
-const activeSubagentChildren = (subagentGlobals[ACTIVE_CHILDREN_KEY] ??= new Map<number, number | undefined>()) as Map<number, number | undefined>;
-if (!subagentGlobals[CHILD_EXIT_HOOK_KEY]) {
-  subagentGlobals[CHILD_EXIT_HOOK_KEY] = true;
-  process.on("exit", () => {
-    for (const [pid, childStartMs] of activeSubagentChildren) {
-      try { killBackgroundTasksOwnedBySync(pid, { ownerStartMs: childStartMs }); } catch {}
-      if (process.platform === "win32") {
-        try {
-          spawn("taskkill", ["/pid", String(pid), "/T", "/F"], {
-            stdio: "ignore",
-            windowsHide: true,
-            detached: true,
-          }).unref();
-        } catch {}
-      } else {
-        killProcessTreeSync(pid);
-      }
-    }
-  });
-}
+const activeSubagentChildren = registerProcessExitRegistry<number | undefined>(
+  ACTIVE_CHILDREN_KEY,
+  CHILD_EXIT_HOOK_KEY,
+  (childStartMs, pid) => {
+    try { processSupervisor.killOwnedBackgroundTasksSync(pid, { ownerStartMs: childStartMs }); } catch {}
+    processSupervisor.killTreeOnExit(pid);
+  },
+);
 const THROTTLE_MS = 300;
 const MAX_FALLBACK_OUTPUT_CHARS = 8192;
-// No default turn or wall-clock budget (ADR 0002): a child runs until it settles, until the
-// caller or role document opts into maxTurns / timeoutMs, or until it stops making progress.
-// Progress is any event from the child (a streamed delta, a tool starting or ending, a turn);
-// silence for this long is a stall, handled like any other limit.
-export const DEFAULT_STALL_TIMEOUT_MS = 10 * 60 * 1000; // 10 minutes
 
 /** Child events that count as progress for the stall watchdog. */
 const PROGRESS_EVENTS: ReadonlySet<string> = new Set([
@@ -396,7 +256,6 @@ const PROGRESS_EVENTS: ReadonlySet<string> = new Set([
   "tool_execution_start", "tool_execution_update", "tool_execution_end", "auto_retry_start",
 ]);
 const SETTLED_HISTORY_LIMIT = 100;
-const EXIT_BATCH_CHAR_LIMIT = 50_000;
 const RESULT_FILE_CHAR_THRESHOLD = 40_000;
 
 let toolCallCounter = 0;
@@ -485,14 +344,6 @@ function activeRun(d: ProgressDetails): RunState | undefined {
   return d.runs.find((r) => r.status === "running") ?? d.runs.at(-1);
 }
 
-function splitModelThinking(model?: string, fallbackThinking?: string) {
-  const m = model?.match(/^(.*):(off|minimal|low|medium|high|xhigh|max)$/i);
-  return {
-    model: m ? m[1] : model,
-    thinking: (m?.[2] ?? fallbackThinking)?.toLowerCase(),
-  };
-}
-
 function modelLabel(r: RunState): string | undefined {
   const { model, thinking } = splitModelThinking(r.model, r.thinking);
   if (!model) return undefined;
@@ -533,8 +384,7 @@ export function sessionLogPath(
   run: Pick<RunState, "cwd" | "sessionId" | "agentDir">,
 ): string | undefined {
   if (!run.cwd) return undefined;
-  const agentDir =
-    run.agentDir ?? (process.env.PI_CODING_AGENT_DIR?.trim() || join(homedir(), ".pi", "agent"));
+  const agentDir = run.agentDir ?? resolveAgentDir(run.cwd);
   const safe = (path: string) =>
     `--${resolve(path)
       .replace(/^[/\\]/, "")
@@ -814,233 +664,6 @@ export function resolvePiCli(): { command: string; args: string[] } {
   throw new Error("Cannot resolve Pi CLI entry from the current process; set PI_CLI_JS to the Pi cli.js path");
 }
 
-// ── Agent file parsing ────────────────────────────────────────────────
-function splitFM(c: string) {
-  c = c.replace(/^\uFEFF/, "");
-  const m = c.match(/^---\r?\n([\s\S]*?)\r?\n---\r?\n?/);
-  return m
-    ? { fm: m[1] ?? "", body: c.slice(m[0].length) }
-    : { fm: "", body: c };
-}
-
-export function parseAgentFile(filePath: string): AgentConfig {
-  const text = readText(filePath);
-  if (!text) return {};
-  const { fm, body } = splitFM(text);
-  const cfg: AgentConfig = { systemPrompt: body.trim() || undefined };
-  for (const rawLine of fm.split(/\r?\n/)) {
-    const m = rawLine.match(/^([A-Za-z][A-Za-z0-9_-]*)\s*:\s*(.*)$/);
-    if (!m) continue;
-    const k = m[1] ?? "",
-      v = (m[2] ?? "").trim().replace(/^["']|["']$/g, "");
-    if (k === "model") cfg.model = v || undefined;
-    else if (k === "description") cfg.description = v || undefined;
-    else if (k === "thinking") cfg.thinking = v || undefined;
-    else if (k === "tools") {
-      cfg.tools = v
-        .split(",")
-        .map((s) => s.trim().toLowerCase())
-        .filter(Boolean);
-    }
-    // A role document is untrusted user input, so budget keys go through the same
-    // strict positive-integer gate as settings: "maxTurns: abc" is dropped, not 0.
-    else if (k === "maxTurns") cfg.maxTurns = parsePositiveInt(Number(v));
-    else if (k === "timeoutMs") cfg.timeoutMs = parsePositiveInt(Number(v));
-    // stallTimeoutMs admits 0: a role document can opt out of the stall watchdog.
-    else if (k === "stallTimeoutMs") cfg.stallTimeoutMs = parseNonNegativeInt(Number(v));
-  }
-  return cfg;
-}
-
-export function findAgentDefinition(
-  cwd: string,
-  agentName?: string,
-  projectTrusted = true,
-): { config: AgentConfig; found: boolean; sourcePath?: string } {
-  if (!agentName || !isValidAgentName(agentName)) return { config: {}, found: false };
-  const sanitized = agentName
-    .replace(/[\\/]/g, "")
-    .replace(/\.\./g, "")
-    .trim()
-    .toLowerCase();
-  if (!sanitized) return { config: {}, found: false };
-  const baseName = sanitized.endsWith(".md") ? sanitized : `${sanitized}.md`;
-  const agentHome =
-    process.env.PI_CODING_AGENT_DIR ?? join(homedir(), ".pi", "agent");
-  const builtinPath = join(BUILTIN_AGENTS_DIR, baseName);
-  const baseConfig = exists(builtinPath) ? parseAgentFile(builtinPath) : undefined;
-  const userCandidates = [
-    ...(projectTrusted ? [join(cwd, ".pi", "agents", baseName)] : []),
-    join(agentHome, "agents", baseName),
-    join(homedir(), ".pi", "agents", baseName),
-  ];
-  for (const p of userCandidates) {
-    if (exists(p)) {
-      const userConfig = parseAgentFile(p);
-      return {
-        config: baseConfig
-          ? {
-              ...baseConfig,
-              ...Object.fromEntries(Object.entries(userConfig).filter(([, v]) => v !== undefined)),
-            }
-          : userConfig,
-        found: true,
-        sourcePath: p,
-      };
-    }
-  }
-  if (baseConfig) {
-    return { config: baseConfig, found: true, sourcePath: builtinPath };
-  }
-
-  return { config: {}, found: false };
-}
-
-/**
- * Load the agent document for a role, rejecting unknown names. A wrong role
- * name must not silently degrade to a role-less child: the caller asked for
- * specific tools/thinking and would get a different agent without knowing. The
- * error lists the available roles so the caller can correct itself.
- *
- * Omitting `agent` means no role at all: the child is a plain pi process that
- * inherits the parent model/thinking and pi's default toolset, with no system
- * prompt of ours prepended. There is no hidden default role to keep in sync.
- */
-export function resolveAgentRole(
-  cwd: string,
-  agentName?: string,
-  projectTrusted: boolean = true,
-): AgentConfig {
-  const name = typeof agentName === "string" ? agentName.trim() : "";
-  if (!name)
-    throw new Error(
-      "'agent' is required: pass the name of a role from the roster in the system prompt.",
-    );
-  if (!isValidAgentName(name)) {
-    throw new Error("Invalid agent role name: use at most 128 characters and no control or line-separator characters.");
-  }
-  const { config, found } = findAgentDefinition(cwd, name, projectTrusted);
-  if (found) return config;
-  const known = listDiscoveredAgentNames(cwd, projectTrusted);
-  throw new Error(
-    `Unknown agent role "${name}". Available roles: ${known.join(", ") || "(none)"}. ` +
-      "Use one of the roles above.",
-  );
-}
-
-/** System-prompt section carrying the per-session role roster. The single authority for
- * the role list: mutating this section lets Pi patch it, where a returned `systemPrompt`
- * would replace the whole prompt and cost the cached prefix. */
-export const ROSTER_SECTION = "subagent-roles";
-
-/**
- * Roster of selectable agent roles for the system-prompt section, in the spirit of
- * tintinweb's typeList: one line per role, the name plus the role document's
- * `description:` frontmatter — a trigger sentence written for the dispatching
- * model ("Use it to…"), not a property label. Documents without a description
- * and settings-only roles use the default trigger. The required `agent` field
- * selects the role explicitly.
- */
-export function buildAgentRosterText(cwd: string, projectTrusted = false): string {
-  return listDiscoveredAgentNames(cwd, projectTrusted)
-    .map((name) => {
-      const description = findAgentDefinition(cwd, name, projectTrusted).config.description?.trim();
-      return `- ${name}: ${description ?? "This subagent should only be called when explicitly requested."}`;
-    })
-    .join("\n");
-}
-
-/**
- * Determines whether the parent session is actively using codemode.
- * Prioritizes dynamic active tools in the session; falls back to static settings.
- */
-export function isCodemodeActive(pi?: unknown): boolean {
-  try {
-    const piAny = pi as {
-      getSettings?: () => { codemode?: { mode?: string }; defaultTools?: string[] };
-      getActiveTools?: () => string[];
-    };
-    const active = piAny?.getActiveTools?.();
-    if (Array.isArray(active)) {
-      return active.includes("codemode");
-    }
-    const settings = piAny?.getSettings?.();
-    if (settings?.codemode?.mode === "only") return true;
-    const defaultTools = settings?.defaultTools;
-    if (Array.isArray(defaultTools)) {
-      return defaultTools.includes("+codemode") || defaultTools.includes("codemode");
-    }
-  } catch {
-    // fallback
-  }
-  return false;
-}
-
-export function resolveRunCfg(
-  item: Partial<SubagentTaskItem>,
-  agentCfg: AgentConfig,
-  inheritedThinking?: string,
-  inheritedModel?: string,
-  inheritCodemode?: boolean,
-): PiRunConfig {
-  const THINKING_LEVELS = [
-    "off",
-    "minimal",
-    "low",
-    "medium",
-    "high",
-    "xhigh",
-    "max",
-  ];
-  const normalize = (v: unknown): string | undefined => {
-    const s = typeof v === "string" && v.trim() ? v.trim().toLowerCase() : "";
-    return THINKING_LEVELS.includes(s) ? s : undefined;
-  };
-  const suffixRe = /:(off|minimal|low|medium|high|xhigh|max)$/i;
-
-  const agentModel = str(agentCfg.model);
-  const rawModel = agentModel ?? str(inheritedModel);
-  const agentSuffixThinking = normalize(agentModel?.match(suffixRe)?.[1]);
-
-  const baseModel = rawModel?.replace(suffixRe, "");
-  // The parent's thinking level is a per-model setting: carrying it onto a model the role chose
-  // forces a level tuned for a different one. Inherit it only when the model is that same model,
-  // whether inherited or named explicitly by the role.
-  const sameModel = agentModel === undefined || baseModel === str(inheritedModel)?.replace(suffixRe, "");
-  const thinking =
-    normalize(agentCfg.thinking) ??
-    agentSuffixThinking ??
-    (sameModel ? normalize(inheritedThinking) : undefined);
-
-  const rawTools = item.tools ?? agentCfg.tools;
-  const tools =
-    inheritCodemode && rawTools && rawTools.length > 0 && !rawTools.includes("codemode")
-      ? ["codemode", ...rawTools]
-      : rawTools;
-  const cwd = item.cwd ? resolve(item.cwd) : undefined;
-  const resumeSession = str(item.continueSession);
-  const sessionId = item.id ? str(item.id) : undefined;
-  const maxTurns = parsePositiveInt(item.maxTurns) ?? parsePositiveInt(agentCfg.maxTurns);
-  const rawTimeoutMs = parsePositiveInt(item.timeoutMs) ?? parsePositiveInt(agentCfg.timeoutMs);
-  const timeoutMs = rawTimeoutMs === undefined ? undefined : Math.min(rawTimeoutMs, MAX_TIMER_MS);
-  const rawStallTimeoutMs =
-    parseNonNegativeInt(item.stallTimeoutMs) ?? parseNonNegativeInt(agentCfg.stallTimeoutMs) ?? DEFAULT_STALL_TIMEOUT_MS;
-  const stallTimeoutMs = rawStallTimeoutMs === 0 ? 0 : Math.min(rawStallTimeoutMs, MAX_TIMER_MS);
-
-  return {
-    model: baseModel && thinking ? `${baseModel}:${thinking}` : baseModel || rawModel || undefined,
-    thinking,
-    tools,
-    cwd,
-    name: item.continueSession ? undefined : item.description,
-    sessionId: sessionId || undefined,
-    resumeSession: resumeSession || undefined,
-    timeoutMs,
-    maxTurns,
-    stallTimeoutMs,
-  };
-}
-
 export function buildPiArgs(cfg: PiRunConfig): string[] {
   const args = ["--mode", "rpc"];
   if (cfg.name) args.push("--name", cfg.name);
@@ -1222,82 +845,17 @@ export function buildChildEnv(cfg?: PiRunConfig): NodeJS.ProcessEnv {
 }
 
 // ── Orphan reaper (SIGKILL/crash) ─────────────────────────────────────
-export const SUBAGENT_ORPHAN_DIR = join(tmpdir(), "pi-subagent");
-/** Run directory names: `run-<owner pid>-<6 random characters>` (mkdtemp). */
-const ORPHAN_RUN_DIR_PATTERN = /^run-([1-9][0-9]{0,9})-[A-Za-z0-9]{6}$/;
+export const SUBAGENT_ORPHAN_DIR = subagentOrphanDir();
 const SHUTDOWN_WAIT_MS = 5_000;
-const MAX_TIMER_MS = 2_147_483_647;
-
-interface SubagentJournal {
-  sessionId: string;
-  sessionFile?: string;
-  ownerPid: number;
-  childPid: number;
-  journalPath: string;
-  startedAt: number;
-  ownerStartMs?: number;
-  childStartMs?: number;
-}
-
-function ensureSubagentOrphanDir(dir: string): boolean {
-  try {
-    mkdirSync(dir, { recursive: true, mode: 0o700 });
-    return true;
-  } catch {
-    return false;
-  }
-}
-
-function subagentAlive(pid: number): boolean | undefined {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (error) {
-    return (error as NodeJS.ErrnoException).code === "ESRCH" ? false : undefined;
-  }
-}
-
-
-function writeSubagentJournal(sessionId: string, childPid: number, sessionFile?: string): SubagentJournal | undefined {
-  try {
-    if (!ensureSubagentOrphanDir(SUBAGENT_ORPHAN_DIR)) return undefined;
-    const id = `sub_${randomBytes(6).toString("hex")}`;
-    const journalPath = join(SUBAGENT_ORPHAN_DIR, `${id}.journal.json`);
-    const startedAt = Date.now();
-    const ownerStartMs = approximateProcessStartMs();
-    const childStartMs = Date.now();
-    writeFileSync(
-      journalPath,
-      JSON.stringify({ sessionId, sessionFile, ownerPid: process.pid, childPid, startedAt, ownerStartMs, childStartMs }),
-      { flag: "wx", mode: 0o600 },
-    );
-    return { sessionId, sessionFile, ownerPid: process.pid, childPid, journalPath, startedAt, ownerStartMs, childStartMs };
-  } catch {
-    return undefined;
-  }
-}
-
-function cleanupSubagentJournal(journal: Pick<SubagentJournal, "journalPath">): void {
-  try { rmSync(journal.journalPath, { force: true }); }
-  catch {}
-}
-
-const reapersKey = Symbol.for("pi-subagent.orphan-reapers");
-const reaperGlobals = globalThis as unknown as Record<symbol, Map<string, Promise<void>> | undefined>;
-const reapers = reaperGlobals[reapersKey] ??= new Map<string, Promise<void>>();
 
 export function reapSubagentOrphans(
   orphanDir = SUBAGENT_ORPHAN_DIR,
   options: { scanRunDirs?: boolean } = {},
 ): Promise<void> {
-  const dir = resolve(orphanDir);
-  const scanRunDirs = options.scanRunDirs !== false;
-  let active = reapers.get(dir);
-  if (!active) {
-    active = scanSubagentOrphans(dir, scanRunDirs).finally(() => reapers.delete(dir));
-    reapers.set(dir, active);
-  }
-  return active;
+  return createProcessSupervisor({ subagentDir: orphanDir }).reapSubagents({
+    scanRunDirs: options.scanRunDirs,
+    onFinalizeRunDir: finalizeInterruptedRun,
+  });
 }
 
 /**
@@ -1317,7 +875,7 @@ function continuationRecordPath(runDir: string): string {
 function writeContinuationRecord(runDir: string, task: SubagentTaskRecord): void {
   const record: ContinuationRecord = {
     taskId: task.id,
-    agentDir: getAgentDir(),
+    agentDir: resolveAgentDir(),
     parentSessionId: task.parentSessionId,
     sessionId: task.sessionId,
     cwd: task.cwd,
@@ -1345,7 +903,7 @@ function* interruptedTasks(parentSessionId: string, orphanDir: string, taskId?: 
     const runDir = join(orphanDir, name);
     const sidecar = readJsonFile(continuationRecordPath(runDir)) as Partial<ContinuationRecord> | undefined;
     if (!sidecar || sidecar.parentSessionId !== parentSessionId) continue;
-    if (sidecar.agentDir && sidecar.agentDir !== getAgentDir()) continue;
+    if (sidecar.agentDir && sidecar.agentDir !== resolveAgentDir()) continue;
     const id = sidecar.taskId;
     if (typeof id !== "string" || !SESSION_ID_PATTERN.test(id) || (taskId !== undefined && id !== taskId)) continue;
     if (typeof sidecar.sessionId !== "string" || !sidecar.sessionId.startsWith("sub_") || !SESSION_ID_PATTERN.test(sidecar.sessionId)) continue;
@@ -1407,95 +965,6 @@ function finalizeInterruptedRun(runDir: string): void {
   writeJsonAtomic(statusPath, { ...status, state: "failed", partial: true, limitReason: "interrupted", endedAt: Date.now() });
 }
 
-const finalizedRunDirs = new Set<string>();
-
-async function scanSubagentOrphans(orphanDir: string, scanRunDirs = true): Promise<void> {
-  if (!ensureSubagentOrphanDir(orphanDir)) return;
-  let names: string[];
-  try {
-    names = readdirSync(orphanDir);
-  } catch {
-    return;
-  }
-  const terminated = new Set<number>();
-  const matchesStart = createProcessStartMatcher();
-  for (const name of names) {
-    const runOwner = ORPHAN_RUN_DIR_PATTERN.exec(name);
-    if (runOwner) {
-      if (!scanRunDirs) continue;
-      const path = join(orphanDir, name);
-      const cacheKey = `${orphanDir}:${name}`;
-      if (finalizedRunDirs.has(cacheKey)) continue;
-      try {
-        if (subagentAlive(Number(runOwner[1])) !== false) continue;
-        const info = statSync(path);
-        if (!info.isDirectory()) continue;
-        // The owner is gone: a host polling status.json would show the run as running forever
-        // (ADR 0002). Settle it as an interrupted, partial failure now; the directory itself is
-        // still retention-managed and deleted after a week.
-        finalizeInterruptedRun(path);
-        finalizedRunDirs.add(cacheKey);
-        if (Date.now() - info.mtimeMs > 7 * 24 * 60 * 60 * 1000) {
-          rmSync(path, { recursive: true, force: true });
-          finalizedRunDirs.delete(cacheKey);
-        }
-      } catch {}
-      continue;
-    }
-    if (!name.startsWith("sub_") || !name.endsWith(".journal.json")) continue;
-    const journalPath = join(orphanDir, name);
-    try {
-      const id = name.slice(0, -".journal.json".length);
-      if (!id.startsWith("sub_") || !SESSION_ID_PATTERN.test(id)) continue;
-      const parsed = JSON.parse(readFileSync(journalPath, "utf8")) as Partial<SubagentJournal>;
-      if (typeof parsed.sessionId !== "string" || !SESSION_ID_PATTERN.test(parsed.sessionId)) continue;
-      if (parsed.sessionFile !== undefined && (typeof parsed.sessionFile !== "string" || !isAbsolute(parsed.sessionFile) || !basename(parsed.sessionFile).endsWith(`_${parsed.sessionId}.jsonl`))) continue;
-      if (typeof parsed.ownerPid !== "number" || !Number.isSafeInteger(parsed.ownerPid) || parsed.ownerPid <= 0) continue;
-      if (typeof parsed.childPid !== "number" || !Number.isSafeInteger(parsed.childPid) || parsed.childPid <= 0) continue;
-      if (typeof parsed.startedAt !== "number" || !Number.isFinite(parsed.startedAt) || parsed.startedAt <= 0) continue;
-      const journal: SubagentJournal = {
-        sessionId: parsed.sessionId,
-        sessionFile: parsed.sessionFile,
-        ownerPid: parsed.ownerPid,
-        childPid: parsed.childPid,
-        journalPath,
-        startedAt: parsed.startedAt,
-        ownerStartMs: typeof parsed.ownerStartMs === "number" && Number.isFinite(parsed.ownerStartMs) ? parsed.ownerStartMs : undefined,
-        childStartMs: typeof parsed.childStartMs === "number" && Number.isFinite(parsed.childStartMs) ? parsed.childStartMs : undefined,
-      };
-      if (subagentAlive(journal.ownerPid) !== false) {
-        // The owner pid is still alive: it is either the original owner or PID reuse. Without
-        // a recorded start time we cannot tell, so keep the conservative skip.
-        if (journal.ownerStartMs === undefined) continue;
-        const sameOwner = await matchesStart(journal.ownerPid, journal.ownerStartMs);
-        if (sameOwner !== false) continue;
-      }
-      if (terminated.has(journal.childPid)) continue;
-      let childAlive = subagentAlive(journal.childPid);
-      if (childAlive === undefined) continue;
-      if (childAlive === true && journal.childStartMs !== undefined) {
-        const sameChild = await matchesStart(journal.childPid, journal.childStartMs);
-        // undefined = platform cannot report identity: fall back to liveness so a real orphan is
-        // not skipped forever; false = pid reuse, do not kill the unrelated process.
-        if (sameChild === false) childAlive = false;
-      }
-      // The child's own Background Tasks were spawned detached into separate process groups,
-      // so killing the child's group does not reach them. Stop them first, whether the child
-      // is still alive or already gone. Keep the subagent journal while any background kill is
-      // unconfirmed so the next reaper pass retries the cascade.
-      const background = await killBackgroundTasksOwnedBy(journal.childPid, { ownerStartMs: journal.childStartMs });
-      if (childAlive === false) {
-        if (background.pending === 0) cleanupSubagentJournal(journal);
-        continue;
-      }
-      if (await killProcessTree(journal.childPid)) {
-        terminated.add(journal.childPid);
-        if (background.pending === 0) cleanupSubagentJournal(journal);
-      }
-    } catch {}
-  }
-}
-
 // ── Subprocess runner ─────────────────────────────────────────────────
 export type SteerDisposition = "delivered" | "queued" | "handled";
 
@@ -1542,13 +1011,13 @@ export function runPi(
       windowsHide: true,
       detached: !isWin,
     });
-    const journal = cli.pid === undefined ? undefined : writeSubagentJournal(state.sessionId, cli.pid, cfg.resumeSessionFile);
+    const journal = cli.pid === undefined ? undefined : processSupervisor.writeSubagentJournal(state.sessionId, cli.pid, cfg.resumeSessionFile);
     if (cli.pid !== undefined) activeSubagentChildren.set(cli.pid, journal?.childStartMs);
     const unregisterChild = () => {
       if (cli.pid !== undefined) activeSubagentChildren.delete(cli.pid);
     };
     const cleanupJournal = () => {
-      if (journal) cleanupSubagentJournal(journal);
+      if (journal) processSupervisor.removeSubagentJournal(journal);
     };
     cli.on("error", () => {
       unregisterChild();
@@ -1577,7 +1046,7 @@ export function runPi(
       if (pid === undefined) return backgroundCleanup;
       backgroundCleanup = backgroundCleanup.then(async (previous) => {
         try {
-          const next = await killBackgroundTasksOwnedBy(pid, { ownerStartMs: journal?.childStartMs });
+          const next = await processSupervisor.killOwnedBackgroundTasks(pid, { ownerStartMs: journal?.childStartMs });
           return { killed: previous.killed + next.killed, pending: next.pending };
         } catch {
           return { killed: previous.killed, pending: previous.pending };
@@ -1585,20 +1054,14 @@ export function runPi(
       });
       return backgroundCleanup;
     };
-    let backgroundRetryTimer: ReturnType<typeof setTimeout> | null = null;
-    let backgroundRetryAttempt = 0;
+    const backgroundRetry = createKillRetryScheduler(() => {
+      void stopChildBackgroundTasks().then((result) => {
+        if (result.pending === 0) cleanupJournal();
+        else backgroundRetry.schedule();
+      });
+    });
     const retryChildBackgroundTasks = () => {
-      if (backgroundRetryTimer) return;
-      const delay = Math.min(5000, 200 * 2 ** Math.min(backgroundRetryAttempt, 4));
-      backgroundRetryAttempt += 1;
-      backgroundRetryTimer = setTimeout(() => {
-        backgroundRetryTimer = null;
-        void stopChildBackgroundTasks().then((result) => {
-          if (result.pending === 0) cleanupJournal();
-          else retryChildBackgroundTasks();
-        });
-      }, delay);
-      backgroundRetryTimer.unref?.();
+      backgroundRetry.schedule();
     };
     const pendingCommands = new Map<string, {
       resolve: (event: JsonObject) => void;
@@ -1623,8 +1086,7 @@ export function runPi(
     const treeAlive = () => {
       if (cli.pid === undefined) return false;
       if (isWin) return !childDead();
-      try { process.kill(-cli.pid, 0); return true; }
-      catch (error) { return (error as NodeJS.ErrnoException).code !== "ESRCH"; }
+      return processSupervisor.probeGroup(cli.pid) !== "dead";
     };
     const killFallback = (why: string): void => {
       try {
@@ -2103,18 +1565,6 @@ export function runPi(
   });
 }
 
-export function buildSubagentPrompt(task: string, agentDef: AgentConfig): string {
-  if (agentDef.systemPrompt) {
-    return `${agentDef.systemPrompt}\n\n---\n## Assigned Task\n${task}`;
-  }
-  return task;
-}
-
-function resolveChildAgentDir(cwd: string): string {
-  const agentDir = process.env.PI_CODING_AGENT_DIR;
-  return resolve(cwd, (agentDir || join(homedir(), ".pi", "agent")).replace(/^~(?=$|[/\\])/, () => homedir()));
-}
-
 /** Persist parent ownership and serialize every writer of a child transcript. */
 export function acquireSubagentSession(
   cwd: string,
@@ -2127,7 +1577,7 @@ export function acquireSubagentSession(
 ): { release: () => void; sessionFile?: string } {
   assertSessionIdShape(sessionId, resume ? "continueSession" : "id");
   const dir = join(agentDir, "subagent-sessions");
-  if (!ensureSubagentOrphanDir(dir)) throw new Error("Cannot create private subagent session state: " + dir);
+  if (!ensurePrivateDir(dir)) throw new Error("Cannot create private subagent session state: " + dir);
   const ownerPath = join(dir, sessionId + ".json");
   const lockPath = join(dir, sessionId + ".lock");
   const token = JSON.stringify({ pid: process.pid, token: randomBytes(16).toString("hex") });
@@ -2386,7 +1836,7 @@ function publishAsyncRunStatus(task: SubagentTaskRecord, attempt = 0): boolean {
 function asyncRunPointer(task: SubagentTaskRecord): string {
   if (!task.asyncRun) return "";
   const file = asyncRunSessionFile(task);
-  return ["Retention-managed async directory: " + task.asyncRun.dir, ...(file && !/[\r\n]/.test(file) && file.length < EXIT_BATCH_CHAR_LIMIT / 2 ? ["Session file: " + file] : [])].join("\n") + "\n";
+  return ["Retention-managed async directory: " + task.asyncRun.dir, ...(file && !/[\r\n]/.test(file) && file.length < DEFAULT_COMPLETION_BATCH_CAP_CHARS / 2 ? ["Session file: " + file] : [])].join("\n") + "\n";
 }
 
 function asyncRunNoticeHeader(task: SubagentTaskRecord, count: number): string {
@@ -2739,8 +2189,6 @@ export const subagentManager: SubagentTaskManager = new SubagentTaskManager(
   true,
 );
 
-export { runningBackgroundWork, type BackgroundWorkItem };
-
 registerBackgroundWork("subagent", (sessionId) =>
   subagentManager
     .list(sessionId)
@@ -2850,7 +2298,7 @@ export async function runSubagent(
     const sessionId =
       item.continueSession || item.id || `sub_${randomBytes(6).toString("hex")}`;
     const agentCfg = resolveAgentRole(cwd, item.agent, projectTrusted);
-    const runCfg = resolveRunCfg(
+    const runCfg = resolveRunConfig(
       { ...item, id: sessionId },
       agentCfg,
       inheritedThinking,
@@ -2861,7 +2309,7 @@ export async function runSubagent(
     const run = newRun(role, role, item.task, sessionId);
     applyRunConfig(run, runCfg);
     run.cwd = runCfg.cwd || cwd;
-    run.agentDir = resolveChildAgentDir(run.cwd);
+    run.agentDir = resolveAgentDir(run.cwd);
     details.runs.push(run);
     emit(true);
 
@@ -2938,14 +2386,13 @@ export default function subagentExtension(pi: {
   };
   pi.registerMessageRenderer?.("subagent-notify", renderExit);
 
-  let currentSessionId: string | null = null;
   let activeUi: PiExtensionContext["ui"] | undefined;
   let statusTicker: ReturnType<typeof setInterval> | undefined;
-  let agentBusy = false;
 
   const updateStatus = () => {
-    if (!currentSessionId) return;
-    const text = formatSubagentStatus(subagentManager.list(currentSessionId));
+    const sid = completions.sessionId();
+    if (!sid) return;
+    const text = formatSubagentStatus(subagentManager.list(sid));
     activeUi?.setStatus?.("subagent", text);
     if (text && !statusTicker) {
       statusTicker = setInterval(() => updateStatus(), 1000);
@@ -2959,23 +2406,7 @@ export default function subagentExtension(pi: {
   const syncContext = (ctx?: PiExtensionContext) => {
     if (ctx?.ui) activeUi = ctx.ui;
     const sid = ctx?.sessionManager?.getSessionId?.();
-    if (sid) currentSessionId = sid;
-  };
-  const pendingKey = Symbol.for("@bytetrue/pi-subagent.pending-exits");
-  const pendingStore = globalThis as unknown as Record<symbol, { tasks: BackgroundSubagentTask[]; legacyAdopted?: boolean } | undefined>;
-  const pendingState = (pendingStore[pendingKey] ??= { tasks: [] });
-  const pendingExits = pendingState.tasks;
-  const enqueueExit = (task: BackgroundSubagentTask) => {
-    const index = pendingExits.findIndex((pending) => pending.id === task.id && pending.parentSessionId === task.parentSessionId);
-    if (index >= 0) pendingExits[index] = task;
-    else pendingExits.push(task);
-    try {
-      const completion = completionEntries([task])[0]!;
-      completion.message.details = summaryDetails(task);
-      delivery.persist(task.parentSessionId, completion);
-    } catch (error) {
-      console.warn(`Could not persist subagent completion ${task.id}: ${error}`);
-    }
+    if (sid) completions.setSessionId(sid);
   };
   let activeParentModel: string | undefined = undefined;
   let activeParentThinking: string | undefined = undefined;
@@ -3020,105 +2451,120 @@ export default function subagentExtension(pi: {
     );
   };
 
-  type CompletionMessage = { content: string; tasks: BackgroundSubagentTask[]; summarized: boolean };
-  const summaryDetails = (task: BackgroundSubagentTask) =>
-    toSummaryDetails(task);
   // A grouped notice keeps the host's "completed" wording (the group has settled); runs that
   // stopped at a budget limit are counted as failed in the header and spelled out per task below.
-  const batchHeader = (batch: BackgroundSubagentTask[], suffix: string): string => {
+  const batchHeader = (batch: readonly BackgroundSubagentTask[], suffix: string): string => {
     const failed = batch.filter((task) => task.status === "failed").length;
     return `${batch.length} background subagent tasks completed${failed > 0 ? `, ${failed} failed` : ""}${suffix}:`;
   };
-  const summarizeCompletionBatches = (batch: BackgroundSubagentTask[]): CompletionMessage[] => {
-    const header = batchHeader(batch, " (full results omitted)");
-    const limit = EXIT_BATCH_CHAR_LIMIT - (batch[0]?.asyncRun ? 100 : 0);
-    const messages: CompletionMessage[] = [];
-    let content = header;
-    let tasks: BackgroundSubagentTask[] = [];
-    for (const task of batch) {
+  const subagentCompletionFormat: CompletionFormatAdapter<BackgroundSubagentTask> = {
+    customType: "subagent-notify",
+    fullSeparator: "\n\n---\n\n",
+    fullHeader: (batch) => batchHeader(batch, "") + "\n\n",
+    formatFull: (task) => asyncRunPointer(task) + formatSubagentExitMessage(task),
+    fullLimit: (_batch, cap) => cap - 100,
+    summaryHeader: (batch) => batchHeader(batch, " (full results omitted)"),
+    summaryLimit: (batch, cap) => cap - (batch[0]?.asyncRun ? 100 : 0),
+    formatSummaryLine: (task, maxLineChars) => {
       const state = task.limitReason ? limitedTaskStatus(task) : task.status === "succeeded" ? "completed" : task.status;
-      const details = summaryDetails(task);
+      const details = toSummaryDetails(task);
       const sessionFile = typeof details.sessionFile === "string" ? details.sessionFile : undefined;
       const sessionId = typeof details.sessionId === "string" ? details.sessionId : undefined;
       const cwd = typeof details.cwd === "string" ? details.cwd : undefined;
       const location = sessionFile ?? (sessionId && cwd ? `${sessionId} (cwd: ${cwd})` : sessionId ?? cwd ?? "unavailable");
       const pointer = asyncRunPointer(task);
-      const line = pointer + oneLine(`- ${task.id} — ${state}; session log: ${location}`, limit - header.length - pointer.length - 1);
-      if (tasks.length > 0 && content.length + line.length + 1 > limit) {
-        messages.push({ content, tasks, summarized: true });
-        content = header;
-        tasks = [];
-      }
-      content += `\n${line}`;
-      tasks.push(task);
-    }
-    if (tasks.length > 0) messages.push({ content, tasks, summarized: true });
-    return messages;
-  };
-  const formatCompletionBatches = (batch: BackgroundSubagentTask[]): CompletionMessage[] => {
-    if (batch.length === 0) return [];
-    let full = batch.length === 1 ? "" : batchHeader(batch, "") + "\n\n";
-    for (let index = 0; index < batch.length; index++) {
-      const separator = batch.length > 1 && index > 0 ? "\n\n---\n\n" : "";
-      const task = batch[index]!;
-      const result = formatSubagentExitMessage(task);
-      const formatted = asyncRunPointer(task) + result;
-      if (full.length + separator.length + formatted.length > EXIT_BATCH_CHAR_LIMIT - 100) {
-        return summarizeCompletionBatches(batch);
-      }
-      full += separator + formatted;
-    }
-    return [{ content: full, tasks: batch, summarized: false }];
+      return pointer + oneLine(`- ${task.id} — ${state}; session log: ${location}`, Math.max(0, maxLineChars - pointer.length));
+    },
+    wrapContent: (content, tasks) => {
+      const first = tasks[0];
+      return (first?.asyncRun ? asyncRunNoticeHeader(first, tasks.length) + "\n" : "") + content;
+    },
+    details: toMessageDetails,
+    summaryDetails: toSummaryDetails,
   };
 
-  const completionEntries = (batch: BackgroundSubagentTask[]): Completion[] => {
-    const messages = formatCompletionBatches(batch);
-    return messages.map((completion) => {
-      const tasks = completion.tasks;
-      const first = tasks[0]!;
-      return {
-        ids: tasks.map((task) => task.id),
-        message: {
-          customType: "subagent-notify",
-          content: (first.asyncRun ? asyncRunNoticeHeader(first, tasks.length) + "\n" : "") + completion.content,
-          display: true,
-          details: completion.summarized
-            ? tasks.length === 1 ? summaryDetails(tasks[0]!) : tasks.map(summaryDetails)
-            : tasks.length === 1 ? toMessageDetails(tasks[0]!) : tasks.map(toMessageDetails),
-        },
-        delivered: () => {
-          for (const task of tasks) {
-            subagentManager.notificationDelivered?.(task.id);
-            const index = pendingExits.findIndex((pending) => pending.id === task.id && pending.parentSessionId === task.parentSessionId);
-            if (index >= 0) pendingExits.splice(index, 1);
-          }
-        },
-      };
-    });
-  };
-  const delivery = registerCompletionSource("subagent", {
-    storageDir: join(getAgentDir(), "completion-notices"),
-    sessionId: () => currentSessionId,
-    send: (message, options) => {
-      if (!pi.sendMessage) throw new Error("Completion delivery is unavailable");
-      pi.sendMessage(message, options);
-    },
-    pending: (sessionId) => completionEntries(pendingExits.filter((task) => task.parentSessionId === sessionId)),
-  });
-  const flushPendingExits = (triggerTurn = true) => {
-    try {
-      delivery.flush(triggerTurn);
-    } catch (error) {
-      console.warn("Could not deliver subagent completions:", error);
+  // Only the owning session hands off an interrupted run. Once persisted, retries belong
+  // to completion delivery, even if the next process opens a different session first.
+  const reportInterruptions = (sessionId: string) => {
+    for (const task of interruptedTasks(sessionId, SUBAGENT_ORPHAN_DIR)) {
+      completions.persistTask(sessionId, task, {
+        retainReceipt: true,
+        useSummaryDetails: false,
+        onError: (error: unknown) => console.warn(`Could not persist interrupted task ${task.id}: ${error}`),
+      });
     }
   };
+
+  let recoveredOrphans = false;
+  const completions: ManagedCompletionController<BackgroundSubagentTask> = attachCompletionDelivery<BackgroundSubagentTask>({
+    id: "subagent",
+    storageDir: join(resolveAgentDir(), "completion-notices"),
+    pendingKey: { key: Symbol.for("@bytetrue/pi-subagent.pending-exits"), format: "tasks" },
+    format: subagentCompletionFormat,
+    pi,
+    onDelivered: (task) => subagentManager.notificationDelivered?.(task.id),
+    pendingOnSessionStart: (sessionId) => subagentManager.list(sessionId).filter((task) => task.notificationPending),
+    // shortcut: legacy records lack delivery state, so first upgrade may replay an old notice; exactly-once needs a host handoff API.
+    adoptLegacy: () =>
+      subagentManager.list().filter((task) => task.status !== "running" && task.notifyOnExit && task.notificationPending === undefined),
+    onPersistError: (task, error) => console.warn(`Could not persist subagent completion ${task.id}: ${error}`),
+    onFlushError: (error) => console.warn("Could not deliver subagent completions:", error),
+    hooks: {
+      resolveSessionId: (ctx, reason) =>
+        ctx?.sessionManager?.getSessionId?.() ?? completions.sessionId() ?? (reason === "switch" ? null : "default"),
+      onSessionStart: async (_event, ctx) => {
+        trackSessionModel(ctx?.model);
+        syncContext(ctx);
+        updateStatus();
+        // Retry journal kills on every session start: a previous pass may have skipped an owner
+        // that was still alive at the time, or failed to confirm a kill and kept the journal. Run
+        // directory / worktree sweeps stay once per process because they cost O(retained runs).
+        await reapSubagentOrphans(SUBAGENT_ORPHAN_DIR, { scanRunDirs: !recoveredOrphans });
+        if (!recoveredOrphans) {
+          recoveredOrphans = true;
+          // /reload and a crash both empty the in-memory repo set, so the shutdown prune never ran for
+          // whatever was left. These are reported, never removed: ADR 0005 keeps them for inspection.
+          const leftovers = await sweepOrphanedWorktrees();
+          if (leftovers.length) {
+            const paths = leftovers.map((item) => item.path).join("\n  ");
+            console.warn(`Found ${leftovers.length} isolated worktree director${leftovers.length === 1 ? "y" : "ies"}. Check for unsaved work before deleting (daily reminder):\n  ${paths}`);
+          }
+        }
+        const sessionId = completions.sessionId();
+        if (sessionId) reportInterruptions(sessionId);
+      },
+      onSessionSwitch: (_event, ctx) => {
+        syncContext(ctx);
+        updateStatus();
+        const sessionId = completions.sessionId();
+        if (sessionId) reportInterruptions(sessionId);
+      },
+      onSessionShutdown: async (_event, ctx, info) => {
+        // Entries of worktrees whose directory is gone are stale; a worktree still on disk is untouched.
+        for (const repo of worktreeRepos) await pruneWorktrees(repo);
+        if (statusTicker) {
+          clearInterval(statusTicker);
+          statusTicker = undefined;
+        }
+        // /reload keeps tasks alive (global Map) and re-runs session_start, but the
+        // old closure's teardown still applies: pending exit notifications must
+        // flush here and the status ticker must stop, or every reload drops the
+        // completed-task notifications and leaves a second ticker running
+        // (audit BYTE-4 #17).
+        if (info?.isReload) {
+          activeUi = undefined;
+          return;
+        }
+        (ctx?.ui ?? activeUi)?.setStatus?.("subagent", undefined);
+        activeUi = undefined;
+        await subagentManager.clearSession(info?.sessionId ?? "default", () => info?.flush(false));
+      },
+    },
+  });
 
   subagentManager.init(
     (task) => {
-      enqueueExit(task);
-      if (!currentSessionId || task.parentSessionId !== currentSessionId)
-        return;
-      if (!agentBusy) delivery.schedule();
+      completions.enqueue(task);
     },
     (task) => {
       updateStatus();
@@ -3127,13 +2573,6 @@ export default function subagentExtension(pi: {
       }
     },
   );
-  // shortcut: legacy records lack delivery state, so first upgrade may replay an old notice; exactly-once needs a host handoff API.
-  if (!pendingState.legacyAdopted) {
-    pendingState.legacyAdopted = true;
-    for (const task of subagentManager.list()) {
-      if (task.status !== "running" && task.notifyOnExit && task.notificationPending === undefined) enqueueExit(task);
-    }
-  }
 
   pi.registerCommand?.("subagent", {
     description: "Browse subagent tasks, steer one with /subagent steer <id> <message>, or stop one with /subagent stop <id>",
@@ -3275,14 +2714,14 @@ export default function subagentExtension(pi: {
 
       syncContext(ctx);
       const sessionId =
-        ctx?.sessionManager?.getSessionId?.() ?? currentSessionId ?? "default";
-      if (item.continueSession && !ctx?.sessionManager?.getSessionId?.() && !currentSessionId) {
+        ctx?.sessionManager?.getSessionId?.() ?? completions.sessionId() ?? "default";
+      if (item.continueSession && !ctx?.sessionManager?.getSessionId?.() && !completions.sessionId()) {
         throw new Error("Cannot verify resume ownership without a parent session id.");
       }
       const resumeFromCwd = continuationOf?.transcriptCwd;
       let lease: ReturnType<typeof acquireSubagentSession>;
       try {
-        lease = acquireSubagentSession(childCwd, resolveChildAgentDir(childCwd), childSessionId, sessionId, Boolean(item.continueSession), resumeFromCwd);
+        lease = acquireSubagentSession(childCwd, resolveAgentDir(childCwd), childSessionId, sessionId, Boolean(item.continueSession), resumeFromCwd);
       } catch (error) {
         // Nothing has run in the worktree yet, so it is discarded rather than settled.
         const leftover = worktree ? await discardWorktree(launchCwd, worktree.path) : undefined;
@@ -3332,7 +2771,7 @@ export default function subagentExtension(pi: {
         return result;
       };
       try {
-        if (ensureSubagentOrphanDir(SUBAGENT_ORPHAN_DIR)) {
+        if (ensurePrivateDir(SUBAGENT_ORPHAN_DIR)) {
           const dir = mkdtempSync(join(SUBAGENT_ORPHAN_DIR, `run-${process.pid}-`));
           if (/[\r\n]/.test(dir)) rmSync(dir, { recursive: true });
           else {
@@ -3448,7 +2887,7 @@ export default function subagentExtension(pi: {
   ): BackgroundSubagentTask | undefined => {
     if (!id) return undefined;
     const sessionId =
-      ctx?.sessionManager?.getSessionId?.() ?? currentSessionId ?? "default";
+      ctx?.sessionManager?.getSessionId?.() ?? completions.sessionId() ?? "default";
     const task =
       subagentManager.get(id) ??
       rehydrateInterruptedTask(id, sessionId) ??
@@ -3591,71 +3030,6 @@ export default function subagentExtension(pi: {
     },
   });
 
-  pi.on?.("agent_start", () => {
-    delivery.cancel();
-    agentBusy = true;
-  });
-
-  // A goal loop keeps `agentBusy` true across continuations and only settles
-  // when the whole loop stops. Flush at each turn boundary so a child result
-  // reaches the next continuation instead of waiting for the goal to end.
-  pi.on?.("turn_end", () => {
-    flushPendingExits();
-  });
-
-  pi.on?.("agent_settled", () => {
-    agentBusy = false;
-    flushPendingExits();
-  });
-
-  // Only the owning session hands off an interrupted run. Once persisted, retries belong
-  // to completion delivery, even if the next process opens a different session first.
-  const reportInterruptions = (sessionId: string) => {
-    for (const task of interruptedTasks(sessionId, SUBAGENT_ORPHAN_DIR)) {
-      try {
-        delivery.persist(sessionId, { ...completionEntries([task])[0]!, retainReceipt: true });
-      } catch (error) {
-        console.warn(`Could not persist interrupted task ${task.id}: ${error}`);
-      }
-    }
-  };
-
-  let recoveredOrphans = false;
-  pi.on?.("session_start", async (_event, ctx) => {
-    agentBusy = false;
-    trackSessionModel(ctx?.model);
-    syncContext(ctx);
-    const sessionId = currentSessionId ?? "default";
-    currentSessionId = sessionId;
-    for (const task of subagentManager.list(sessionId)) {
-      if (task.notificationPending) enqueueExit(task);
-    }
-    updateStatus();
-    // Retry journal kills on every session start: a previous pass may have skipped an owner
-    // that was still alive at the time, or failed to confirm a kill and kept the journal. Run
-    // directory / worktree sweeps stay once per process because they cost O(retained runs).
-    await reapSubagentOrphans(SUBAGENT_ORPHAN_DIR, { scanRunDirs: !recoveredOrphans });
-    if (!recoveredOrphans) {
-      recoveredOrphans = true;
-      // /reload and a crash both empty the in-memory repo set, so the shutdown prune never ran for
-      // whatever was left. These are reported, never removed: ADR 0005 keeps them for inspection.
-      const leftovers = await sweepOrphanedWorktrees();
-      if (leftovers.length) {
-        const paths = leftovers.map(item => item.path).join("\n  ");
-        console.warn(`Found ${leftovers.length} isolated worktree director${leftovers.length === 1 ? "y" : "ies"}. Check for unsaved work before deleting (daily reminder):\n  ${paths}`);
-      }
-    }
-    reportInterruptions(sessionId);
-    if (!agentBusy && currentSessionId === sessionId) delivery.schedule();
-  });
-
-  pi.on?.("session_switch", (_event, ctx) => {
-    syncContext(ctx);
-    updateStatus();
-    if (currentSessionId) reportInterruptions(currentSessionId);
-    if (!agentBusy) delivery.schedule();
-  });
-
   pi.on?.("before_agent_start", (event, ctx) => {
     syncContext(ctx);
     trackSessionModel(ctx?.model);
@@ -3681,40 +3055,6 @@ export default function subagentExtension(pi: {
   pi.on?.("thinking_level_select", (event) => {
     const ev = event as { level?: string };
     if (ev?.level) activeParentThinking = ev.level;
-  });
-
-  pi.on?.("session_shutdown", async (event, ctx) => {
-    delivery.cancel();
-    // Entries of worktrees whose directory is gone are stale; a worktree still on disk is untouched.
-    for (const repo of worktreeRepos) await pruneWorktrees(repo);
-    const reason = isObj(event) ? str(event.reason) : null;
-    // /reload keeps tasks alive (global Map) and re-runs session_start, but the
-    // old closure's teardown still applies: pending exit notifications must
-    // flush here and the status ticker must stop, or every reload drops the
-    // completed-task notifications and leaves a second ticker running
-    // (audit BYTE-4 #17).
-    if (reason === "reload") {
-      flushPendingExits();
-      if (statusTicker) {
-        clearInterval(statusTicker);
-        statusTicker = undefined;
-      }
-      activeUi = undefined;
-      currentSessionId = null;
-      return;
-    }
-
-    const sessionId =
-      ctx?.sessionManager?.getSessionId?.() ?? currentSessionId ?? "default";
-    (ctx?.ui ?? activeUi)?.setStatus?.("subagent", undefined);
-    if (statusTicker) {
-      clearInterval(statusTicker);
-      statusTicker = undefined;
-    }
-    activeUi = undefined;
-    agentBusy = true;
-    await subagentManager.clearSession(sessionId, () => flushPendingExits(false));
-    if (currentSessionId === sessionId) currentSessionId = null;
   });
 }
 
