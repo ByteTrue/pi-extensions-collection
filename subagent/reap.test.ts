@@ -1,12 +1,12 @@
-import childProcess, { execFileSync, spawn } from "node:child_process";
-import { EventEmitter } from "node:events";
+import { execFileSync, spawn } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
-import { syncBuiltinESMExports } from "node:module";
-import { PassThrough } from "node:stream";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { afterAll, describe, expect, it, vi } from "vitest";
-import { reapSubagentOrphans, rehydrateInterruptedTask, runPi, SUBAGENT_ORPHAN_DIR, type RunState } from "./subagent.js";
+import { createProcessSupervisor } from "../shared/process-supervision.js";
+import { createRpcRunner } from "./rpc-runner.js";
+import { reapSubagentOrphans, rehydrateInterruptedTask, SUBAGENT_ORPHAN_DIR } from "./subagent.js";
+import { createInMemoryRpcAdapter } from "./test-helpers/in-memory-rpc.js";
 import { removeIsolatedTmpdir } from "./test-helpers/isolated-tmpdir.js";
 
 vi.mock("node:os", async (importOriginal) => (await import("./test-helpers/isolated-tmpdir.js")).isolatedTmpdir(importOriginal));
@@ -163,6 +163,21 @@ describe("reapSubagentOrphans", () => {
     }
   });
 
+  it("ignores run directories with missing, broken, or non-object status.json or continuation.json", () => {
+    const dir = mkdtempSync(join(tmpdir(), "subagent-rehydrate-malformed-"));
+    try {
+      const missingRun = join(dir, "run-2147483650-DEAD03");
+      const brokenRun = join(dir, "run-2147483651-DEAD04");
+      const scalarRun = join(dir, "run-2147483652-DEAD05");
+      for (const run of [missingRun, brokenRun, scalarRun]) mkdirSync(run);
+      writeFileSync(join(brokenRun, "continuation.json"), "{ nope");
+      writeFileSync(join(scalarRun, "continuation.json"), "42");
+      expect(rehydrateInterruptedTask("sub_missing01", "parent-rehydrate", dir)).toBeUndefined();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it("refuses to rehydrate a continuation with no child session", () => {
     // Without the session id there is nothing to continue: the caller would start a new child
     // under an id that already belongs to a settled task.
@@ -281,70 +296,57 @@ describe("reapSubagentOrphans", () => {
   });
 
 
-  it("waits for the child's Background Tasks to be cleaned up before runPi settles on close", async () => {
+  it("waits for the child's Background Tasks to be cleaned up before the RPC runner settles on close", async () => {
     const dir = mkdtempSync(join(tmpdir(), "subagent-close-cascade-"));
-    const bgDir = join(tmpdir(), "background-terminal");
+    const supervisor = createProcessSupervisor({ stateRoot: dir });
+    const bgDir = supervisor.backgroundDir();
     mkdirSync(bgDir, { recursive: true });
-    const childPid = 2147483646;
+    const rpc = createInMemoryRpcAdapter({ pid: 2147483646 });
+    const runner = createRpcRunner({
+      processAdapter: rpc.adapter,
+      supervisor,
+      resultRoot: dir,
+      resolveCli: () => ({ command: "pi-fake", args: [] }),
+      activeChildren: new Map(),
+    });
     const taskId = "bg_1234567890abcdef";
     const bgJournal = join(bgDir, `${taskId}.journal.json`);
     const bgPid = join(bgDir, `${taskId}.pid`);
     const bgLog = join(bgDir, `${taskId}.log`);
-    let child: (EventEmitter & { pid: number; exitCode: number | null; signalCode: null; stdin: PassThrough; stdout: PassThrough; stderr: PassThrough; kill: ReturnType<typeof vi.fn> }) | undefined;
     try {
+      const result = runner.run({
+        cwd: dir,
+        prompt: "test",
+        config: {},
+        runId: "close-cascade",
+        agent: "tester",
+        promptSummary: "test",
+        sessionId: "sub_close_cascade",
+      });
+      const child = rpc.latest();
       writeFileSync(bgLog, "");
       // A dead pid: cleanup removes the metadata without spawning a kill, letting this test
-      // focus on runPi waiting for the background-cleanup pass before settling.
+      // focus on the runner waiting for the background-cleanup pass before settling.
       writeFileSync(bgPid, "2147483645\n");
       writeFileSync(bgJournal, JSON.stringify({
         taskId,
-        ownerPid: childPid,
+        ownerPid: child.handle.pid,
         command: "sleep 30",
         outputPath: bgLog,
         pidPath: bgPid,
         startedAt: Date.now(),
         parentSessionId: "child-session",
       }));
-      child = Object.assign(new EventEmitter(), {
-        pid: childPid,
-        exitCode: null as number | null,
-        signalCode: null,
-        stdin: new PassThrough(),
-        stdout: new PassThrough(),
-        stderr: new PassThrough(),
-        kill: vi.fn(() => true),
-      });
-      vi.spyOn(childProcess, "spawn").mockImplementation(() => child as unknown as childProcess.ChildProcess);
-      syncBuiltinESMExports();
-
-      const state: RunState = {
-        id: "close-cascade",
-        agent: "tester",
-        prompt: "test",
-        sessionId: "sub_close_cascade",
-        status: "pending",
-        finalText: "",
-        textTail: "",
-        thinkingTail: "",
-        stderrTail: "",
-        tools: [],
-        usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0, ctxTokens: 0, turns: 0 },
-      };
-      const result = runPi(dir, "test", {}, state, () => {});
-      child.stdout.write(JSON.stringify({
+      child.writeEvent({
         type: "message_end",
         message: { role: "assistant", content: [{ type: "text", text: "done" }] },
-      }) + "\n");
-      child.emit("close", 0);
+      });
+      child.emitClose(0);
 
       await expect(result).resolves.toMatchObject({ failed: false });
       expect(existsSync(bgJournal)).toBe(false);
       expect(existsSync(bgPid)).toBe(false);
     } finally {
-      child?.emit("close", 0);
-      vi.restoreAllMocks();
-      syncBuiltinESMExports();
-      for (const path of [bgJournal, bgPid, bgLog]) rmSync(path, { force: true });
       rmSync(dir, { recursive: true, force: true });
     }
   });

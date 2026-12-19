@@ -1,14 +1,10 @@
-import { spawn } from "node:child_process";
 import { cleanupWorktree, createWorktree, describeWorktreeOutcome, discardWorktree, pruneWorktrees, sweepOrphanedWorktrees, type WorktreeCleanupResult } from "./worktree.js";
-import { chmodSync, readdirSync, readFileSync, realpathSync, mkdirSync, mkdtempSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { readdirSync, readFileSync, realpathSync, mkdtempSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { randomBytes } from "node:crypto";
-import { basename, dirname, isAbsolute, join, resolve } from "node:path";
-import { StringDecoder } from "node:string_decoder";
-import { tmpdir } from "node:os";
-import { getPackageDir, type ExtensionAPI, type ExtensionCommandContext, type MessageRenderer } from "@earendil-works/pi-coding-agent";
+import { join, resolve } from "node:path";
+import { type ExtensionAPI, type ExtensionCommandContext, type MessageRenderer } from "@earendil-works/pi-coding-agent";
 import { Box, Text } from "@earendil-works/pi-tui";
 import {
-  DEFAULT_STALL_TIMEOUT_MS,
   ROSTER_SECTION,
   buildAgentRosterText,
   buildSubagentPrompt,
@@ -19,7 +15,6 @@ import {
   resolveRunConfig,
   runSubagentConfigCommand,
   splitModelThinking,
-  type PiRunConfig,
 } from "./roles.js";
 import {
   registerBackgroundWork,
@@ -32,16 +27,25 @@ import {
   type ManagedCompletionController,
 } from "../shared/completion-delivery.js";
 import {
-  createKillRetryScheduler,
   createProcessSupervisor,
-  EMPTY_KILL_RESULT,
   ensurePrivateDir,
   ORPHAN_RUN_DIR_PATTERN,
-  processSupervisor,
-  registerProcessExitRegistry,
+  SESSION_ID_PATTERN,
   subagentOrphanDir,
-  type KillOwnedBackgroundResult,
 } from "../shared/process-supervision.js";
+import {
+  rpcRunner,
+  type LimitReason,
+  type ProgressDetails,
+  type RunLimit,
+  type RunState,
+  type SteerDisposition,
+  type SubagentRunControl,
+  type ToolTrace,
+  type Usage,
+} from "./rpc-runner.js";
+
+export type { LimitReason, ProgressDetails, RunLimit, RunState, RunStatus, SteerDisposition, SubagentRunControl, ToolStatus, ToolTrace, Usage } from "./rpc-runner.js";
 
 const BACK = "Back";
 const VIEW_STATUS = "View status & output";
@@ -228,47 +232,11 @@ export interface SubagentTaskItem {
 }
 
 // ── Constants ─────────────────────────────────────────────────────────
-const MAX_TAIL = 256 * 1024;
-const MAX_TOOL_ARG_CHARS = 2048;
-const MAX_TOOLS = 256;
-const ABORT_KILL_GRACE_MS = 1500;
-const POST_EXIT_PIPE_GRACE_MS = 150;
-
-// Active Subagent children live in a process-global map so /reload and a second module copy
-// share them. On normal process exit (no session_shutdown), kill them synchronously on POSIX
-// and best-effort on Windows instead of leaving orphaned child Pi processes behind.
-const ACTIVE_CHILDREN_KEY = Symbol.for("pi-subagent.active-children");
-const CHILD_EXIT_HOOK_KEY = Symbol.for("pi-subagent.exit-hook");
-const activeSubagentChildren = registerProcessExitRegistry<number | undefined>(
-  ACTIVE_CHILDREN_KEY,
-  CHILD_EXIT_HOOK_KEY,
-  (childStartMs, pid) => {
-    try { processSupervisor.killOwnedBackgroundTasksSync(pid, { ownerStartMs: childStartMs }); } catch {}
-    processSupervisor.killTreeOnExit(pid);
-  },
-);
-const THROTTLE_MS = 300;
-const MAX_FALLBACK_OUTPUT_CHARS = 8192;
-
-/** Child events that count as progress for the stall watchdog. */
-const PROGRESS_EVENTS: ReadonlySet<string> = new Set([
-  "agent_start", "turn_start", "message_start", "message_update", "message_end",
-  "tool_execution_start", "tool_execution_update", "tool_execution_end", "auto_retry_start",
-]);
 const SETTLED_HISTORY_LIMIT = 100;
-const RESULT_FILE_CHAR_THRESHOLD = 40_000;
-
-let toolCallCounter = 0;
 
 // ── State types ───────────────────────────────────────────────────────
-export type RunStatus =
-  "pending" | "running" | "succeeded" | "failed" | "cancelled";
-/** Why an Async Run ended at a budget limit (ADR 0002): a resumable failure, never a cancel. */
-export type LimitReason = "max_turns" | "timeout" | "stall" | "interrupted";
 /** A run-level budget; every field is optional (ADR 0002: no defaults). */
 export type SubagentBudget = { maxTurns?: number; timeoutMs?: number; stallTimeoutMs?: number };
-/** Why a run failed at a budget limit, with the parent-facing sentence for it. */
-export type RunLimit = { reason: LimitReason; text: string };
 /** Additive status.json flag per limit reason (pi-subagents vocabulary; "interrupted" is ours). */
 const LIMIT_FLAG: Record<LimitReason, string> = {
   max_turns: "turnBudgetExceeded",
@@ -276,84 +244,13 @@ const LIMIT_FLAG: Record<LimitReason, string> = {
   stall: "stalled",
   interrupted: "interrupted",
 };
-/** Short label for error messages. */
-const LIMIT_LABEL: Record<LimitReason, string> = {
-  max_turns: "reached max turns",
-  timeout: "timed out",
-  stall: "stalled",
-  interrupted: "was interrupted",
-};
 /** The role a Continuation Message launches with when the settled task carries none. */
 const FALLBACK_ROLE = "general";
-export type ToolStatus = "running" | "succeeded" | "failed";
-
-export interface Usage {
-  input: number;
-  output: number;
-  cacheRead: number;
-  cacheWrite: number;
-  cost: number;
-  ctxTokens: number;
-  turns: number;
-}
-
-export interface ToolTrace {
-  id: string;
-  name: string;
-  args: string;
-  status: ToolStatus;
-  startedAt: number;
-  finishedAt?: number;
-}
-
-export interface RunState {
-  id: string;
-  agent: string;
-  prompt: string;
-  sessionId: string;
-  /** Child process cwd; with sessionId it locates the persisted session log. */
-  cwd?: string;
-  /** Effective config directory passed to the child. */
-  agentDir?: string;
-  step?: number;
-  status: RunStatus;
-  limitReason?: LimitReason;
-  startedAt?: number;
-  finishedAt?: number;
-  finalText: string;
-  textTail: string;
-  thinkingTail: string;
-  stderrTail: string;
-  tools: ToolTrace[];
-  usage: Usage;
-  model?: string;
-  thinking?: string;
-  errorMessage?: string;
-}
-
-export interface ProgressDetails {
-  kind: "subagent-progress";
-  agent: string;
-  startedAt: number;
-  updatedAt: number;
-  final: boolean;
-  runs: RunState[];
-}
-
-function activeRun(d: ProgressDetails): RunState | undefined {
-  return d.runs.find((r) => r.status === "running") ?? d.runs.at(-1);
-}
 
 function modelLabel(r: RunState): string | undefined {
   const { model, thinking } = splitModelThinking(r.model, r.thinking);
   if (!model) return undefined;
   return thinking && thinking !== "off" ? `${model}(${thinking})` : model;
-}
-
-function applyRunConfig(r: RunState, cfg: PiRunConfig) {
-  const parsed = splitModelThinking(cfg.model, cfg.thinking);
-  r.model = parsed.model;
-  r.thinking = parsed.thinking;
 }
 
 /**
@@ -366,7 +263,7 @@ function applyRunConfig(r: RunState, cfg: PiRunConfig) {
 // pi only appends new files there, so the directory mtime is a sound freshness check.
 const sessionDirListings = new Map<string, { mtimeMs: number; files: string[] }>();
 
-export function listSessionDir(dir: string): string[] | undefined {
+function listSessionDir(dir: string): string[] | undefined {
   try {
     const mtimeMs = statSync(dir).mtimeMs;
     const cached = sessionDirListings.get(dir);
@@ -427,7 +324,7 @@ function writeJsonAtomic(path: string, value: unknown): void {
 }
 
 /** Parses a JSON object file; undefined when missing, unreadable, or not an object. */
-export function readJsonFile(path: string): JsonObject | undefined {
+function readJsonFile(path: string): JsonObject | undefined {
   try {
     const parsed: unknown = JSON.parse(readFileSync(path, "utf8"));
     return isObj(parsed) ? parsed : undefined;
@@ -442,26 +339,6 @@ function isObj(v: unknown): v is JsonObject {
 
 function str(v: unknown): string | null {
   return typeof v === "string" && v.trim() ? v.trim() : null;
-}
-
-function num(v: unknown): number {
-  return typeof v === "number" && Number.isFinite(v) ? v : 0;
-}
-
-export function readText(p: string): string {
-  try {
-    return readFileSync(p, "utf-8");
-  } catch {
-    return "";
-  }
-}
-
-export function exists(p: string): boolean {
-  try {
-    return statSync(p).isFile();
-  } catch {
-    return false;
-  }
 }
 
 function fmtDur(ms: number): string {
@@ -489,76 +366,14 @@ function fmtUsage(u: Usage, m?: string): string {
   return p.join(" ");
 }
 
-function appendTail(cur: string, next: string, max: number): string {
-  if (!next) return cur;
-  const c = cur + next;
-  return c.length <= max ? c : c.slice(-max);
-}
-
-function extractText(content: unknown): string {
-  if (typeof content === "string") return content;
-  if (!Array.isArray(content)) return "";
-  return content
-    .map((b) =>
-      isObj(b) && b.type === "text" && typeof b.text === "string" ? b.text : "",
-    )
-    .join("");
-}
-
-function extractThinking(content: unknown): string {
-  if (!Array.isArray(content)) return "";
-  return content
-    .map((b) =>
-      isObj(b) && b.type === "thinking" && typeof b.thinking === "string"
-        ? b.thinking
-        : "",
-    )
-    .join("\n");
-}
-
-function newUsage(): Usage {
-  return {
-    input: 0,
-    output: 0,
-    cacheRead: 0,
-    cacheWrite: 0,
-    cost: 0,
-    ctxTokens: 0,
-    turns: 0,
-  };
-}
-
-function newRun(
-  id: string,
-  agent: string,
-  prompt: string,
-  sessionId: string,
-  step?: number,
-): RunState {
-  return {
-    id,
-    agent,
-    prompt: oneLine(prompt, 120) || "(empty)",
-    sessionId,
-    step,
-    status: "pending",
-    finalText: "",
-    textTail: "",
-    thinkingTail: "",
-    stderrTail: "",
-    tools: [],
-    usage: newUsage(),
-  };
-}
-
 function cloneProgress(d: ProgressDetails): ProgressDetails {
   return {
     ...d,
-    runs: d.runs.map((r) => ({
-      ...r,
-      tools: r.tools.map((t) => ({ ...t })),
-      usage: { ...r.usage },
-    })),
+    run: {
+      ...d.run,
+      tools: d.run.tools.map((t) => ({ ...t })),
+      usage: { ...d.run.usage },
+    },
   };
 }
 
@@ -567,29 +382,6 @@ function oneLine(v: unknown, max = 80): string {
     .replace(/\s+/g, " ")
     .trim()
     .slice(0, max);
-}
-
-function summarizeToolArgs(name: string, args: unknown): string {
-  const a = isObj(args) ? args : {};
-  const summary: JsonObject = {};
-  if ("path" in a) summary.path = oneLine(a.path, 240);
-  if ("file_path" in a) summary.file_path = oneLine(a.file_path, 240);
-  if ("command" in a) summary.command = oneLine(a.command, 240);
-  if ("pattern" in a) summary.pattern = oneLine(a.pattern, 120);
-  if ("limit" in a) summary.limit = a.limit;
-  if ("offset" in a) summary.offset = a.offset;
-  if ("url" in a) summary.url = oneLine(a.url, 120);
-  if ("query" in a) summary.query = oneLine(a.query, 120);
-  if (name === "edit" && Array.isArray(a.edits))
-    summary.edits = `${a.edits.length} edit(s)`;
-  if (name === "write" && "content" in a)
-    summary.content = `<${String(a.content ?? "").length} chars>`;
-  const json = JSON.stringify(
-    Object.keys(summary).length ? summary : { tool: name },
-  );
-  return json.length <= MAX_TOOL_ARG_CHARS
-    ? json
-    : json.slice(0, MAX_TOOL_ARG_CHARS);
 }
 
 function toolArgs(t: ToolTrace): JsonObject {
@@ -613,235 +405,6 @@ function toolBrief(t: ToolTrace): string {
   if (t.name === "web_search") return `search: ${oneLine(a.query, 50)}`;
   if (t.name === "web_fetch") return `fetch: ${oneLine(a.url, 60)}`;
   return oneLine(t.name, 50);
-}
-
-// ── Pi CLI Resolution ─────────────────────────────────────────────────
-function findPiCliFromDir(startDir: string): string | undefined {
-  let dir = startDir;
-  for (;;) {
-    try {
-      const pkg = JSON.parse(readText(join(dir, "package.json")));
-      if (isObj(pkg) && pkg.name === "@earendil-works/pi-coding-agent") {
-        const bin = isObj(pkg.bin) ? str(pkg.bin.pi) ?? str(Object.values(pkg.bin)[0]) : str(pkg.bin);
-        const candidates = [
-          ...(bin && /\.[cm]?js$/i.test(bin) ? [resolve(dir, bin)] : []),
-          join(dir, "dist", "bundle", "cli.js"),
-          join(dir, "dist", "cli.js"),
-        ];
-        return candidates.find(exists);
-      }
-    } catch {}
-    const parent = dirname(dir);
-    if (parent === dir) return undefined;
-    dir = parent;
-  }
-}
-
-export function resolvePiCli(): { command: string; args: string[] } {
-  const envCli = str(process.env.PI_CLI_JS);
-  if (envCli) {
-    const p = resolve(envCli);
-    if (!exists(p)) throw new Error(`PI_CLI_JS missing: ${p}`);
-    return { command: process.execPath, args: [p] };
-  }
-  const entry = str(process.argv[1]) ? resolve(process.argv[1]!) : undefined;
-  for (const candidate of [entry, (() => { try { return entry ? realpathSync(entry) : undefined; } catch { return undefined; } })()]) {
-    if (!candidate || !exists(candidate)) continue;
-    if (/^cli\.[cm]?js$/i.test(basename(candidate))) return { command: process.execPath, args: [candidate] };
-    if (/^(?:rpc-entry|cli-runtime)\.[cm]?js$/i.test(basename(candidate)) && exists(join(dirname(candidate), "cli.js"))) {
-      return { command: process.execPath, args: [join(dirname(candidate), "cli.js")] };
-    }
-    const found = findPiCliFromDir(dirname(candidate));
-    if (found) return { command: process.execPath, args: [found] };
-  }
-  if (process.env.PI_CODING_AGENT === "true" && (entry === resolve(process.execPath) || Boolean(process.versions.bun))) {
-    return { command: process.execPath, args: [] };
-  }
-  try {
-    const pkgCli = findPiCliFromDir(getPackageDir());
-    if (pkgCli) return { command: process.execPath, args: [pkgCli] };
-  } catch {}
-  throw new Error("Cannot resolve Pi CLI entry from the current process; set PI_CLI_JS to the Pi cli.js path");
-}
-
-export function buildPiArgs(cfg: PiRunConfig): string[] {
-  const args = ["--mode", "rpc"];
-  if (cfg.name) args.push("--name", cfg.name);
-  // Defense in depth for the argv boundary (audit BYTE-4 #18): normalizeTask
-  // already gates the tool input; this guards any other caller.
-  if (cfg.resumeSession) {
-    if (!SESSION_ID_PATTERN.test(cfg.resumeSession)) {
-      throw new Error("Invalid resume session id: refusing to pass it to the child process.");
-    }
-    args.push("--session", cfg.resumeSessionFile ?? cfg.resumeSession);
-  } else if (cfg.sessionId) {
-    if (!SESSION_ID_PATTERN.test(cfg.sessionId)) {
-      throw new Error("Invalid session id: refusing to pass it to the child process.");
-    }
-    args.push("--session-id", cfg.sessionId);
-  }
-
-  if (cfg.model) {
-    // A thinking level is a real level, "off" included: appending it is what makes
-    // inheritance faithful when the parent session sits at off. pi clamps the
-    // requested level to the child model's supported set.
-    args.push(
-      "--model",
-      cfg.thinking && !cfg.model.includes(":")
-        ? `${cfg.model}:${cfg.thinking}`
-        : cfg.model,
-    );
-  } else if (cfg.thinking) {
-    args.push("--thinking", cfg.thinking);
-  }
-  if (cfg.tools) {
-    if (cfg.tools.length === 0) args.push("--no-tools");
-    else args.push("--tools", cfg.tools.join(","));
-  }
-  return args;
-}
-
-// ── Event parsing ─────────────────────────────────────────────────────
-
-export function parseJsonEvent(line: string): JsonObject | null {
-  const t = line.trim();
-  if (!t) return null;
-  const i = t.indexOf("{");
-  if (i < 0) return null;
-  try {
-    const p = JSON.parse(t.slice(i));
-    return isObj(p) ? p : null;
-  } catch {
-    return null;
-  }
-}
-
-export function applyEvent(r: RunState, evt: JsonObject): boolean {
-  const type = typeof evt.type === "string" ? evt.type : "";
-  if (!type) return false;
-  if (type === "agent_start" || type === "turn_start") {
-    r.status = "running";
-    r.startedAt ??= Date.now();
-    return true;
-  }
-  if (type === "message_update") {
-    const ae = isObj(evt.assistantMessageEvent)
-      ? evt.assistantMessageEvent
-      : null;
-    if (!ae || typeof ae.delta !== "string") return false;
-    if (ae.type === "thinking_delta") {
-      r.thinkingTail = appendTail(r.thinkingTail, ae.delta, MAX_TAIL);
-      return true;
-    }
-    if (ae.type === "text_delta") {
-      r.textTail = appendTail(r.textTail, ae.delta, MAX_TAIL);
-      return true;
-    }
-    return false;
-  }
-  if (type === "message_end" && isObj(evt.message)) {
-    const msg = evt.message;
-    if (msg.role !== "assistant") return false;
-    r.usage.turns += 1;
-    const u = isObj(msg.usage) ? msg.usage : null;
-    const cost = isObj(u?.cost) ? u.cost : null;
-    r.usage.input += num(u?.input);
-    r.usage.output += num(u?.output);
-    r.usage.cacheRead += num(u?.cacheRead);
-    r.usage.cacheWrite += num(u?.cacheWrite);
-    r.usage.cost += num(cost?.total);
-    r.usage.ctxTokens = num(u?.totalTokens);
-    r.thinkingTail = appendTail("", extractThinking(msg.content), MAX_TAIL);
-    r.finalText = extractText(msg.content);
-    r.textTail = appendTail("", r.finalText, MAX_TAIL);
-    if (typeof msg.model === "string") {
-      const parsed = splitModelThinking(msg.model, r.thinking);
-      r.model = parsed.model;
-      r.thinking = parsed.thinking;
-    }
-    r.errorMessage = str(msg.errorMessage) ??
-      (msg.stopReason === "error" || msg.stopReason === "aborted" ? `Assistant ${msg.stopReason}` : undefined);
-    return true;
-  }
-  if (type === "tool_execution_start") {
-    const id =
-      typeof evt.toolCallId === "string"
-        ? evt.toolCallId
-        : `t_${Date.now()}_${++toolCallCounter}`;
-    const name = typeof evt.toolName === "string" ? evt.toolName : "tool";
-    const args = summarizeToolArgs(name, evt.args);
-    const existing = r.tools.findIndex((t) => t.id === id);
-    if (existing >= 0) {
-      r.tools[existing] = { ...r.tools[existing]!, args, status: "running" };
-    } else {
-      r.tools.push({
-        id,
-        name,
-        args,
-        status: "running",
-        startedAt: Date.now(),
-      });
-    }
-    if (r.tools.length > MAX_TOOLS) {
-      r.tools.splice(0, r.tools.length - MAX_TOOLS);
-    }
-    return true;
-  }
-  if (type === "tool_execution_end") {
-    const id = typeof evt.toolCallId === "string" ? evt.toolCallId : "";
-    const idx = r.tools.findIndex((t) => t.id === id);
-    if (idx >= 0) {
-      r.tools[idx] = {
-        ...r.tools[idx]!,
-        status: evt.isError ? "failed" : "succeeded",
-        finishedAt: Date.now(),
-      };
-    }
-    return true;
-  }
-  return false;
-}
-
-function finalize(r: RunState, fallback: string): string {
-  return r.finalText || fallback.trim() || r.stderrTail.trim();
-}
-
-function finalizeError(r: RunState, error: string): string {
-  const reason = error.trim();
-  const partial = r.finalText || r.textTail.trim();
-  return partial && reason ? `${partial}\n\n${reason}` : partial || finalize(r, reason);
-}
-
-function deliverFinalResult(r: RunState, fallback: string): string {
-  const output = finalize(r, fallback);
-  if (r.finalText.length < RESULT_FILE_CHAR_THRESHOLD) return output;
-  let dir: string | undefined;
-  try {
-    dir = mkdtempSync(join(tmpdir(), "pi-subagent-result-"));
-    chmodSync(dir, 0o700);
-    const file = join(dir, "result.md");
-    writeFileSync(file, output, { encoding: "utf-8", mode: 0o600, flag: "wx" });
-    return `Complete subagent report (${output.length} characters): ${file}\nRead this file for the complete, untruncated result.`;
-  } catch (error) {
-    if (dir) rmSync(dir, { recursive: true, force: true });
-    throw new Error("Could not write complete subagent result file: " + (error instanceof Error ? error.message : String(error)));
-  }
-}
-
-
-
-/**
- * Environment for a child pi process: the parent's environment, plus the user's
- * `subagent.env` pass-through. `PI_SUBAGENT_CHILD` is applied last on purpose —
- * it is this extension's recursion guard and must not be overridable from
- * settings, or a child would load this extension again and recurse.
- */
-export function buildChildEnv(cfg?: PiRunConfig): NodeJS.ProcessEnv {
-  return {
-    ...process.env,
-    ...cfg?.env,
-    PI_SUBAGENT_CHILD: "1",
-  };
 }
 
 // ── Orphan reaper (SIGKILL/crash) ─────────────────────────────────────
@@ -965,604 +528,10 @@ function finalizeInterruptedRun(runDir: string): void {
   writeJsonAtomic(statusPath, { ...status, state: "failed", partial: true, limitReason: "interrupted", endedAt: Date.now() });
 }
 
-// ── Subprocess runner ─────────────────────────────────────────────────
-export type SteerDisposition = "delivered" | "queued" | "handled";
-
 function formatSteerReceipt(taskId: string, disposition: SteerDisposition): string {
   if (disposition === "delivered") return `Delivered steering to ${taskId}.`;
   if (disposition === "handled") return `Steering handled by ${taskId}.`;
   return `Steering queued for ${taskId}; delivery was not observed within 3 seconds. The model may not have consumed it yet.`;
-}
-
-export interface SubagentRunControl {
-  steer(message: string): Promise<SteerDisposition>;
-}
-
-const STEER_ACK_TIMEOUT_MS = 3_000;
-const STEER_COMMAND_TIMEOUT_MS = 3_000;
-
-export function runPi(
-  cwd: string,
-  prompt: string,
-  cfg: PiRunConfig,
-  state: RunState,
-  emit: (force?: boolean) => void,
-  signal?: AbortSignal,
-  onControl?: (control: SubagentRunControl) => void,
-): Promise<{ output: string; failed: boolean; limit?: RunLimit }> {
-  return new Promise((resolve) => {
-    if (signal?.aborted) {
-      state.status = "cancelled";
-      state.errorMessage = "cancelled";
-      state.finishedAt = Date.now();
-      emit();
-      resolve({ output: "cancelled", failed: true });
-      return;
-    }
-    const inv = resolvePiCli();
-    const childEnv = buildChildEnv(cfg);
-    const targetCwd = cfg.cwd || cwd;
-    state.cwd = targetCwd;
-    const isWin = process.platform === "win32";
-    const cli = spawn(inv.command, [...inv.args, ...buildPiArgs(cfg)], {
-      cwd: targetCwd,
-      env: childEnv,
-      stdio: ["pipe", "pipe", "pipe"],
-      windowsHide: true,
-      detached: !isWin,
-    });
-    const journal = cli.pid === undefined ? undefined : processSupervisor.writeSubagentJournal(state.sessionId, cli.pid, cfg.resumeSessionFile);
-    if (cli.pid !== undefined) activeSubagentChildren.set(cli.pid, journal?.childStartMs);
-    const unregisterChild = () => {
-      if (cli.pid !== undefined) activeSubagentChildren.delete(cli.pid);
-    };
-    const cleanupJournal = () => {
-      if (journal) processSupervisor.removeSubagentJournal(journal);
-    };
-    cli.on("error", () => {
-      unregisterChild();
-      cleanupJournal();
-    });
-    const stdoutDecoder = new StringDecoder("utf-8");
-    const stderrDecoder = new StringDecoder("utf-8");
-    let stdoutTail = "";
-    let buf = "";
-    let settled = false;
-    let aborted = false;
-    let streamError: string | undefined;
-    let agentSettledSeen = false;
-    let finalStop = false;
-    let assistantMessageSeen = false;
-    let stdinClosed = false;
-    let commandCounter = 0;
-    let killTimer: ReturnType<typeof setTimeout> | null = null;
-    let timeoutTimer: ReturnType<typeof setTimeout> | null = null;
-    let closeGraceTimer: ReturnType<typeof setTimeout> | null = null;
-    let closeHandled = false;
-    let exitCodeFromEvent: number | null | undefined;
-    let backgroundCleanup: Promise<KillOwnedBackgroundResult> = Promise.resolve(EMPTY_KILL_RESULT);
-    const stopChildBackgroundTasks = (): Promise<KillOwnedBackgroundResult> => {
-      const pid = cli.pid;
-      if (pid === undefined) return backgroundCleanup;
-      backgroundCleanup = backgroundCleanup.then(async (previous) => {
-        try {
-          const next = await processSupervisor.killOwnedBackgroundTasks(pid, { ownerStartMs: journal?.childStartMs });
-          return { killed: previous.killed + next.killed, pending: next.pending };
-        } catch {
-          return { killed: previous.killed, pending: previous.pending };
-        }
-      });
-      return backgroundCleanup;
-    };
-    const backgroundRetry = createKillRetryScheduler(() => {
-      void stopChildBackgroundTasks().then((result) => {
-        if (result.pending === 0) cleanupJournal();
-        else backgroundRetry.schedule();
-      });
-    });
-    const retryChildBackgroundTasks = () => {
-      backgroundRetry.schedule();
-    };
-    const pendingCommands = new Map<string, {
-      resolve: (event: JsonObject) => void;
-      reject: (error: Error) => void;
-      timer?: ReturnType<typeof setTimeout>;
-    }>();
-    let activeSteer: {
-      wireMessage: string;
-      accepted: boolean;
-      delivered: boolean;
-      finished: boolean;
-      resolve: (disposition: SteerDisposition) => void;
-      reject: (error: Error) => void;
-      ackTimer?: ReturnType<typeof setTimeout>;
-    } | undefined;
-    let steerChain: Promise<void> = Promise.resolve();
-
-    const timeoutMs = cfg.timeoutMs;
-    const maxTurns = cfg.maxTurns;
-
-    const childDead = () => cli.exitCode !== null || cli.signalCode !== null;
-    const treeAlive = () => {
-      if (cli.pid === undefined) return false;
-      if (isWin) return !childDead();
-      return processSupervisor.probeGroup(cli.pid) !== "dead";
-    };
-    const killFallback = (why: string): void => {
-      try {
-        if (cli.kill("SIGKILL")) return;
-        state.stderrTail = appendTail(
-          state.stderrTail,
-          `\n[subagent] kill fallback failed (${why}): cli.kill returned false\n`,
-          MAX_TAIL,
-        );
-      } catch (e) {
-        state.stderrTail = appendTail(
-          state.stderrTail,
-          `\n[subagent] kill fallback failed (${why}): ${e instanceof Error ? e.message : String(e)}\n`,
-          MAX_TAIL,
-        );
-      }
-      emit();
-    };
-    const killTree = (sig: "SIGTERM" | "SIGKILL" = "SIGTERM"): void => {
-      const pid = cli.pid;
-      if (pid === undefined || (isWin && childDead())) return;
-      try {
-        if (isWin) {
-          spawn("taskkill", ["/pid", String(pid), "/T", "/F"], {
-            stdio: "ignore",
-            windowsHide: true,
-          }).on("error", (e) => killFallback(`taskkill: ${e.message}`))
-            .on("close", (code) => {
-              if (code !== 0 && !childDead()) killFallback(`taskkill exited ${code ?? "?"}`);
-            });
-        } else {
-          try {
-            process.kill(-pid, sig);
-          } catch {
-            if (!childDead()) killFallback(`process.kill(-pid, ${sig})`);
-          }
-        }
-      } catch {
-        killFallback("killTree");
-      }
-    };
-
-    const killSequence = (): void => {
-      killTree("SIGTERM");
-      const escalate = () => {
-        killTimer = setTimeout(() => {
-          killTimer = null;
-          if (!aborted || settled) return;
-          if (!treeAlive()) return;
-          killTree("SIGKILL");
-          if (treeAlive()) escalate();
-        }, ABORT_KILL_GRACE_MS);
-        killTimer?.unref?.();
-      };
-      escalate();
-    };
-
-    const finishSteer = (disposition: SteerDisposition) => {
-      const pending = activeSteer;
-      if (!pending || pending.finished) return;
-      pending.finished = true;
-      if (pending.ackTimer) clearTimeout(pending.ackTimer);
-      activeSteer = undefined;
-      pending.resolve(disposition);
-    };
-
-    const failSteer = (error: Error) => {
-      const pending = activeSteer;
-      if (!pending || pending.finished) return;
-      pending.finished = true;
-      if (pending.ackTimer) clearTimeout(pending.ackTimer);
-      activeSteer = undefined;
-      pending.reject(error);
-    };
-
-    const rejectPendingCommands = (error: Error) => {
-      for (const pending of pendingCommands.values()) {
-        if (pending.timer) clearTimeout(pending.timer);
-        pending.reject(error);
-      }
-      pendingCommands.clear();
-    };
-
-    const closeStdin = () => {
-      if (stdinClosed || aborted) return;
-      stdinClosed = true;
-      cli.stdin?.end();
-    };
-
-    // A child's dialogs have no answerer but this launcher, and an unanswered
-    // `extension_ui_request` blocks the whole run (docs/agents/host-api.md,
-    // "Headless child sessions"). Dismiss every request, whatever its method; Pi
-    // drops a response to an id it is not waiting on (`notify`, `setStatus`).
-    const dismissExtensionUiRequest = (id: string): void => {
-      if (stdinClosed || aborted || childDead()) return;
-      try {
-        cli.stdin?.write(`${JSON.stringify({ type: "extension_ui_response", id, cancelled: true })}\n`);
-      } catch {
-        // A dead child's stdin is reported through the normal close path.
-      }
-    };
-
-    const sendCommand = (command: JsonObject, timeoutMs?: number): Promise<JsonObject> => {
-      if (stdinClosed || aborted || childDead()) {
-        return Promise.reject(new Error("Subagent is no longer accepting RPC commands."));
-      }
-      const id = String(command.id ?? "");
-      return new Promise((resolveCommand, rejectCommand) => {
-        const timer = timeoutMs === undefined ? undefined : setTimeout(() => {
-          pendingCommands.delete(id);
-          rejectCommand(new Error(`Timed out waiting for Pi to accept ${String(command.type)} command.`));
-        }, timeoutMs);
-        timer?.unref?.();
-        pendingCommands.set(id, { resolve: resolveCommand, reject: rejectCommand, timer });
-        try {
-          cli.stdin?.write(`${JSON.stringify(command)}\n`, "utf8", (error) => {
-            if (!error) return;
-            const pending = pendingCommands.get(id);
-            if (!pending) return;
-            pendingCommands.delete(id);
-            if (pending.timer) clearTimeout(pending.timer);
-            pending.reject(error);
-          });
-          if (!cli.stdin) throw new Error("Pi stdin is unavailable.");
-        } catch (error) {
-          const pending = pendingCommands.get(id);
-          pendingCommands.delete(id);
-          if (pending?.timer) clearTimeout(pending.timer);
-          rejectCommand(error instanceof Error ? error : new Error(String(error)));
-        }
-      });
-    };
-
-    const steerNow = async (message: string): Promise<SteerDisposition> => {
-      if (agentSettledSeen || aborted || stdinClosed || childDead()) {
-        throw new Error("Subagent is no longer running; send a Continuation Message with subagent_steer instead.");
-      }
-      const id = `steer-${++commandCounter}`;
-      // Pi's user message_end has no command id. A unique wire marker prevents a
-      // late delivery from acknowledging a later steer with identical text.
-      const wireMessage = `[subagent-steer:${id}]\n${message}`;
-      const dispositionPromise = new Promise<SteerDisposition>((resolveSteer, rejectSteer) => {
-        activeSteer = { wireMessage, accepted: false, delivered: false, finished: false, resolve: resolveSteer, reject: rejectSteer };
-      });
-      // Settlement can reject this while sendCommand is still awaited. Mark the
-      // rejection as observed now; the caller still receives it after that await.
-      void dispositionPromise.catch(() => undefined);
-      try {
-        const response = await sendCommand({ id, type: "steer", message: wireMessage }, STEER_COMMAND_TIMEOUT_MS);
-        const pending = activeSteer;
-        if (!pending || pending.finished || pending.wireMessage !== wireMessage) return dispositionPromise;
-        if (response.success !== true) {
-          failSteer(new Error(str(response.error) ?? "Pi rejected the steering message."));
-          return dispositionPromise;
-        }
-        const disposition = isObj(response.data) ? str(response.data.disposition) : undefined;
-        if (disposition === "handled") {
-          finishSteer("handled");
-          return dispositionPromise;
-        }
-        pending.accepted = true;
-        if (pending.delivered) {
-          finishSteer("delivered");
-          return dispositionPromise;
-        }
-        pending.ackTimer = setTimeout(() => finishSteer("queued"), STEER_ACK_TIMEOUT_MS);
-        pending.ackTimer.unref?.();
-      } catch (error) {
-        failSteer(error instanceof Error ? error : new Error(String(error)));
-      }
-      return dispositionPromise;
-    };
-
-    const steer = (message: string): Promise<SteerDisposition> => {
-      const result = steerChain.then(() => steerNow(message));
-      steerChain = result.then(() => undefined, () => undefined);
-      return result;
-    };
-
-    const onAbort = () => abort();
-    const done = (v: { output: string; failed: boolean; limit?: RunLimit }) => {
-      if (settled) return;
-      settled = true;
-      if (timeoutTimer) clearTimeout(timeoutTimer);
-      if (killTimer) { clearTimeout(killTimer); killTimer = null; }
-      if (closeGraceTimer) { clearTimeout(closeGraceTimer); closeGraceTimer = null; }
-      disarmStall();
-      signal?.removeEventListener("abort", onAbort);
-      emit();
-      resolve(v);
-    };
-
-    const fallbackOutput = () => {
-      if (assistantMessageSeen) return state.finalText;
-      const raw = stdoutTail || state.stderrTail;
-      return raw.length > MAX_FALLBACK_OUTPUT_CHARS
-        ? `[truncated output]\n${raw.slice(-MAX_FALLBACK_OUTPUT_CHARS)}`
-        : raw;
-    };
-
-    // A budget limit is a resumable failure (ADR 0002): the partial output is kept and the
-    // parent continues the same child session with a Continuation Message (subagent_steer).
-    const limitResult = (reason: LimitReason): {
-      output: string;
-      failed: boolean;
-      limit: RunLimit;
-    } => {
-      const elapsedMs = Math.max(
-        0,
-        (state.finishedAt ?? Date.now()) - (state.startedAt ?? 0),
-      );
-      const text =
-        reason === "timeout"
-          ? `timed out after ${fmtDur(elapsedMs)} (limit: ${timeoutMs === undefined ? "unset" : fmtDur(timeoutMs)}, turns: ${state.usage.turns})`
-          : reason === "stall"
-            ? `stalled: no progress for ${fmtDur(stallTimeoutMs)} (turns: ${state.usage.turns})`
-            : `reached maximum limit of ${maxTurns ?? 0} turns (turns: ${state.usage.turns})`;
-      return { output: finalize(state, fallbackOutput()), failed: true, limit: { reason, text } };
-    };
-
-    const abort = (reason?: LimitReason) => {
-      if (aborted) return;
-      aborted = true;
-      void stopChildBackgroundTasks();
-      const error = new Error(reason ? `Subagent ${LIMIT_LABEL[reason]}.` : "Subagent is stopping.");
-      failSteer(error);
-      rejectPendingCommands(error);
-      if (reason) state.limitReason = reason;
-      disarmStall();
-      killSequence();
-    };
-
-    // Stall watchdog: re-armed on every progress event. While a tool is executing the child
-    // is silent by design, so the window is paused between tool_execution_start and end.
-    const stallTimeoutMs = cfg.stallTimeoutMs ?? DEFAULT_STALL_TIMEOUT_MS;
-    let stallTimer: ReturnType<typeof setTimeout> | null = null;
-    let activeToolExecs = 0;
-    const disarmStall = () => {
-      if (stallTimer) clearTimeout(stallTimer);
-      stallTimer = null;
-    };
-    const armStall = () => {
-      disarmStall();
-      if (stallTimeoutMs === 0 || aborted) return;
-      stallTimer = setTimeout(() => abort("stall"), stallTimeoutMs);
-      stallTimer?.unref?.();
-    };
-    const noteProgress = () => {
-      if (activeToolExecs > 0) disarmStall();
-      else armStall();
-    };
-
-    const startedAt = Date.now();
-    if (timeoutMs !== undefined) {
-      // After agent_settled the outcome is decided; a lingering process is just killed.
-      timeoutTimer = setTimeout(() => (agentSettledSeen ? killSequence() : abort("timeout")), timeoutMs);
-      timeoutTimer?.unref?.();
-    }
-    armStall();
-
-    signal?.addEventListener("abort", onAbort, { once: true });
-    state.status = "running";
-    state.startedAt = startedAt;
-    emit();
-
-    const processLine = (line: string) => {
-      if (aborted) return;
-      const evt = parseJsonEvent(line);
-      if (!evt) return;
-      if (evt.type === "extension_ui_request") {
-        const id = str(evt.id);
-        if (id) dismissExtensionUiRequest(id);
-        return;
-      }
-      if (evt.type === "response") {
-        const id = str(evt.id);
-        const pending = id ? pendingCommands.get(id) : undefined;
-        if (pending && id) {
-          pendingCommands.delete(id);
-          if (pending.timer) clearTimeout(pending.timer);
-          pending.resolve(evt);
-        }
-        return;
-      }
-      if (PROGRESS_EVENTS.has(String(evt.type))) {
-        if (evt.type === "tool_execution_start") activeToolExecs += 1;
-        if (evt.type === "tool_execution_end") activeToolExecs = Math.max(0, activeToolExecs - 1);
-        noteProgress();
-        if (evt.type !== "message_start") finalStop = false;
-      }
-      if (evt.type === "agent_settled") {
-        agentSettledSeen = true;
-        // The child settled: no further progress is expected, so silence is not a stall.
-        disarmStall();
-        failSteer(new Error("Subagent settled before Pi acknowledged the steering message; send a Continuation Message with subagent_steer instead."));
-        closeStdin();
-      }
-      if (evt.type === "message_end" && isObj(evt.message)) {
-        if (evt.message.role === "user" && activeSteer && extractText(evt.message.content) === activeSteer.wireMessage) {
-          activeSteer.delivered = true;
-          if (activeSteer.accepted) finishSteer("delivered");
-        }
-        if (evt.message.role === "assistant") {
-          assistantMessageSeen = true;
-          finalStop = evt.message.stopReason === "stop";
-        }
-      }
-      if (applyEvent(state, evt)) {
-        emit(evt.type === "agent_start");
-        if (evt.type === "turn_start" && maxTurns !== undefined && state.usage.turns >= maxTurns && !aborted) {
-          abort("max_turns");
-        }
-      }
-    };
-
-    const processStdout = (text: string) => {
-      stdoutTail = appendTail(stdoutTail, text, MAX_FALLBACK_OUTPUT_CHARS + 1);
-      buf += text;
-      let nl = buf.indexOf("\n");
-      while (nl >= 0) {
-        const line = buf.slice(0, nl);
-        buf = buf.slice(nl + 1);
-        processLine(line.endsWith("\r") ? line.slice(0, -1) : line);
-        nl = buf.indexOf("\n");
-      }
-    };
-
-    cli.stdout?.on("data", (d: Buffer) => {
-      if (aborted) return;
-      processStdout(stdoutDecoder.write(d));
-    });
-
-    cli.stderr?.on("data", (d: Buffer) => {
-      state.stderrTail = appendTail(
-        state.stderrTail,
-        stderrDecoder.write(d),
-        MAX_TAIL,
-      );
-    });
-
-    cli.stdin?.on("error", (e: Error & { code?: string }) => {
-      if (!settled && !aborted && e.code !== "EPIPE") {
-        streamError = e.message;
-        abort();
-      }
-    });
-
-    cli.on("error", (e) => {
-      if (settled) return;
-      void stopChildBackgroundTasks();
-      const error = e instanceof Error ? e : new Error(String(e));
-      failSteer(error);
-      rejectPendingCommands(error);
-      state.status = aborted ? "cancelled" : "failed";
-      state.errorMessage = e instanceof Error ? e.message : String(e);
-      state.finishedAt = Date.now();
-      done({ output: finalizeError(state, state.errorMessage), failed: true });
-    });
-
-    const finishOnClose = (code: number | null) => {
-      if (closeHandled) return;
-      closeHandled = true;
-      unregisterChild();
-      if (closeGraceTimer) { clearTimeout(closeGraceTimer); closeGraceTimer = null; }
-      if (aborted && !isWin) killTree("SIGKILL");
-      if (killTimer) { clearTimeout(killTimer); killTimer = null; }
-      stdinClosed = true;
-      // Even a settled run can have left detached Background Tasks behind if the child exited
-      // abruptly. Wait for their cleanup before reporting settlement so session shutdown drains
-      // them instead of resolving first and exiting. If a kill is still unconfirmed, keep the
-      // journal and retry on an unref timer so the task is not forgotten.
-      void stopChildBackgroundTasks().then((background) => {
-        if (background.pending === 0) cleanupJournal();
-        else retryChildBackgroundTasks();
-        const closeError = new Error(`Subagent Pi process exited before completing the RPC command (exit ${code ?? "?"}).`);
-        failSteer(closeError);
-        rejectPendingCommands(closeError);
-        if (settled) return;
-        processStdout(stdoutDecoder.end());
-        if (buf.trim()) processLine(buf);
-        buf = "";
-        state.stderrTail = appendTail(state.stderrTail, stderrDecoder.end(), MAX_TAIL);
-        state.finishedAt = Date.now();
-
-        if (streamError) {
-          state.status = "failed";
-          state.errorMessage = streamError;
-          done({ output: finalizeError(state, streamError), failed: true });
-          return;
-        }
-        if (state.limitReason) {
-          state.status = "failed";
-          done(limitResult(state.limitReason));
-          return;
-        }
-        if (aborted) {
-          state.status = "cancelled";
-          state.errorMessage = "cancelled";
-          done({ output: finalize(state, "cancelled"), failed: true });
-          return;
-        }
-        if (state.errorMessage) {
-          state.status = "failed";
-          done({ output: finalizeError(state, state.errorMessage), failed: true });
-          return;
-        }
-        if (code === 0 || (agentSettledSeen && finalStop)) {
-          let output: string;
-          try {
-            output = deliverFinalResult(state, fallbackOutput());
-          } catch (error) {
-            const message = error instanceof Error ? error.message : String(error);
-            state.status = "failed";
-            state.errorMessage = message;
-            done({ output: message, failed: true });
-            return;
-          }
-          if (state.status === "pending" || state.status === "running") {
-            state.status = "succeeded";
-          }
-          done({ output, failed: false });
-          return;
-        }
-        state.status = "failed";
-        const errBrief = state.stderrTail.trim() || stdoutTail.trim() || `exit ${code ?? "?"}`;
-        state.errorMessage =
-          errBrief.length > MAX_FALLBACK_OUTPUT_CHARS
-            ? errBrief.slice(-MAX_FALLBACK_OUTPUT_CHARS)
-            : errBrief;
-        done({ output: finalizeError(state, state.errorMessage), failed: true });
-      });
-    };
-
-    // A grandchild that inherited the child's stdio pipes keeps `close` from firing even after
-    // the direct child exited. Give the pipes a short drain window, then finalize from what we
-    // have so the run settles and releases its session lease instead of hanging forever.
-    cli.on("exit", (code) => {
-      exitCodeFromEvent = code;
-      if (closeHandled || closeGraceTimer) return;
-      closeGraceTimer = setTimeout(() => {
-        closeGraceTimer = null;
-        for (const stream of [cli.stdout, cli.stderr]) {
-          try { stream?.destroy(); } catch {}
-        }
-        finishOnClose(exitCodeFromEvent ?? null);
-      }, POST_EXIT_PIPE_GRACE_MS);
-    });
-
-    cli.on("close", (code) => {
-      finishOnClose(code);
-    });
-
-    onControl?.({ steer });
-    void sendCommand({ id: `prompt-${++commandCounter}`, type: "prompt", message: prompt })
-      .then((response) => {
-        if (settled || aborted) return;
-        if (response.success !== true) {
-          streamError = str(response.error) ?? "Pi rejected the initial prompt.";
-          abort();
-          return;
-        }
-        if (isObj(response.data) && response.data.disposition === "handled") {
-          agentSettledSeen = true;
-          closeStdin();
-        }
-      })
-      .catch((error) => {
-        if (settled || aborted) return;
-        // On Windows a closed pipe can win the race with buffered stdout and
-        // close. Let the close handler drain those events and preserve the
-        // terminal Pi error instead of replacing it with transport noise.
-        if ((error as NodeJS.ErrnoException).code === "EPIPE") return;
-        streamError = error instanceof Error ? error.message : String(error);
-        abort();
-      });
-  });
 }
 
 /** Persist parent ownership and serialize every writer of a child transcript. */
@@ -1625,9 +594,7 @@ export function acquireSubagentSession(
 // ── Normalization Helper ──────────────────────────────────────────────
 // Session ids reach the child's argv (--session/--session-id), so anything
 // beyond letters/digits/-/_ would be argv injection or a silently broken
-// continuation (audit BYTE-4 #18). Agents get a sanitizer; continueSession/id get this gate.
-const SESSION_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/;
-
+// continuation. Agents get a sanitizer; continueSession/id get this gate.
 function assertSessionIdShape(value: string, field: "continueSession" | "id"): void {
   if (!SESSION_ID_PATTERN.test(value)) {
     throw new Error(
@@ -1787,7 +754,7 @@ function asyncRunOutcome(task: SubagentTaskRecord): "completed" | "failed" | "st
 }
 
 function asyncRunSessionFile(task: SubagentTaskRecord): string | undefined {
-  const run = task.progress?.runs[0];
+  const run = task.progress?.run;
   return run ? sessionLogPath(run) : task.sessionId ? sessionLogPath({ sessionId: task.sessionId, cwd: task.cwd }) : undefined;
 }
 
@@ -1867,7 +834,7 @@ export function toMessageDetails(
   // progress itself stays stripped (ff 073); sessionFile resolves via a
   // directory read that returns undefined until pi has written the log — absent
   // keys mean "not known", never an error.
-  const run = task.progress?.runs[0];
+  const run = task.progress?.run;
   if (!run) return safe;
   const sessionFile = sessionLogPath(run);
   return {
@@ -1896,7 +863,7 @@ export function toSummaryDetails(
   cwd?: string;
   sessionFile?: string;
 } {
-  const run = task.progress?.runs[0];
+  const run = task.progress?.run;
   const sessionId = run?.sessionId || task.sessionId;
   const cwd = run?.cwd || task.cwd;
   const sessionFile = sessionId && cwd ? sessionLogPath({ sessionId, cwd, agentDir: run?.agentDir }) : undefined;
@@ -1953,7 +920,7 @@ export function formatSubagentTaskStatus(
     `[${task.id}] ${task.agent ?? "subagent"} · ${status} · ${elapsed}`,
     `Task: ${task.description}`,
   ];
-  const run = task.progress?.runs[0];
+  const run = task.progress?.run;
   if (!run) return lines.join("\n") + "\n(no progress yet)";
   const active = run.tools.find((t) => t.status === "running");
   const usage = fmtUsage(run.usage, modelLabel(run));
@@ -2195,7 +1162,7 @@ registerBackgroundWork("subagent", (sessionId) =>
     .filter((task) => task.status === "running")
     .map((task) => ({
       kind: "subagent",
-      id: task.sessionId ?? task.progress?.runs[0]?.sessionId ?? task.id,
+      id: task.sessionId ?? task.progress?.run.sessionId ?? task.id,
       label: task.agent ? `${task.agent}: ${task.description}` : task.description,
     })),
 );
@@ -2238,98 +1205,6 @@ function limitNotice(task: SubagentTaskRecord, reason: string): string {
   const advice = continuationRefusal(task) ??
     `To continue from where it left off, call: subagent_steer({ id: ${JSON.stringify(task.id)}, message: "Continue remaining work" })`;
   return `⚠️ [Subagent task ${task.id} failed: ${reason} — partial output available]\n💡 ${advice}`;
-}
-
-export async function runSubagent(
-  cwd: string,
-  input: SubagentInput,
-  signal?: AbortSignal,
-  onUpdate?: (r: PiToolResult) => void,
-  inheritedThinking?: string,
-  inheritedModel?: string,
-  inheritCodemode?: boolean,
-  projectTrusted: boolean = true,
-  resumeSessionFile?: string,
-  onControl?: (control: SubagentRunControl) => void,
-): Promise<{
-  output: string;
-  details: ProgressDetails;
-  failed: boolean;
-  limit?: RunLimit;
-}> {
-  const item = normalizeTask(input);
-  if (item.cwd) item.cwd = resolve(cwd, item.cwd);
-
-  const startedAt = Date.now();
-  const details: ProgressDetails = {
-    kind: "subagent-progress",
-    agent: item.agent || "subagent",
-    startedAt,
-    updatedAt: startedAt,
-    final: false,
-    runs: [],
-  };
-
-  let lastEmit = 0;
-  let closed = false;
-
-  const emit = (force = false) => {
-    const now = Date.now();
-    if (!force && now - lastEmit < THROTTLE_MS) return;
-    lastEmit = now;
-    details.updatedAt = now;
-    if (!closed && onUpdate) {
-      onUpdate({
-        content: [{ type: "text", text: "subagent running" }],
-        details: cloneProgress(details),
-      });
-    }
-  };
-
-  const finish = (output: string, failed: boolean, limit?: RunLimit) => {
-    closed = true;
-    details.final = true;
-    details.updatedAt = Date.now();
-    return { output, details: cloneProgress(details), failed, limit };
-  };
-
-  try {
-    const role = item.agent ?? "subagent";
-    const sessionId =
-      item.continueSession || item.id || `sub_${randomBytes(6).toString("hex")}`;
-    const agentCfg = resolveAgentRole(cwd, item.agent, projectTrusted);
-    const runCfg = resolveRunConfig(
-      { ...item, id: sessionId },
-      agentCfg,
-      inheritedThinking,
-      inheritedModel,
-      inheritCodemode,
-    );
-    runCfg.resumeSessionFile = resumeSessionFile;
-    const run = newRun(role, role, item.task, sessionId);
-    applyRunConfig(run, runCfg);
-    run.cwd = runCfg.cwd || cwd;
-    run.agentDir = resolveAgentDir(run.cwd);
-    details.runs.push(run);
-    emit(true);
-
-    // opencode marks a fresh child as spawned by another session; a resumed
-    // session already knows the relationship from its own history.
-    const prompt = item.continueSession
-      ? buildSubagentPrompt(item.task, agentCfg)
-      : ["You are a subagent spawned by another session.", buildSubagentPrompt(item.task, agentCfg)].join("\n\n");
-    const result = await runPi(cwd, prompt, runCfg, run, emit, signal, onControl);
-    return finish(result.output, result.failed, result.limit);
-  } catch (e) {
-    const message = e instanceof Error ? e.message : String(e);
-    const r = activeRun(details);
-    if (r) {
-      r.status = "failed";
-      r.errorMessage = message;
-      r.finishedAt = Date.now();
-    }
-    return finish(message, true);
-  }
 }
 
 // ── Extension Entry Point ─────────────────────────────────────────────
@@ -2693,7 +1568,7 @@ export default function subagentExtension(pi: {
       const cleanInput: SubagentInput = { ...input };
       delete cleanInput.id;
       const item = normalizeTask(cleanInput);
-      resolveAgentRole(cwd, item.agent, projectTrusted);
+      const agentCfg = resolveAgentRole(cwd, item.agent, projectTrusted);
 
       const childSessionId = item.continueSession || item.id || `sub_${randomBytes(6).toString("hex")}`;
       const launchCwd = item.cwd ? resolve(cwd, item.cwd) : cwd;
@@ -2704,13 +1579,14 @@ export default function subagentExtension(pi: {
       const worktree = item.isolation === "worktree" ? await createWorktree(launchCwd, taskId) : undefined;
       if (worktree) worktreeRepos.add(launchCwd);
       const childCwd = worktree ? worktree.workPath : launchCwd;
-      const runInput: SubagentInput = item.continueSession
-        ? cleanInput
-        : {
-            ...cleanInput,
-            id: childSessionId,
-            ...(worktree && { cwd: childCwd, task: `${isolationNote(launchCwd, childCwd)}\n\n${item.task}` }),
-          };
+      const effectiveTask = worktree && !item.continueSession
+        ? `${isolationNote(launchCwd, childCwd)}\n\n${item.task}`
+        : item.task;
+      const effectiveCwd = worktree && !item.continueSession
+        ? childCwd
+        : item.cwd
+          ? resolve(cwd, item.cwd)
+          : undefined;
 
       syncContext(ctx);
       const sessionId =
@@ -2744,15 +1620,6 @@ export default function subagentExtension(pi: {
         done: Promise.resolve(),
       };
 
-      const onProgress = (r: PiToolResult) => {
-        if (isObj(r.details) && r.details.kind === "subagent-progress") {
-          subagentManager.setProgress(
-            taskId,
-            r.details as unknown as ProgressDetails,
-          );
-        }
-      };
-
       record.cwd = childCwd;
       if (worktree) {
         record.worktree = { settled: false, repoCwd: launchCwd, worktreePath: worktree.path };
@@ -2782,18 +1649,34 @@ export default function subagentExtension(pi: {
       } catch {}
       subagentManager.register(record);
 
-      const execution = runSubagent(
-        cwd,
-        runInput,
-        controller.signal,
-        onProgress,
+      const runCfg = resolveRunConfig(
+        { ...item, cwd: effectiveCwd, id: childSessionId },
+        agentCfg,
         inheritedThinking,
         inheritedModel,
         isCodemodeActive(pi),
-        projectTrusted,
-        lease.sessionFile,
-        (control) => { record.control = control; },
-      )
+      );
+      runCfg.resumeSessionFile = lease.sessionFile;
+      // A fresh child is marked as spawned by another session; a continued
+      // session already knows the relationship from its own history.
+      const prompt = item.continueSession
+        ? buildSubagentPrompt(effectiveTask, agentCfg)
+        : ["You are a subagent spawned by another session.", buildSubagentPrompt(effectiveTask, agentCfg)].join("\n\n");
+      const runCwd = runCfg.cwd || cwd;
+
+      const execution = rpcRunner.run({
+        cwd,
+        prompt,
+        config: runCfg,
+        runId: item.agent,
+        agent: item.agent,
+        promptSummary: effectiveTask,
+        sessionId: childSessionId,
+        agentDir: resolveAgentDir(runCwd),
+        signal: controller.signal,
+        onProgress: (progress) => subagentManager.setProgress(taskId, progress),
+        onControl: (control) => { record.control = control; },
+      })
         .then(async (res) => {
           const cleanup = await settleWorktree();
           subagentManager.complete(
@@ -2802,7 +1685,7 @@ export default function subagentExtension(pi: {
             res.failed,
             controller.signal.aborted,
             res.limit,
-            res.details,
+            res.progress,
           );
         })
         .catch(async (err) => {
@@ -3081,20 +1964,13 @@ export function formatSubagentExitMessage(task: BackgroundSubagentTask): string 
   }
   body.push("Background tasks started by the child, if any, stop when its process exits.");
 
-  const logs = (task.progress?.runs ?? [])
-    .map((run) => {
-      const path = sessionLogPath(run);
-      return path ? `- ${run.agent}: ${path}` : undefined;
-    })
-    .filter((line): line is string => Boolean(line));
-  if (logs.length > 0) {
-    body.push(
-      `Session log${logs.length > 1 ? "s" : ""} (full model behaviour history):\n${logs.join("\n")}`,
-    );
+  const run = task.progress?.run;
+  const log = run ? sessionLogPath(run) : undefined;
+  if (log) {
+    body.push(`Session log (full model behaviour history):\n- ${run!.agent}: ${log}`);
   }
 
-  const sessionId =
-    task.sessionId ?? task.progress?.runs.at(-1)?.sessionId ?? task.id;
+  const sessionId = task.sessionId ?? run?.sessionId ?? task.id;
   return `<subagent sessionID="${escapeAttribute(sessionId)}" state="${state}" description="${escapeAttribute(task.description)}">\n${body.join("\n\n")}\n</subagent>`;
 }
 

@@ -1,9 +1,12 @@
 import { spawn } from "node:child_process";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it, vi } from "vitest";
+import { createProcessSupervisor } from "../shared/process-supervision.js";
+import { createRpcRunner, type SubagentRunControl } from "./rpc-runner.js";
+import { writeFakePiScript } from "./test-helpers/fake-pi.js";
 
 type RpcResponse = {
   id?: string;
@@ -62,6 +65,84 @@ describe("installed Pi RPC contract", () => {
     } finally {
       if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
       rmSync(dir, { recursive: true, force: true });
+    }
+  }, 15_000);
+});
+
+describe("real child stdio RPC runner contract (ADR 0001)", () => {
+  it("correlates prompt/steer, delivers a marked user message, dismisses UI requests, and closes stdin on agent_settled", async () => {
+    const dir = realpathSync(mkdtempSync(join(tmpdir(), "subagent-stdio-contract-")));
+    const logPath = join(dir, "events.json");
+    const fake = writeFakePiScript(dir, [
+      `const logPath = ${JSON.stringify(logPath)};`,
+      'const seen = { commands: [], uiResponses: [], envGuard: process.env.PI_SUBAGENT_CHILD, stdinEnded: false };',
+      'const save = () => fs.writeFileSync(logPath, JSON.stringify(seen));',
+      'let buf = "";',
+      'process.stdin.on("data", (chunk) => {',
+      '  buf += chunk.toString("utf8");',
+      '  let nl;',
+      '  while ((nl = buf.indexOf("\\n")) >= 0) {',
+      '    const line = buf.slice(0, nl);',
+      '    buf = buf.slice(nl + 1);',
+      '    if (!line.trim()) continue;',
+      '    const msg = JSON.parse(line);',
+      '    if (msg.type === "extension_ui_response") { seen.uiResponses.push(msg); save(); continue; }',
+      '    seen.commands.push(msg); save();',
+      '    if (msg.type === "prompt") {',
+      '      emit({ type: "response", id: msg.id, command: "prompt", success: true, data: { disposition: "started" } });',
+      '      emit({ type: "agent_start" });',
+      '      emit({ type: "extension_ui_request", id: "ui-1", method: "confirm", title: "Proceed?" });',
+      '    } else if (msg.type === "steer") {',
+      '      emit({ type: "response", id: msg.id, command: "steer", success: true, data: { disposition: "queued" } });',
+      '      emit({ type: "message_end", message: { role: "user", content: [{ type: "text", text: msg.message }] } });',
+      '      emit({ type: "message_end", message: { role: "assistant", content: [{ type: "text", text: "steered result" }], stopReason: "stop" } });',
+      '      emit({ type: "agent_settled" });',
+      '    }',
+      '  }',
+      '});',
+      'process.stdin.on("end", () => { seen.stdinEnded = true; save(); process.exit(0); });',
+    ]);
+    const supervisor = createProcessSupervisor({ stateRoot: dir });
+    const runner = createRpcRunner({
+      supervisor,
+      resultRoot: dir,
+      resolveCli: () => ({ command: process.execPath, args: [fake] }),
+      activeChildren: new Map(),
+    });
+    try {
+      let control!: SubagentRunControl;
+      const runPromise = runner.run({
+        cwd: dir,
+        prompt: "start",
+        config: { sessionId: "sub_contract01", env: { PI_SUBAGENT_CHILD: "0" } },
+        runId: "contract",
+        agent: "explore",
+        promptSummary: "start",
+        sessionId: "sub_contract01",
+        onControl: (c) => { control = c; },
+      });
+      await vi.waitFor(() => {
+        const raw = readFileSync(logPath, "utf8");
+        expect(JSON.parse(raw).uiResponses).toHaveLength(1);
+      }, { timeout: 5_000, interval: 20 });
+
+      const disposition = await control.steer("focus on stdio");
+      expect(disposition).toBe("delivered");
+      const result = await runPromise;
+      expect(result).toMatchObject({ output: "steered result", failed: false });
+      const recorded = JSON.parse(readFileSync(logPath, "utf8")) as {
+        commands: Array<{ type: string; message?: string }>;
+        uiResponses: Array<{ type: string; id: string; cancelled: boolean }>;
+        envGuard: string;
+        stdinEnded: boolean;
+      };
+      expect(recorded.envGuard).toBe("1");
+      expect(recorded.uiResponses).toEqual([{ type: "extension_ui_response", id: "ui-1", cancelled: true }]);
+      expect(recorded.commands.map((c) => c.type)).toEqual(["prompt", "steer"]);
+      expect(recorded.commands[1]?.message).toMatch(/^\[subagent-steer:steer-\d+\]\nfocus on stdio$/);
+      expect(recorded.stdinEnded).toBe(true);
+    } finally {
+      rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
     }
   }, 15_000);
 });
