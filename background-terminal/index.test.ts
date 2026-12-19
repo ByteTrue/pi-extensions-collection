@@ -23,7 +23,7 @@ describe("background-terminal extension", () => {
     const { toolNames, commandNames, events, rendererTypes } = harness();
     expect(toolNames.sort()).toEqual(["background_kill", "background_run", "background_status"]);
     expect(commandNames).toEqual(["background"]);
-    expect(events.sort()).toEqual(["agent_settled", "agent_start", "context", "session_shutdown", "session_start", "tool_result", "turn_end"]);
+    expect(events.sort()).toEqual(["agent_settled", "agent_start", "context", "session_shutdown", "session_start", "session_switch", "tool_result", "turn_end"]);
     expect(rendererTypes).toEqual(["background-exit"]);
     expect(toolNames).not.toContain("bash");
     expect(toolNames).not.toContain("powershell");

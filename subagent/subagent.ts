@@ -10,10 +10,13 @@ import { getAgentDir, getPackageDir, type ExtensionAPI, type ExtensionCommandCon
 import { Box, Text } from "@earendil-works/pi-tui";
 import {
   registerBackgroundWork,
-  registerCompletionSource,
   runningBackgroundWork,
-  type BackgroundWorkItem,
-  type Completion,
+} from "../shared/background-work.js";
+import {
+  attachCompletionDelivery,
+  DEFAULT_COMPLETION_BATCH_CAP_CHARS,
+  type CompletionFormatAdapter,
+  type ManagedCompletionController,
 } from "../shared/completion-delivery.js";
 import { EMPTY_KILL_RESULT, killBackgroundTasksOwnedBy, killBackgroundTasksOwnedBySync, type KillOwnedBackgroundResult } from "../shared/background-journals.js";
 import { killProcessTree, killProcessTreeSync, approximateProcessStartMs, createProcessStartMatcher } from "../shared/process-tree.js";
@@ -403,7 +406,6 @@ const PROGRESS_EVENTS: ReadonlySet<string> = new Set([
   "tool_execution_start", "tool_execution_update", "tool_execution_end", "auto_retry_start",
 ]);
 const SETTLED_HISTORY_LIMIT = 100;
-const EXIT_BATCH_CHAR_LIMIT = 50_000;
 const RESULT_FILE_CHAR_THRESHOLD = 40_000;
 
 let toolCallCounter = 0;
@@ -2393,7 +2395,7 @@ function publishAsyncRunStatus(task: SubagentTaskRecord, attempt = 0): boolean {
 function asyncRunPointer(task: SubagentTaskRecord): string {
   if (!task.asyncRun) return "";
   const file = asyncRunSessionFile(task);
-  return ["Retention-managed async directory: " + task.asyncRun.dir, ...(file && !/[\r\n]/.test(file) && file.length < EXIT_BATCH_CHAR_LIMIT / 2 ? ["Session file: " + file] : [])].join("\n") + "\n";
+  return ["Retention-managed async directory: " + task.asyncRun.dir, ...(file && !/[\r\n]/.test(file) && file.length < DEFAULT_COMPLETION_BATCH_CAP_CHARS / 2 ? ["Session file: " + file] : [])].join("\n") + "\n";
 }
 
 function asyncRunNoticeHeader(task: SubagentTaskRecord, count: number): string {
@@ -2746,8 +2748,6 @@ export const subagentManager: SubagentTaskManager = new SubagentTaskManager(
   true,
 );
 
-export { runningBackgroundWork, type BackgroundWorkItem };
-
 registerBackgroundWork("subagent", (sessionId) =>
   subagentManager
     .list(sessionId)
@@ -2945,14 +2945,13 @@ export default function subagentExtension(pi: {
   };
   pi.registerMessageRenderer?.("subagent-notify", renderExit);
 
-  let currentSessionId: string | null = null;
   let activeUi: PiExtensionContext["ui"] | undefined;
   let statusTicker: ReturnType<typeof setInterval> | undefined;
-  let agentBusy = false;
 
   const updateStatus = () => {
-    if (!currentSessionId) return;
-    const text = formatSubagentStatus(subagentManager.list(currentSessionId));
+    const sid = completions.sessionId();
+    if (!sid) return;
+    const text = formatSubagentStatus(subagentManager.list(sid));
     activeUi?.setStatus?.("subagent", text);
     if (text && !statusTicker) {
       statusTicker = setInterval(() => updateStatus(), 1000);
@@ -2966,23 +2965,7 @@ export default function subagentExtension(pi: {
   const syncContext = (ctx?: PiExtensionContext) => {
     if (ctx?.ui) activeUi = ctx.ui;
     const sid = ctx?.sessionManager?.getSessionId?.();
-    if (sid) currentSessionId = sid;
-  };
-  const pendingKey = Symbol.for("@bytetrue/pi-subagent.pending-exits");
-  const pendingStore = globalThis as unknown as Record<symbol, { tasks: BackgroundSubagentTask[]; legacyAdopted?: boolean } | undefined>;
-  const pendingState = (pendingStore[pendingKey] ??= { tasks: [] });
-  const pendingExits = pendingState.tasks;
-  const enqueueExit = (task: BackgroundSubagentTask) => {
-    const index = pendingExits.findIndex((pending) => pending.id === task.id && pending.parentSessionId === task.parentSessionId);
-    if (index >= 0) pendingExits[index] = task;
-    else pendingExits.push(task);
-    try {
-      const completion = completionEntries([task])[0]!;
-      completion.message.details = summaryDetails(task);
-      delivery.persist(task.parentSessionId, completion);
-    } catch (error) {
-      console.warn(`Could not persist subagent completion ${task.id}: ${error}`);
-    }
+    if (sid) completions.setSessionId(sid);
   };
   let activeParentModel: string | undefined = undefined;
   let activeParentThinking: string | undefined = undefined;
@@ -3027,105 +3010,120 @@ export default function subagentExtension(pi: {
     );
   };
 
-  type CompletionMessage = { content: string; tasks: BackgroundSubagentTask[]; summarized: boolean };
-  const summaryDetails = (task: BackgroundSubagentTask) =>
-    toSummaryDetails(task);
   // A grouped notice keeps the host's "completed" wording (the group has settled); runs that
   // stopped at a budget limit are counted as failed in the header and spelled out per task below.
-  const batchHeader = (batch: BackgroundSubagentTask[], suffix: string): string => {
+  const batchHeader = (batch: readonly BackgroundSubagentTask[], suffix: string): string => {
     const failed = batch.filter((task) => task.status === "failed").length;
     return `${batch.length} background subagent tasks completed${failed > 0 ? `, ${failed} failed` : ""}${suffix}:`;
   };
-  const summarizeCompletionBatches = (batch: BackgroundSubagentTask[]): CompletionMessage[] => {
-    const header = batchHeader(batch, " (full results omitted)");
-    const limit = EXIT_BATCH_CHAR_LIMIT - (batch[0]?.asyncRun ? 100 : 0);
-    const messages: CompletionMessage[] = [];
-    let content = header;
-    let tasks: BackgroundSubagentTask[] = [];
-    for (const task of batch) {
+  const subagentCompletionFormat: CompletionFormatAdapter<BackgroundSubagentTask> = {
+    customType: "subagent-notify",
+    fullSeparator: "\n\n---\n\n",
+    fullHeader: (batch) => batchHeader(batch, "") + "\n\n",
+    formatFull: (task) => asyncRunPointer(task) + formatSubagentExitMessage(task),
+    fullLimit: (_batch, cap) => cap - 100,
+    summaryHeader: (batch) => batchHeader(batch, " (full results omitted)"),
+    summaryLimit: (batch, cap) => cap - (batch[0]?.asyncRun ? 100 : 0),
+    formatSummaryLine: (task, maxLineChars) => {
       const state = task.limitReason ? limitedTaskStatus(task) : task.status === "succeeded" ? "completed" : task.status;
-      const details = summaryDetails(task);
+      const details = toSummaryDetails(task);
       const sessionFile = typeof details.sessionFile === "string" ? details.sessionFile : undefined;
       const sessionId = typeof details.sessionId === "string" ? details.sessionId : undefined;
       const cwd = typeof details.cwd === "string" ? details.cwd : undefined;
       const location = sessionFile ?? (sessionId && cwd ? `${sessionId} (cwd: ${cwd})` : sessionId ?? cwd ?? "unavailable");
       const pointer = asyncRunPointer(task);
-      const line = pointer + oneLine(`- ${task.id} — ${state}; session log: ${location}`, limit - header.length - pointer.length - 1);
-      if (tasks.length > 0 && content.length + line.length + 1 > limit) {
-        messages.push({ content, tasks, summarized: true });
-        content = header;
-        tasks = [];
-      }
-      content += `\n${line}`;
-      tasks.push(task);
-    }
-    if (tasks.length > 0) messages.push({ content, tasks, summarized: true });
-    return messages;
-  };
-  const formatCompletionBatches = (batch: BackgroundSubagentTask[]): CompletionMessage[] => {
-    if (batch.length === 0) return [];
-    let full = batch.length === 1 ? "" : batchHeader(batch, "") + "\n\n";
-    for (let index = 0; index < batch.length; index++) {
-      const separator = batch.length > 1 && index > 0 ? "\n\n---\n\n" : "";
-      const task = batch[index]!;
-      const result = formatSubagentExitMessage(task);
-      const formatted = asyncRunPointer(task) + result;
-      if (full.length + separator.length + formatted.length > EXIT_BATCH_CHAR_LIMIT - 100) {
-        return summarizeCompletionBatches(batch);
-      }
-      full += separator + formatted;
-    }
-    return [{ content: full, tasks: batch, summarized: false }];
+      return pointer + oneLine(`- ${task.id} — ${state}; session log: ${location}`, Math.max(0, maxLineChars - pointer.length));
+    },
+    wrapContent: (content, tasks) => {
+      const first = tasks[0];
+      return (first?.asyncRun ? asyncRunNoticeHeader(first, tasks.length) + "\n" : "") + content;
+    },
+    details: toMessageDetails,
+    summaryDetails: toSummaryDetails,
   };
 
-  const completionEntries = (batch: BackgroundSubagentTask[]): Completion[] => {
-    const messages = formatCompletionBatches(batch);
-    return messages.map((completion) => {
-      const tasks = completion.tasks;
-      const first = tasks[0]!;
-      return {
-        ids: tasks.map((task) => task.id),
-        message: {
-          customType: "subagent-notify",
-          content: (first.asyncRun ? asyncRunNoticeHeader(first, tasks.length) + "\n" : "") + completion.content,
-          display: true,
-          details: completion.summarized
-            ? tasks.length === 1 ? summaryDetails(tasks[0]!) : tasks.map(summaryDetails)
-            : tasks.length === 1 ? toMessageDetails(tasks[0]!) : tasks.map(toMessageDetails),
-        },
-        delivered: () => {
-          for (const task of tasks) {
-            subagentManager.notificationDelivered?.(task.id);
-            const index = pendingExits.findIndex((pending) => pending.id === task.id && pending.parentSessionId === task.parentSessionId);
-            if (index >= 0) pendingExits.splice(index, 1);
-          }
-        },
-      };
-    });
-  };
-  const delivery = registerCompletionSource("subagent", {
-    storageDir: join(getAgentDir(), "completion-notices"),
-    sessionId: () => currentSessionId,
-    send: (message, options) => {
-      if (!pi.sendMessage) throw new Error("Completion delivery is unavailable");
-      pi.sendMessage(message, options);
-    },
-    pending: (sessionId) => completionEntries(pendingExits.filter((task) => task.parentSessionId === sessionId)),
-  });
-  const flushPendingExits = (triggerTurn = true) => {
-    try {
-      delivery.flush(triggerTurn);
-    } catch (error) {
-      console.warn("Could not deliver subagent completions:", error);
+  // Only the owning session hands off an interrupted run. Once persisted, retries belong
+  // to completion delivery, even if the next process opens a different session first.
+  const reportInterruptions = (sessionId: string) => {
+    for (const task of interruptedTasks(sessionId, SUBAGENT_ORPHAN_DIR)) {
+      completions.persistTask(sessionId, task, {
+        retainReceipt: true,
+        useSummaryDetails: false,
+        onError: (error: unknown) => console.warn(`Could not persist interrupted task ${task.id}: ${error}`),
+      });
     }
   };
+
+  let recoveredOrphans = false;
+  const completions: ManagedCompletionController<BackgroundSubagentTask> = attachCompletionDelivery<BackgroundSubagentTask>({
+    id: "subagent",
+    storageDir: join(getAgentDir(), "completion-notices"),
+    pendingKey: { key: Symbol.for("@bytetrue/pi-subagent.pending-exits"), format: "tasks" },
+    format: subagentCompletionFormat,
+    pi,
+    onDelivered: (task) => subagentManager.notificationDelivered?.(task.id),
+    pendingOnSessionStart: (sessionId) => subagentManager.list(sessionId).filter((task) => task.notificationPending),
+    // shortcut: legacy records lack delivery state, so first upgrade may replay an old notice; exactly-once needs a host handoff API.
+    adoptLegacy: () =>
+      subagentManager.list().filter((task) => task.status !== "running" && task.notifyOnExit && task.notificationPending === undefined),
+    onPersistError: (task, error) => console.warn(`Could not persist subagent completion ${task.id}: ${error}`),
+    onFlushError: (error) => console.warn("Could not deliver subagent completions:", error),
+    hooks: {
+      resolveSessionId: (ctx, reason) =>
+        ctx?.sessionManager?.getSessionId?.() ?? completions.sessionId() ?? (reason === "switch" ? null : "default"),
+      onSessionStart: async (_event, ctx) => {
+        trackSessionModel(ctx?.model);
+        syncContext(ctx);
+        updateStatus();
+        // Retry journal kills on every session start: a previous pass may have skipped an owner
+        // that was still alive at the time, or failed to confirm a kill and kept the journal. Run
+        // directory / worktree sweeps stay once per process because they cost O(retained runs).
+        await reapSubagentOrphans(SUBAGENT_ORPHAN_DIR, { scanRunDirs: !recoveredOrphans });
+        if (!recoveredOrphans) {
+          recoveredOrphans = true;
+          // /reload and a crash both empty the in-memory repo set, so the shutdown prune never ran for
+          // whatever was left. These are reported, never removed: ADR 0005 keeps them for inspection.
+          const leftovers = await sweepOrphanedWorktrees();
+          if (leftovers.length) {
+            const paths = leftovers.map((item) => item.path).join("\n  ");
+            console.warn(`Found ${leftovers.length} isolated worktree director${leftovers.length === 1 ? "y" : "ies"}. Check for unsaved work before deleting (daily reminder):\n  ${paths}`);
+          }
+        }
+        const sessionId = completions.sessionId();
+        if (sessionId) reportInterruptions(sessionId);
+      },
+      onSessionSwitch: (_event, ctx) => {
+        syncContext(ctx);
+        updateStatus();
+        const sessionId = completions.sessionId();
+        if (sessionId) reportInterruptions(sessionId);
+      },
+      onSessionShutdown: async (_event, ctx, info) => {
+        // Entries of worktrees whose directory is gone are stale; a worktree still on disk is untouched.
+        for (const repo of worktreeRepos) await pruneWorktrees(repo);
+        if (statusTicker) {
+          clearInterval(statusTicker);
+          statusTicker = undefined;
+        }
+        // /reload keeps tasks alive (global Map) and re-runs session_start, but the
+        // old closure's teardown still applies: pending exit notifications must
+        // flush here and the status ticker must stop, or every reload drops the
+        // completed-task notifications and leaves a second ticker running
+        // (audit BYTE-4 #17).
+        if (info?.isReload) {
+          activeUi = undefined;
+          return;
+        }
+        (ctx?.ui ?? activeUi)?.setStatus?.("subagent", undefined);
+        activeUi = undefined;
+        await subagentManager.clearSession(info?.sessionId ?? "default", () => info?.flush(false));
+      },
+    },
+  });
 
   subagentManager.init(
     (task) => {
-      enqueueExit(task);
-      if (!currentSessionId || task.parentSessionId !== currentSessionId)
-        return;
-      if (!agentBusy) delivery.schedule();
+      completions.enqueue(task);
     },
     (task) => {
       updateStatus();
@@ -3134,13 +3132,6 @@ export default function subagentExtension(pi: {
       }
     },
   );
-  // shortcut: legacy records lack delivery state, so first upgrade may replay an old notice; exactly-once needs a host handoff API.
-  if (!pendingState.legacyAdopted) {
-    pendingState.legacyAdopted = true;
-    for (const task of subagentManager.list()) {
-      if (task.status !== "running" && task.notifyOnExit && task.notificationPending === undefined) enqueueExit(task);
-    }
-  }
 
   pi.registerCommand?.("subagent", {
     description: "Browse subagent tasks, steer one with /subagent steer <id> <message>, or stop one with /subagent stop <id>",
@@ -3282,8 +3273,8 @@ export default function subagentExtension(pi: {
 
       syncContext(ctx);
       const sessionId =
-        ctx?.sessionManager?.getSessionId?.() ?? currentSessionId ?? "default";
-      if (item.continueSession && !ctx?.sessionManager?.getSessionId?.() && !currentSessionId) {
+        ctx?.sessionManager?.getSessionId?.() ?? completions.sessionId() ?? "default";
+      if (item.continueSession && !ctx?.sessionManager?.getSessionId?.() && !completions.sessionId()) {
         throw new Error("Cannot verify resume ownership without a parent session id.");
       }
       const resumeFromCwd = continuationOf?.transcriptCwd;
@@ -3455,7 +3446,7 @@ export default function subagentExtension(pi: {
   ): BackgroundSubagentTask | undefined => {
     if (!id) return undefined;
     const sessionId =
-      ctx?.sessionManager?.getSessionId?.() ?? currentSessionId ?? "default";
+      ctx?.sessionManager?.getSessionId?.() ?? completions.sessionId() ?? "default";
     const task =
       subagentManager.get(id) ??
       rehydrateInterruptedTask(id, sessionId) ??
@@ -3598,71 +3589,6 @@ export default function subagentExtension(pi: {
     },
   });
 
-  pi.on?.("agent_start", () => {
-    delivery.cancel();
-    agentBusy = true;
-  });
-
-  // A goal loop keeps `agentBusy` true across continuations and only settles
-  // when the whole loop stops. Flush at each turn boundary so a child result
-  // reaches the next continuation instead of waiting for the goal to end.
-  pi.on?.("turn_end", () => {
-    flushPendingExits();
-  });
-
-  pi.on?.("agent_settled", () => {
-    agentBusy = false;
-    flushPendingExits();
-  });
-
-  // Only the owning session hands off an interrupted run. Once persisted, retries belong
-  // to completion delivery, even if the next process opens a different session first.
-  const reportInterruptions = (sessionId: string) => {
-    for (const task of interruptedTasks(sessionId, SUBAGENT_ORPHAN_DIR)) {
-      try {
-        delivery.persist(sessionId, { ...completionEntries([task])[0]!, retainReceipt: true });
-      } catch (error) {
-        console.warn(`Could not persist interrupted task ${task.id}: ${error}`);
-      }
-    }
-  };
-
-  let recoveredOrphans = false;
-  pi.on?.("session_start", async (_event, ctx) => {
-    agentBusy = false;
-    trackSessionModel(ctx?.model);
-    syncContext(ctx);
-    const sessionId = currentSessionId ?? "default";
-    currentSessionId = sessionId;
-    for (const task of subagentManager.list(sessionId)) {
-      if (task.notificationPending) enqueueExit(task);
-    }
-    updateStatus();
-    // Retry journal kills on every session start: a previous pass may have skipped an owner
-    // that was still alive at the time, or failed to confirm a kill and kept the journal. Run
-    // directory / worktree sweeps stay once per process because they cost O(retained runs).
-    await reapSubagentOrphans(SUBAGENT_ORPHAN_DIR, { scanRunDirs: !recoveredOrphans });
-    if (!recoveredOrphans) {
-      recoveredOrphans = true;
-      // /reload and a crash both empty the in-memory repo set, so the shutdown prune never ran for
-      // whatever was left. These are reported, never removed: ADR 0005 keeps them for inspection.
-      const leftovers = await sweepOrphanedWorktrees();
-      if (leftovers.length) {
-        const paths = leftovers.map(item => item.path).join("\n  ");
-        console.warn(`Found ${leftovers.length} isolated worktree director${leftovers.length === 1 ? "y" : "ies"}. Check for unsaved work before deleting (daily reminder):\n  ${paths}`);
-      }
-    }
-    reportInterruptions(sessionId);
-    if (!agentBusy && currentSessionId === sessionId) delivery.schedule();
-  });
-
-  pi.on?.("session_switch", (_event, ctx) => {
-    syncContext(ctx);
-    updateStatus();
-    if (currentSessionId) reportInterruptions(currentSessionId);
-    if (!agentBusy) delivery.schedule();
-  });
-
   pi.on?.("before_agent_start", (event, ctx) => {
     syncContext(ctx);
     trackSessionModel(ctx?.model);
@@ -3688,40 +3614,6 @@ export default function subagentExtension(pi: {
   pi.on?.("thinking_level_select", (event) => {
     const ev = event as { level?: string };
     if (ev?.level) activeParentThinking = ev.level;
-  });
-
-  pi.on?.("session_shutdown", async (event, ctx) => {
-    delivery.cancel();
-    // Entries of worktrees whose directory is gone are stale; a worktree still on disk is untouched.
-    for (const repo of worktreeRepos) await pruneWorktrees(repo);
-    const reason = isObj(event) ? str(event.reason) : null;
-    // /reload keeps tasks alive (global Map) and re-runs session_start, but the
-    // old closure's teardown still applies: pending exit notifications must
-    // flush here and the status ticker must stop, or every reload drops the
-    // completed-task notifications and leaves a second ticker running
-    // (audit BYTE-4 #17).
-    if (reason === "reload") {
-      flushPendingExits();
-      if (statusTicker) {
-        clearInterval(statusTicker);
-        statusTicker = undefined;
-      }
-      activeUi = undefined;
-      currentSessionId = null;
-      return;
-    }
-
-    const sessionId =
-      ctx?.sessionManager?.getSessionId?.() ?? currentSessionId ?? "default";
-    (ctx?.ui ?? activeUi)?.setStatus?.("subagent", undefined);
-    if (statusTicker) {
-      clearInterval(statusTicker);
-      statusTicker = undefined;
-    }
-    activeUi = undefined;
-    agentBusy = true;
-    await subagentManager.clearSession(sessionId, () => flushPendingExits(false));
-    if (currentSessionId === sessionId) currentSessionId = null;
   });
 }
 
