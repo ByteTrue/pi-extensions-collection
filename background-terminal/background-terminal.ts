@@ -25,15 +25,18 @@ import { Box, Text } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
 import {
   registerBackgroundWork as registerBackgroundWorkProvider,
-  registerCompletionSource,
   runningBackgroundWork,
   type BackgroundWorkItem,
-  type Completion,
+} from "../shared/background-work.js";
+import {
+  attachCompletionDelivery,
+  type CompletionFormatAdapter,
+  type CompletionLifecycleEventTarget,
 } from "../shared/completion-delivery.js";
 import { isProcessAlive, killProcessTree, approximateProcessStartMs, createProcessStartMatcher } from "../shared/process-tree.js";
 import { updateBackgroundJournalIdentity } from "../shared/background-journals.js";
 
-export { registerBackgroundWorkProvider, runningBackgroundWork, type BackgroundWorkItem };
+export { runningBackgroundWork, type BackgroundWorkItem };
 
 // ---------------------------------------------------------------------------
 // background shell execution
@@ -395,7 +398,6 @@ interface StartOptions {
 /** Recent-output preview held in memory for background_status; the full output lives in the file. */
 const TAIL_PREVIEW_CHARS = 4000;
 const SETTLED_HISTORY_LIMIT = 100;
-const COMPLETION_BATCH_CAP_CHARS = 50_000;
 /** Output-file cap: beyond this the file stops growing and a truncation marker is appended. */
 export const OUTPUT_FILE_CAP_BYTES = 50 * 1024 * 1024;
 
@@ -1294,72 +1296,75 @@ export default function registerBackgroundTerminal(pi: ExtensionAPI): void {
     box.addChild(new Text(text, 0, 0));
     return box;
   });
-  let currentSessionId: string | null = null;
   let updateStatus: (() => void) | undefined;
-  let agentBusy = false;
-  const pendingKey = Symbol.for("@bytetrue/pi-background-terminal.pending-exits.v2");
-  const pendingStore = globalThis as unknown as Record<symbol, BackgroundTask[] | undefined>;
-  const pendingExits = (pendingStore[pendingKey] ??= []);
-  const enqueueExit = (task: BackgroundTask) => {
-    const index = pendingExits.findIndex((pending) => pending.id === task.id && pending.parentSessionId === task.parentSessionId);
-    if (index >= 0) pendingExits[index] = task;
-    else pendingExits.push(task);
-    try {
-      const completion = completionEntries([task])[0]!;
-      completion.message.details = summaryDetails(task);
-      delivery.persist(task.parentSessionId, completion);
-      return true;
-    } catch (error) {
-      console.warn(`Could not persist background completion ${task.id}: ${error}`);
-      return false;
-    }
+  const bindStatusUpdater = (ctx: ExtensionContext, sessionId: string) => {
+    updateStatus = () => {
+      if (ctx.mode === "rpc") {
+        const tasks = manager.list(sessionId).map(({ id, command, status, createdAt }) => ({
+          id,
+          command,
+          status,
+          createdAt,
+        }));
+        ctx.ui.setStatus("background-terminal", JSON.stringify(tasks));
+        return;
+      }
+      const running = manager.list(sessionId).filter((task) => task.status === "running").length;
+      ctx.ui.setStatus("background-terminal", running === 0 ? undefined : `bg:${running}`);
+    };
+    updateStatus();
   };
 
-  const completionEntries = (batch: BackgroundTask[]): Completion[] => {
-    if (batch.length === 0) return [];
-    return formatCompletionBatches(batch).map((completion) => {
-      const tasks = completion.tasks;
-      return {
-        ids: tasks.map((task) => task.id),
-        message: {
-          customType: "background-exit",
-          content: completion.content,
-          display: true,
-          details: completion.summarized
-            ? tasks.length === 1 ? summaryDetails(tasks[0]!) : tasks.map(summaryDetails)
-            : tasks.length === 1 ? tasks[0] : tasks,
-        },
-        delivered: () => {
-          for (const task of tasks) {
-            manager.notificationDelivered(task.id);
-            const index = pendingExits.findIndex((pending) => pending.id === task.id && pending.parentSessionId === task.parentSessionId);
-            if (index >= 0) pendingExits.splice(index, 1);
-          }
-        },
-      };
-    });
-  };
-  const delivery = registerCompletionSource("background-terminal", {
+  let lastPage: string | undefined;
+  let remindTask: string | undefined;
+
+  const completions = attachCompletionDelivery<BackgroundTask>({
+    id: "background-terminal",
     storageDir: join(getAgentDir(), "completion-notices"),
-    sessionId: () => currentSessionId,
-    send: (message, options) => pi.sendMessage(message, options),
-    pending: (sessionId) => completionEntries(pendingExits.filter((task) => task.parentSessionId === sessionId)),
+    pendingKey: Symbol.for("@bytetrue/pi-background-terminal.pending-exits.v2"),
+    format: backgroundCompletionFormat,
+    // ExtensionAPI.on overloads omit the legacy "session_switch" event name that tests/hosts still emit.
+    pi: pi as unknown as CompletionLifecycleEventTarget,
+    onDelivered: (task) => manager.notificationDelivered(task.id),
+    pendingOnSessionStart: (sessionId) => manager.pendingNotifications(sessionId),
+    onPersistError: (task, error) => console.warn(`Could not persist background completion ${task.id}: ${error}`),
+    onFlushError: (error) => console.warn("Could not deliver background completions:", error),
+    hooks: {
+      onAgentStart: () => {
+        lastPage = undefined;
+        remindTask = undefined;
+      },
+      onSessionStart: async (_event, ctx) => {
+        // Recover crashed owners before new work, without blocking timers or the UI. A recovered
+        // orphan is reported to the session that started it; without that the parent never learns
+        // its command died. Run on every session start, not just the first: a previous pass may
+        // have skipped a journal whose owner was still alive (for example a Subagent child that
+        // was killed later in the same startup), and a failed kill keeps its journal for a retry.
+        await reapOrphans((task) => completions.enqueue(task));
+        sweepOrphanLogs();
+        bindStatusUpdater(ctx, ctx.sessionManager.getSessionId());
+      },
+      onSessionSwitch: (_event, ctx) => {
+        bindStatusUpdater(ctx, ctx.sessionManager.getSessionId());
+      },
+      onSessionShutdown: async (_event, ctx, info) => {
+        // "reload" re-fires session_shutdown/session_start on the SAME session (extensions and config
+        // hot-reload), it does not end the session. Background tasks must survive a /reload.
+        if (info?.isReload) {
+          updateStatus = undefined;
+          return;
+        }
+        const sessionId = ctx.sessionManager.getSessionId();
+        ctx.ui.setStatus("background-terminal", undefined);
+        updateStatus = undefined;
+        await manager.clearSession(sessionId, true);
+      },
+    },
   });
-  const flushPendingExits = (triggerTurn = true) => {
-    try {
-      delivery.flush(triggerTurn);
-    } catch (error) {
-      console.warn("Could not deliver background completions:", error);
-    }
-  };
 
   manager.init(
     (task) => {
-      enqueueExit(task);
-      if (!currentSessionId || task.parentSessionId !== currentSessionId) return;
-      // While the agent is busy the completion waits for a turn boundary; sending it now would
-      // land a steer in the middle of a run.
-      if (!agentBusy) delivery.schedule();
+      completions.enqueue(task);
     },
     () => updateStatus?.(),
   );
@@ -1369,8 +1374,6 @@ export default function registerBackgroundTerminal(pi: ExtensionAPI): void {
   registerBackgroundStatusTool(pi);
   registerBackgroundKillTool(pi);
 
-  let lastPage: string | undefined;
-  let remindTask: string | undefined;
   pi.on("tool_result", (event, ctx) => {
     if (event.toolName === "bash" && event.isError) {
       return appendBashTimeoutHint(event.content);
@@ -1396,73 +1399,6 @@ export default function registerBackgroundTerminal(pi: ExtensionAPI): void {
       role: "custom" as const, customType: "background-wait", display: false, timestamp: Date.now(),
       content: `Repeated log read for ${id}. Its exit will arrive automatically. Continue other work or end your turn.`,
     }] };
-  });
-
-  pi.on("agent_start", async () => {
-    lastPage = undefined;
-    remindTask = undefined;
-    delivery.cancel();
-    agentBusy = true;
-  });
-
-  // A goal loop keeps `agentBusy` true across continuations and only settles
-  // when the whole loop stops. Flush at each turn boundary so a finished
-  // command reaches the next continuation instead of waiting for the goal to end.
-  pi.on("turn_end", async () => {
-    flushPendingExits();
-  });
-
-  pi.on("agent_settled", async () => {
-    agentBusy = false;
-    flushPendingExits();
-  });
-
-  pi.on("session_start", async (_event, ctx) => {
-    // Recover crashed owners before new work, without blocking timers or the UI. A recovered
-    // orphan is reported to the session that started it; without that the parent never learns
-    // its command died. Run on every session start, not just the first: a previous pass may
-    // have skipped a journal whose owner was still alive (for example a Subagent child that
-    // was killed later in the same startup), and a failed kill keeps its journal for a retry.
-    await reapOrphans((task) => enqueueExit(task));
-    sweepOrphanLogs();
-    const sessionId = ctx.sessionManager.getSessionId();
-    agentBusy = false;
-    currentSessionId = sessionId;
-    for (const task of manager.pendingNotifications(sessionId)) enqueueExit(task);
-    updateStatus = () => {
-      if (ctx.mode === "rpc") {
-        const tasks = manager.list(sessionId).map(({ id, command, status, createdAt }) => ({
-          id,
-          command,
-          status,
-          createdAt,
-        }));
-        ctx.ui.setStatus("background-terminal", JSON.stringify(tasks));
-        return;
-      }
-      const running = manager.list(sessionId).filter((task) => task.status === "running").length;
-      ctx.ui.setStatus("background-terminal", running === 0 ? undefined : `bg:${running}`);
-    };
-    updateStatus();
-    if (!agentBusy) delivery.schedule();
-  });
-
-  pi.on("session_shutdown", async (event, ctx) => {
-    delivery.cancel();
-    // "reload" re-fires session_shutdown/session_start on the SAME session (extensions and config
-    // hot-reload), it does not end the session. Background tasks must survive a /reload.
-    if (event.reason === "reload") {
-      flushPendingExits();
-      currentSessionId = null;
-      updateStatus = undefined;
-      return;
-    }
-
-    const sessionId = ctx.sessionManager.getSessionId();
-    ctx.ui.setStatus("background-terminal", undefined);
-    updateStatus = undefined;
-    if (currentSessionId === sessionId) currentSessionId = null;
-    await manager.clearSession(sessionId, true);
   });
 }
 
@@ -1490,12 +1426,6 @@ function formatExitMessage(task: BackgroundTask): string {
   return `<shell id="${escapeAttribute(task.id)}" state="${state}" command="${escapeAttribute(task.command)}">\n${body.join("\n\n")}\n</shell>`;
 }
 
-interface CompletionMessage {
-  content: string;
-  tasks: BackgroundTask[];
-  summarized: boolean;
-}
-
 function summaryDetails(task: BackgroundTask): Record<string, unknown> {
   return {
     id: task.id,
@@ -1507,41 +1437,21 @@ function summaryDetails(task: BackgroundTask): Record<string, unknown> {
   };
 }
 
-function formatCompletionBatches(batch: BackgroundTask[]): CompletionMessage[] {
-  let full = batch.length === 1 ? "" : `${batch.length} background tasks finished:\n\n`;
-  for (let index = 0; index < batch.length; index++) {
-    const separator = batch.length > 1 && index > 0 ? "\n\n" : "";
-    const formatted = formatExitMessage(batch[index]!);
-    if (full.length + separator.length + formatted.length > COMPLETION_BATCH_CAP_CHARS) {
-      return summarizeCompletionBatches(batch);
-    }
-    full += separator + formatted;
-  }
-  return [{ content: full, tasks: batch, summarized: false }];
-}
-
-function summarizeCompletionBatches(batch: BackgroundTask[]): CompletionMessage[] {
-  const header = `${batch.length} background tasks finished; output summarized to bound this notice:`;
-  const messages: CompletionMessage[] = [];
-  let content = header;
-  let tasks: BackgroundTask[] = [];
-  for (const task of batch) {
+const backgroundCompletionFormat: CompletionFormatAdapter<BackgroundTask> = {
+  customType: "background-exit",
+  fullSeparator: "\n\n",
+  fullHeader: (batch) => `${batch.length} background tasks finished:\n\n`,
+  formatFull: formatExitMessage,
+  summaryHeader: (batch) => `${batch.length} background tasks finished; output summarized to bound this notice:`,
+  formatSummaryLine: (task, maxLineChars) => {
     const error = task.error ? `; Error: ${truncateLine(task.error, 200).text}` : "";
     const raw = `- ${task.id}: ${notificationState(task)}; Output: ${task.outputPath}${error}`;
-    const line = raw.length > COMPLETION_BATCH_CAP_CHARS - header.length - 100
-      ? truncateLine(raw, COMPLETION_BATCH_CAP_CHARS - header.length - 100).text
-      : raw;
-    if (tasks.length > 0 && content.length + line.length + 1 > COMPLETION_BATCH_CAP_CHARS) {
-      messages.push({ content, tasks, summarized: true });
-      content = header;
-      tasks = [];
-    }
-    content += `\n${line}`;
-    tasks.push(task);
-  }
-  if (tasks.length > 0) messages.push({ content, tasks, summarized: true });
-  return messages;
-}
+    const limit = Math.max(0, maxLineChars - 99);
+    return raw.length > limit ? truncateLine(raw, limit).text : raw;
+  },
+  details: (task) => task,
+  summaryDetails,
+};
 
 const NOTIFICATION_TAIL_LINES = 50;
 const CONTROL_PATTERN = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g;

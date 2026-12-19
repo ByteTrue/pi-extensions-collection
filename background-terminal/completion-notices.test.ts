@@ -532,6 +532,40 @@ describe("background-terminal completion notices", () => {
     await manager.clearSession(sessionId);
   });
 
+  it("flushes pending completions for the newly active session on session_switch", async () => {
+    const { sent, handlers } = harness();
+    const sessionA = "switch-from-session";
+    const sessionB = "switch-to-session";
+    const setStatus = vi.fn();
+    const ctxA = ctxFor(sessionA, setStatus);
+    const ctxB = ctxFor(sessionB, setStatus);
+
+    await handlers.session_start?.({ type: "session_start", reason: "startup" }, ctxA);
+    const taskB = manager.start('node -e "console.log(\'for-session-b\')"', process.cwd(), sessionB, {
+      operations: { exec: async (_cmd, _cwd, { onData }) => { onData(Buffer.from("for-session-b")); return { exitCode: 0 }; } },
+    });
+    const taskA = manager.start('node -e "console.log(\'for-session-a\')"', process.cwd(), sessionA, {
+      operations: { exec: async () => ({ exitCode: 0 }) },
+    });
+    await vi.waitFor(() => {
+      expect(manager.get(taskB.id, sessionB)?.status).toBe("exited");
+      expect(manager.get(taskA.id, sessionA)?.status).toBe("exited");
+    });
+    await vi.waitFor(() => expect(sent).toHaveLength(1));
+    expect(sent[0]?.message.content).toContain(taskA.id);
+    sent.length = 0;
+
+    await handlers.session_switch?.({ type: "session_switch", reason: "resume" }, ctxB);
+    await vi.waitFor(() => expect(sent).toHaveLength(1));
+    expect(sent[0]?.message.content).toContain(taskB.id);
+    expect(sent[0]?.message.content).toContain("for-session-b");
+    expect(sent[0]?.options).toEqual({ deliverAs: "steer", triggerTurn: true });
+    expect(setStatus).toHaveBeenLastCalledWith("background-terminal", undefined);
+
+    await manager.clearSession(sessionA);
+    await manager.clearSession(sessionB);
+  });
+
   it("sends a killed notice when background_kill stops a task", async () => {
     const { sent, handlers } = harness();
     const sessionId = "killed-notice-session";

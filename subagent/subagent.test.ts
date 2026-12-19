@@ -1,5 +1,6 @@
 import { validateToolArguments, type ToolCall } from "@earendil-works/pi-ai";
 import { afterAll, describe, it, expect, beforeEach, afterEach, vi } from "vitest";
+import { registerBackgroundWork } from "../shared/background-work.js";
 import { removeIsolatedTmpdir } from "./test-helpers/isolated-tmpdir.js";
 
 vi.mock("node:os", async (importOriginal) => (await import("./test-helpers/isolated-tmpdir.js")).isolatedTmpdir(importOriginal));
@@ -1344,12 +1345,9 @@ describe("completion notice shape (D3/D10/D13)", () => {
       },
     } as unknown as import("./subagent.js").SubagentTaskRecord;
 
-    const key = Symbol.for("pi-extensions.background-work");
-    const providers = (globalThis as unknown as Record<symbol, Map<string, unknown>>)[key]!;
-    providers.set("test-provider", {
-      id: "test-provider",
-      running: () => [{ kind: "shell", id: "bg_1", label: "npm test" }],
-    });
+    const removeProvider = registerBackgroundWork("test-provider", () => [
+      { kind: "shell", id: "bg_1", label: "npm test" },
+    ]);
     mod.subagentManager.register({
       id: "sub_task_running",
       sessionId: "sub_child_2",
@@ -1371,7 +1369,7 @@ describe("completion notice shape (D3/D10/D13)", () => {
       expect(text).toContain("- subagent (sub_child_2): explore: Helper review");
       expect(text).toContain("</subagent>");
     } finally {
-      providers.delete("test-provider");
+      removeProvider();
       await mod.subagentManager.clearSession("parent-session");
     }
   });
