@@ -1,6 +1,7 @@
 import { validateToolArguments, type ToolCall } from "@earendil-works/pi-ai";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { createBackgroundWorkRegistry, registerBackgroundWork } from "../shared/background-work.js";
 import piGoalExtension, {
   BOOT_ID,
   canAskUser,
@@ -808,17 +809,33 @@ describe("opencode alignment additions", () => {
 });
 
 describe("background work registry", () => {
+  it("isolates registries and ignores a stale unregister after replacement", () => {
+    const firstRegistry = createBackgroundWorkRegistry();
+    const secondRegistry = createBackgroundWorkRegistry();
+    const removeOld = firstRegistry.register("worker", (sessionId) =>
+      sessionId === "s1" ? [{ kind: "shell", id: "bg-old", label: "old" }] : [],
+    );
+    const removeNew = firstRegistry.register("worker", (sessionId) =>
+      sessionId === "s1" ? [{ kind: "subagent", id: "sub-new", label: "new" }] : [],
+    );
+    removeOld();
+    expect(firstRegistry.running("s1")).toEqual([{ kind: "subagent", id: "sub-new", label: "new" }]);
+    expect(firstRegistry.running("other")).toEqual([]);
+    expect(secondRegistry.running("s1")).toEqual([]);
+    removeNew();
+    expect(firstRegistry.running("s1")).toEqual([]);
+  });
+
   it("holds for this session, tolerates a failed provider, and resumes when work finishes", async () => {
-    const key = Symbol.for("pi-extensions.background-work");
-    const globals = globalThis as unknown as Record<symbol, Map<string, { running(sessionId: string): unknown[] }>>;
-    const map = globals[key]!;
     let running = true;
     const sessions: string[] = [];
-    map.set("broken", { running: () => { throw new Error("provider failed"); } });
-    map.set("worker", { running: (sessionId: string) => {
+    const removeBroken = registerBackgroundWork("broken", () => {
+      throw new Error("provider failed");
+    });
+    const removeWorker = registerBackgroundWork("worker", (sessionId) => {
       sessions.push(sessionId);
       return running && sessionId === "sess-test" ? [{ kind: "subagent", id: "sub-1", label: "audit" }] : [];
-    } });
+    });
     try {
       const h = harness();
       await command(h, "Do the thing");
@@ -830,8 +847,8 @@ describe("background work registry", () => {
       expect(await settle(h)).toMatchObject({ continue: true });
       expect(sessions).toEqual(["sess-test", "sess-test"]);
     } finally {
-      map.delete("broken");
-      map.delete("worker");
+      removeBroken();
+      removeWorker();
     }
   });
 });
