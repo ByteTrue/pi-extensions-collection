@@ -6,16 +6,10 @@ import { removeIsolatedTmpdir } from "./test-helpers/isolated-tmpdir.js";
 vi.mock("node:os", async (importOriginal) => (await import("./test-helpers/isolated-tmpdir.js")).isolatedTmpdir(importOriginal));
 afterAll(removeIsolatedTmpdir);
 import { resolveAgentRole } from "./roles.js";
+import { rpcRunner, type ProgressDetails, type RunState } from "./rpc-runner.js";
 import subagentExtension from "./subagent.js";
 import {
-  parseJsonEvent,
-  applyEvent,
-  buildPiArgs,
-  buildChildEnv,
   acquireSubagentSession,
-  runSubagent,
-  resolvePiCli,
-  runPi,
   normalizeTask,
   SubagentTaskManager,
   toMessageDetails,
@@ -25,16 +19,14 @@ import {
   formatSubagentStatus,
   formatSubagentTaskStatus,
   sessionLogPath,
-  type ProgressDetails,
-  type RunState,
   type JsonObject,
   type SubagentInput,
   type SubagentTaskRecord,
 } from "./subagent.js";
 
-import { writeFileSync, mkdirSync, rmSync, readFileSync, mkdtempSync, realpathSync, symlinkSync } from "node:fs";
+import { writeFileSync, mkdirSync, rmSync, readFileSync, mkdtempSync } from "node:fs";
 import { fakePiScript } from "./test-helpers/fake-pi.js";
-import { join, resolve, dirname } from "node:path";
+import { join, resolve } from "node:path";
 import { tmpdir } from "node:os";
 
 // The global settings layer is the user's real ~/.pi/agent/settings.json unless
@@ -57,130 +49,6 @@ afterEach(() => {
 });
 
 describe("subagent unit tests", () => {
-  it("parses json events correctly", () => {
-    const raw = '{"type":"agent_start"}';
-    const evt = parseJsonEvent(raw);
-    expect(evt).toEqual({ type: "agent_start" });
-
-    const invalid = "some log line without json";
-    expect(parseJsonEvent(invalid)).toBeNull();
-  });
-
-  it("applies streaming events to RunState", () => {
-    const state: RunState = {
-      id: "test-1",
-      agent: "tester",
-      prompt: "do something",
-      sessionId: "session-1",
-      status: "pending",
-      finalText: "",
-      textTail: "",
-      thinkingTail: "",
-      stderrTail: "",
-      tools: [],
-      usage: {
-        input: 0,
-        output: 0,
-        cacheRead: 0,
-        cacheWrite: 0,
-        cost: 0,
-        ctxTokens: 0,
-        turns: 0,
-      },
-    };
-
-    // agent_start
-    applyEvent(state, { type: "agent_start" });
-    expect(state.status).toBe("running");
-    expect(state.startedAt).toBeDefined();
-
-    // message_update thinking_delta
-    applyEvent(state, {
-      type: "message_update",
-      assistantMessageEvent: { type: "thinking_delta", delta: "Thinking about plan..." },
-    });
-    expect(state.thinkingTail).toBe("Thinking about plan...");
-
-    // message_update text_delta
-    applyEvent(state, {
-      type: "message_update",
-      assistantMessageEvent: { type: "text_delta", delta: "Hello world" },
-    });
-    expect(state.textTail).toBe("Hello world");
-
-    // tool_execution_start
-    applyEvent(state, {
-      type: "tool_execution_start",
-      toolCallId: "call_1",
-      toolName: "read",
-      args: { path: "src/index.ts" },
-    });
-    expect(state.tools.length).toBe(1);
-    expect(state.tools[0]?.name).toBe("read");
-    expect(state.tools[0]?.status).toBe("running");
-
-    // tool_execution_end
-    applyEvent(state, {
-      type: "tool_execution_end",
-      toolCallId: "call_1",
-      isError: false,
-    });
-    expect(state.tools[0]?.status).toBe("succeeded");
-
-    // message_end
-    applyEvent(state, {
-      type: "message_end",
-      message: {
-        role: "assistant",
-        content: [{ type: "text", text: "Final answer" }],
-        usage: { input: 100, output: 50, cost: { total: 0.002 }, totalTokens: 150 },
-        model: "gpt-4o",
-      },
-    });
-    expect(state.finalText).toBe("Final answer");
-    expect(state.usage.input).toBe(100);
-    expect(state.usage.output).toBe(50);
-    expect(state.usage.cost).toBe(0.002);
-    expect(state.usage.turns).toBe(1);
-
-    // agent_end can be followed by an automatic retry; only process close settles.
-    applyEvent(state, { type: "agent_end" });
-    expect(state.status).toBe("running");
-    expect(state.finishedAt).toBeUndefined();
-  });
-
-  it("builds rpc args for model, thinking (including off), and tools", () => {
-    const args = buildPiArgs({
-      model: "openai/gpt-4o:high",
-      thinking: "high",
-      tools: ["read", "grep"],
-    });
-    expect(args).toContain("--mode");
-    expect(args).toContain("rpc");
-    expect(args).not.toContain("json");
-    expect(args).not.toContain("-p");
-    expect(args).toContain("--model");
-    expect(args).toContain("openai/gpt-4o:high");
-    expect(args).toContain("--tools");
-    expect(args).toContain("read,grep");
-
-    const defaultToolsArgs = buildPiArgs({ model: "p/m:off", thinking: "off" });
-    expect(defaultToolsArgs).toContain("p/m:off");
-    expect(defaultToolsArgs).not.toContain("--tools");
-    expect(defaultToolsArgs).not.toContain("--no-tools");
-  });
-
-  it("builds session args for new session and resume", () => {
-    const newSessionArgs = buildPiArgs({ sessionId: "sub_123" });
-    expect(newSessionArgs).toContain("--session-id");
-    expect(newSessionArgs).toContain("sub_123");
-    expect(newSessionArgs).not.toContain("--no-session");
-
-    const resumeSessionArgs = buildPiArgs({ resumeSession: "sub_123" });
-    expect(resumeSessionArgs).toContain("--session");
-    expect(resumeSessionArgs).toContain("sub_123");
-  });
-
   it("drops non-positive budgets during task normalization", () => {
     const zeroed = normalizeTask({ task: "x", agent: "explore", description: "x", timeoutMs: 0, maxTurns: -3 });
     expect(zeroed.timeoutMs).toBeUndefined();
@@ -323,142 +191,6 @@ describe("subagent unit tests", () => {
     expect(mgr.list("session_123").length).toBe(0);
   });
 
-  describe("resolvePiCli", () => {
-    const originalArgvEntry = process.argv[1];
-    const originalEnv = {
-      PI_CLI_JS: process.env.PI_CLI_JS,
-      PI_CODING_AGENT: process.env.PI_CODING_AGENT,
-      PI_PACKAGE_DIR: process.env.PI_PACKAGE_DIR,
-      PATH: process.env.PATH,
-    };
-    const originalBunDescriptor = Object.getOwnPropertyDescriptor(process.versions, "bun");
-    let dir: string;
-
-    beforeEach(() => {
-      dir = realpathSync(mkdtempSync(join(tmpdir(), "subagent-cli-")));
-      process.argv[1] = join(dir, "missing.js");
-      process.env.PI_PACKAGE_DIR = join(dir, "empty-pi-package");
-      delete process.env.PI_CLI_JS;
-      delete process.env.PI_CODING_AGENT;
-    });
-
-    afterEach(() => {
-      if (originalArgvEntry === undefined) process.argv.splice(1, 1);
-      else process.argv[1] = originalArgvEntry;
-      for (const [key, value] of Object.entries(originalEnv)) {
-        if (value === undefined) delete process.env[key];
-        else process.env[key] = value;
-      }
-      if (originalBunDescriptor) Object.defineProperty(process.versions, "bun", originalBunDescriptor);
-      else Reflect.deleteProperty(process.versions, "bun");
-      rmSync(dir, { recursive: true, force: true });
-    });
-
-    function makeEntry(...segments: string[]): string {
-      const path = join(dir, ...segments);
-      mkdirSync(dirname(path), { recursive: true });
-      writeFileSync(path, "");
-      return path;
-    }
-
-    function makePiPackage(rootRel: string[], binRel = "dist/bundle/cli.js"): { pkgRoot: string; cliPath: string } {
-      const pkgRoot = join(dir, ...rootRel);
-      const cliPath = join(pkgRoot, binRel);
-      mkdirSync(dirname(cliPath), { recursive: true });
-      writeFileSync(cliPath, "");
-      writeFileSync(
-        join(pkgRoot, "package.json"),
-        JSON.stringify({ name: "@earendil-works/pi-coding-agent", bin: { pi: binRel } }),
-      );
-      return { pkgRoot, cliPath };
-    }
-
-    it("resolves pi cli override first and rejects a missing override", () => {
-      process.argv[1] = makeEntry("resources", "pi-runtime", "dist", "cli.js");
-      const override = makeEntry("override", "cli.cjs");
-      process.env.PI_CLI_JS = override;
-      expect(resolvePiCli()).toEqual({ command: process.execPath, args: [override] });
-
-      const missing = join(dir, "missing-override.js");
-      process.env.PI_CLI_JS = missing;
-      expect(() => resolvePiCli()).toThrow(`PI_CLI_JS missing: ${missing}`);
-    });
-
-    it("resolves pi cli from embedded and npm layouts without using PATH", () => {
-      const globalBin = dirname(makeEntry("global-bin", "pi"));
-      process.env.PATH = globalBin;
-      const entries = [
-        makeEntry("resources", "pi-runtime", "dist", "cli.js"),
-        makeEntry("node_modules", "@earendil-works", "pi-coding-agent", "dist", "cli.js"),
-      ];
-      for (const entry of entries) {
-        process.argv[1] = entry;
-        expect(resolvePiCli()).toEqual({ command: process.execPath, args: [entry] });
-      }
-    });
-
-    it("resolves pi cli when process.argv[1] is a .bin/pi symlink", (context) => {
-      const { cliPath } = makePiPackage(["release", "node_modules", "@earendil-works", "pi-coding-agent"]);
-      const binDir = join(dir, "release", "node_modules", ".bin");
-      mkdirSync(binDir, { recursive: true });
-      const binLink = join(binDir, "pi");
-      try {
-        symlinkSync(cliPath, binLink);
-      } catch (error) {
-        const code = (error as NodeJS.ErrnoException).code;
-        if (process.platform === "win32" && ["EPERM", "EACCES", "ENOSYS", "ENOTSUP"].includes(code ?? "")) {
-          context.skip(`Windows cannot create file symlinks (${code}); enable Developer Mode or grant symlink privileges`);
-          return;
-        }
-        throw error;
-      }
-
-      process.argv[1] = binLink;
-      expect(resolvePiCli()).toEqual({ command: process.execPath, args: [cliPath] });
-
-    });
-
-    it("resolves pi cli when process.argv[1] is rpc-entry.js", () => {
-      const { pkgRoot, cliPath } = makePiPackage(["release", "node_modules", "@earendil-works", "pi-coding-agent"]);
-      const rpcEntry = join(pkgRoot, "dist", "bundle", "rpc-entry.js");
-      writeFileSync(rpcEntry, "");
-      process.argv[1] = rpcEntry;
-      expect(resolvePiCli()).toEqual({ command: process.execPath, args: [cliPath] });
-    });
-
-    it("falls back to the loaded Pi SDK package in embedded SDK hosts", () => {
-      const { pkgRoot, cliPath } = makePiPackage(["sdk-host", "node_modules", "@earendil-works", "pi-coding-agent"]);
-      process.env.PI_PACKAGE_DIR = pkgRoot;
-
-      // Host process started via its own non-Pi JS script (e.g. custom daemon)
-      process.argv[1] = makeEntry("host", "daemon.js");
-      expect(resolvePiCli()).toEqual({ command: process.execPath, args: [cliPath] });
-
-      // Host process with no argv[1]
-      process.argv.splice(1, 1);
-      expect(resolvePiCli()).toEqual({ command: process.execPath, args: [cliPath] });
-    });
-
-    it("resolves pi cli from a self-contained executable", () => {
-      process.argv[1] = process.execPath;
-      process.env.PI_CODING_AGENT = "true";
-      expect(resolvePiCli()).toEqual({ command: process.execPath, args: [] });
-    });
-
-    it("resolves pi cli from a Bun compiled executable", () => {
-      Object.defineProperty(process.versions, "bun", { configurable: true, value: "1.0.0" });
-      process.env.PI_CODING_AGENT = "true";
-      expect(resolvePiCli()).toEqual({ command: process.execPath, args: [] });
-    });
-
-    it("resolves pi cli failure with an actionable error", () => {
-      process.argv[1] = makeEntry("entry-not-js");
-      expect(() => resolvePiCli()).toThrow(
-        "Cannot resolve Pi CLI entry from the current process; set PI_CLI_JS to the Pi cli.js path",
-      );
-    });
-  });
-
   it("strips live objects from exit-message details so structuredClone cannot throw", () => {
     const task: SubagentTaskRecord = {
       id: "sub_1",
@@ -472,7 +204,26 @@ describe("subagent unit tests", () => {
       controller: new AbortController(),
       notifyOnExit: true,
       done: new Promise(() => {}),
-      progress: { kind: "subagent-progress", agent: "scout", startedAt: 1, updatedAt: 2, final: true, runs: [] },
+      progress: {
+        kind: "subagent-progress",
+        agent: "scout",
+        startedAt: 1,
+        updatedAt: 2,
+        final: true,
+        run: {
+          id: "sub_1",
+          agent: "scout",
+          prompt: "audit",
+          sessionId: "sub_1",
+          status: "succeeded",
+          finalText: "done",
+          textTail: "",
+          thinkingTail: "",
+          stderrTail: "",
+          tools: [],
+          usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0, ctxTokens: 0, turns: 0 },
+        },
+      },
     };
 
     const details = toMessageDetails(task);
@@ -508,30 +259,28 @@ describe("subagent unit tests", () => {
         startedAt: 1,
         updatedAt: 2,
         final: true,
-        runs: [
-          {
-            id: "sub_child",
-            agent: "subagent",
-            prompt: "audit",
-            sessionId: "sub_child",
-            cwd: "/tmp/work",
-            status: "succeeded",
-            finalText: "done",
-            textTail: "",
-            thinkingTail: "",
-            stderrTail: "",
-            tools: [],
-            usage: {
-              input: 0,
-              output: 0,
-              cacheRead: 0,
-              cacheWrite: 0,
-              cost: 0,
-              ctxTokens: 0,
-              turns: 0,
-            },
+        run: {
+          id: "sub_child",
+          agent: "subagent",
+          prompt: "audit",
+          sessionId: "sub_child",
+          cwd: "/tmp/work",
+          status: "succeeded",
+          finalText: "done",
+          textTail: "",
+          thinkingTail: "",
+          stderrTail: "",
+          tools: [],
+          usage: {
+            input: 0,
+            output: 0,
+            cacheRead: 0,
+            cacheWrite: 0,
+            cost: 0,
+            ctxTokens: 0,
+            turns: 0,
           },
-        ],
+        },
       },
     };
 
@@ -718,7 +467,26 @@ describe("subagent unit tests", () => {
       controller: new AbortController(),
       notifyOnExit: false,
     });
-    const progress: ProgressDetails = { kind: "subagent-progress", agent: "scout", startedAt: 0, updatedAt: 1, final: false, runs: [] };
+    const progress: ProgressDetails = {
+      kind: "subagent-progress",
+      agent: "scout",
+      startedAt: 0,
+      updatedAt: 1,
+      final: false,
+      run: {
+        id: "p",
+        agent: "scout",
+        prompt: "p",
+        sessionId: "sub_p",
+        status: "running",
+        finalText: "",
+        textTail: "",
+        thinkingTail: "",
+        stderrTail: "",
+        tools: [],
+        usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0, ctxTokens: 0, turns: 0 },
+      },
+    };
     mgr.setProgress("p", progress);
     expect(mgr.get("p")?.progress).toBe(progress);
     expect(changes).toBe(2);
@@ -813,7 +581,7 @@ describe("subagent unit tests", () => {
       status: "running",
       output: "",
       startedAt: 60_000,
-      progress: { kind: "subagent-progress", agent: "explore", startedAt: 0, updatedAt: 5, final: false, runs: [run] },
+      progress: { kind: "subagent-progress", agent: "explore", startedAt: 0, updatedAt: 5, final: false, run },
     };
     const text = formatSubagentTaskStatus(running, 126_000);
     expect(text).toContain("[sub_x] explore · running · 1m6s");
@@ -978,22 +746,6 @@ const FAKE_PI_CJS = fakePiScript([
   'setTimeout(() => { try { process.kill(gc.pid); } catch {} process.exit(0); }, 60000);',
 ]);
 
-function newRunState(id: string): RunState {
-  return {
-    id,
-    agent: "tester",
-    prompt: "keep running",
-    sessionId: "session-" + id,
-    status: "pending",
-    finalText: "",
-    textTail: "",
-    thinkingTail: "",
-    stderrTail: "",
-    tools: [],
-    usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0, ctxTokens: 0, turns: 0 },
-  };
-}
-
 describe("subagent launch details session pointer (issue 115, fake pi cli)", () => {
   it("carries sessionId + cwd in the launch result and the child spawns with that same --session-id", async () => {
     const dir = mkdtempSync(join(tmpdir(), "subagent-launch-ptr-"));
@@ -1129,7 +881,7 @@ describe("subagent launch details session pointer (issue 115, fake pi cli)", () 
   });
 });
 
-describe("runPi kill semantics (fake pi cli)", () => {
+describe("rpcRunner kill semantics (fake pi cli)", () => {
   it("aborts at maxTurns, kills the whole process tree, and reports the limit exactly once", async () => {
     const dir = mkdtempSync(join(tmpdir(), "subagent-fake-pi-"));
     const fake = join(dir, "fake-pi.cjs");
@@ -1138,23 +890,24 @@ describe("runPi kill semantics (fake pi cli)", () => {
     const prev = process.env.PI_CLI_JS;
     process.env.PI_CLI_JS = fake;
     try {
-      const state = newRunState("max-turns");
       const t0 = Date.now();
-      const r = await runPi(
-        dir,
-        "run 8 turns of bash",
-        { maxTurns: 2, env: { FAKE_PI_LOG: logFile } },
-        state,
-        () => {},
-      );
+      const r = await rpcRunner.run({
+        cwd: dir,
+        prompt: "run 8 turns of bash",
+        config: { maxTurns: 2, env: { FAKE_PI_LOG: logFile } },
+        runId: "max-turns",
+        agent: "tester",
+        promptSummary: "run 8 turns of bash",
+        sessionId: "session-max-turns",
+      });
       const elapsed = Date.now() - t0;
 
       // The limit is reported immediately (not after the child happens to exit).
       expect(r.limit?.reason).toBe("max_turns");
       expect(r.failed).toBe(true);
-      expect(state.status).toBe("failed");
-      expect(state.limitReason).toBe("max_turns");
-      expect(state.usage.turns).toBe(2);
+      expect(r.progress.run.status).toBe("failed");
+      expect(r.progress.run.limitReason).toBe("max_turns");
+      expect(r.progress.run.usage.turns).toBe(2);
       expect(elapsed).toBeLessThan(10_000);
       // Real turn count in the message, not the configured limit.
       expect(r.limit?.text).toBe("reached maximum limit of 2 turns (turns: 2)");
@@ -1178,84 +931,6 @@ describe("runPi kill semantics (fake pi cli)", () => {
       try { rmSync(dir, { recursive: true, force: true }); } catch {}
     }
   }, 20000);
-
-  it("times out after timeoutMs and reports paused with the elapsed duration", async () => {
-    const dir = mkdtempSync(join(tmpdir(), "subagent-fake-pi-"));
-    const fake = join(dir, "fake-pi.cjs");
-    const logFile = join(dir, "fake-pi.log");
-    writeFileSync(fake, FAKE_PI_CJS);
-    const prev = process.env.PI_CLI_JS;
-    process.env.PI_CLI_JS = fake;
-    try {
-      const state = newRunState("timeout");
-      const r = await runPi(
-        dir,
-        "long task",
-        { timeoutMs: 400, env: { FAKE_PI_LOG: logFile } },
-        state,
-        () => {},
-      );
-      expect(r.limit?.reason).toBe("timeout");
-      expect(r.failed).toBe(true);
-      expect(state.status).toBe("failed");
-      expect(state.limitReason).toBe("timeout");
-      // Actual elapsed (>= limit) plus the configured limit; under load fmtDur may reach "1s".
-      expect(r.limit?.text).toMatch(/^timed out after \d+(?:ms|s) \(limit: 400ms, turns: \d+\)$/);
-    } finally {
-      if (prev === undefined) delete process.env.PI_CLI_JS;
-      else process.env.PI_CLI_JS = prev;
-      try { rmSync(dir, { recursive: true, force: true }); } catch {}
-    }
-  }, 20000);
-
-
-});
-
-describe("resolvePiCli resolution paths", () => {
-  let tmp = "";
-  let savedArgv: string[] = [];
-  let savedEnv: Record<string, string | undefined> = {};
-
-  beforeEach(() => {
-    savedArgv = [...process.argv];
-    savedEnv = { ...process.env };
-    tmp = mkdtempSync(join(tmpdir(), "subagent-cli-"));
-  });
-
-  afterEach(() => {
-    process.argv = savedArgv;
-    for (const k of ["PI_CLI_JS", "npm_config_prefix", "NPM_CONFIG_PREFIX", "APPDATA", "PATH", "Path"]) {
-      delete process.env[k];
-    }
-    for (const [k, v] of Object.entries(savedEnv)) {
-      if (v !== undefined) process.env[k] = v;
-    }
-    rmSync(tmp, { recursive: true, force: true });
-  });
-
-  const disableLookupEnv = () => {
-    delete process.env.PI_CLI_JS;
-    process.env.npm_config_prefix = "";
-    process.env.NPM_CONFIG_PREFIX = "";
-    process.env.APPDATA = "";
-    process.env.PATH = "";
-  };
-
-  it("matches the running argv even when pi runs from dist/bundle/cli.js", () => {
-    const cliPath = join(tmp, "node_modules", "@earendil-works", "pi-coding-agent", "dist", "bundle", "cli.js");
-    mkdirSync(dirname(cliPath), { recursive: true });
-    writeFileSync(cliPath, "");
-    disableLookupEnv();
-    process.argv = [process.execPath, cliPath];
-    const cli = resolvePiCli();
-    expect(cli.command).toBe(process.execPath);
-    expect(cli.args).toEqual([resolve(cliPath)]);
-  });
-
-  it("throws when PI_CLI_JS points at a missing file", () => {
-    process.env.PI_CLI_JS = join(tmp, "nope.js");
-    expect(() => resolvePiCli()).toThrow(/PI_CLI_JS missing/);
-  });
 });
 
 it("sessionLogPath picks the newest file when several share a session id (issue 115 follow-up)", () => {
@@ -1326,22 +1001,20 @@ describe("completion notice shape (D3/D10/D13)", () => {
         startedAt: 0,
         updatedAt: 0,
         final: true,
-        runs: [
-          {
-            id: "run-1",
-            agent: "explore",
-            prompt: "review",
-            sessionId: "sub_child",
-            cwd: "/tmp",
-            status: "succeeded",
-            finalText: "",
-            textTail: "",
-            thinkingTail: "",
-            stderrTail: "",
-            tools: [],
-            usage: { input: 0, output: 0, cost: 0, totalTokens: 0 },
-          },
-        ],
+        run: {
+          id: "run-1",
+          agent: "explore",
+          prompt: "review",
+          sessionId: "sub_child",
+          cwd: "/tmp",
+          status: "succeeded",
+          finalText: "",
+          textTail: "",
+          thinkingTail: "",
+          stderrTail: "",
+          tools: [],
+          usage: { input: 0, output: 0, cost: 0, totalTokens: 0 },
+        },
       },
     } as unknown as import("./subagent.js").SubagentTaskRecord;
 

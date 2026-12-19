@@ -187,6 +187,24 @@ async function waitForDeath(
   return true;
 }
 
+export interface TerminateTreeOptions {
+  /** Delay between SIGTERM and SIGKILL escalation attempts (default 1500ms). */
+  graceMs?: number;
+  /** Returns whether the direct child process has already exited. */
+  isLeaderDead?: () => boolean;
+  /** Called if group/tree termination fails while the leader is still alive. Return true if fallback succeeded. */
+  onFallback?: () => boolean;
+  /** Receives a diagnostic message when fallback also fails or returns false. */
+  onFallbackError?: (reason: string) => void;
+  /** Returns false once escalation should stop (e.g. run settled or not aborted). */
+  shouldEscalate?: () => boolean;
+}
+
+export interface TreeTerminationHandle {
+  cancel(): void;
+  forceKillNow(): void;
+}
+
 export interface ProcessSupervisorOptions {
   stateRoot?: string;
   backgroundDir?: string;
@@ -195,6 +213,7 @@ export interface ProcessSupervisorOptions {
 }
 
 export interface ProcessSupervisor {
+  readonly platform: NodeJS.Platform;
   backgroundDir(): string;
   subagentDir(): string;
   probe(pid: number): ProcessLiveness;
@@ -207,6 +226,7 @@ export interface ProcessSupervisor {
   killTree(pid: number): Promise<boolean>;
   killTreeSync(pid: number): boolean;
   killTreeOnExit(pid: number): boolean;
+  terminateTree(pid: number, options?: TerminateTreeOptions): TreeTerminationHandle;
   writeBackgroundJournal(input: WriteBackgroundJournalInput): string;
   readBackgroundJournals(): BackgroundJournalRecord[];
   updateBackgroundJournalIdentity(journalPath: string, fields: { ownerStartMs?: number; childStartMs?: number }): void;
@@ -546,6 +566,84 @@ export function createProcessSupervisor(options: ProcessSupervisorOptions = {}):
       }
     }
     return killTreeSync(pid);
+  };
+
+  const terminateTree = (pid: number, termOptions: TerminateTreeOptions = {}): TreeTerminationHandle => {
+    const graceMs = termOptions.graceMs ?? 1500;
+    const isLeaderDead = termOptions.isLeaderDead ?? (() => false);
+    const shouldEscalate = termOptions.shouldEscalate ?? (() => true);
+    let timer: ReturnType<typeof setTimeout> | null = null;
+
+    const treeAlive = () => {
+      if (os.platform === "win32") return !isLeaderDead();
+      return os.probeGroup(pid) !== "dead";
+    };
+
+    const runFallback = (why: string): void => {
+      if (!termOptions.onFallback) {
+        try {
+          os.signal(pid, "SIGKILL");
+        } catch (error) {
+          termOptions.onFallbackError?.(`kill fallback failed (${why}): ${error instanceof Error ? error.message : String(error)}`);
+        }
+        return;
+      }
+      try {
+        if (termOptions.onFallback()) return;
+        termOptions.onFallbackError?.(`kill fallback failed (${why}): fallback returned false`);
+      } catch (error) {
+        termOptions.onFallbackError?.(`kill fallback failed (${why}): ${error instanceof Error ? error.message : String(error)}`);
+      }
+    };
+
+    const signalTree = (sig: "SIGTERM" | "SIGKILL"): void => {
+      if (os.platform === "win32" && isLeaderDead()) return;
+      if (os.platform === "win32") {
+        void os
+          .execFile(join(WINDOWS_SYSTEM_DIR, "taskkill.exe"), ["/PID", String(pid), "/T", "/F"])
+          .catch((error: unknown) => {
+            if (!isLeaderDead()) {
+              runFallback(`taskkill: ${error instanceof Error ? error.message : String(error)}`);
+            }
+          });
+        return;
+      }
+      try {
+        os.signalGroup(pid, sig);
+      } catch {
+        if (!isLeaderDead()) runFallback(`process.kill(-pid, ${sig})`);
+      }
+    };
+
+    const cancel = (): void => {
+      if (timer) {
+        clearTimeout(timer);
+        timer = null;
+      }
+    };
+
+    if (Number.isInteger(pid) && pid > 0) {
+      signalTree("SIGTERM");
+      const escalate = (): void => {
+        timer = setTimeout(() => {
+          timer = null;
+          if (!shouldEscalate()) return;
+          if (!treeAlive()) return;
+          signalTree("SIGKILL");
+          if (treeAlive()) escalate();
+        }, graceMs);
+        timer.unref?.();
+      };
+      escalate();
+    }
+
+    return {
+      cancel,
+      forceKillNow: () => {
+        if (!Number.isInteger(pid) || pid <= 0) return;
+        signalTree("SIGKILL");
+      },
+    };
   };
 
   const writeBackgroundJournal = (input: WriteBackgroundJournalInput): string => {
@@ -907,6 +1005,9 @@ export function createProcessSupervisor(options: ProcessSupervisorOptions = {}):
   };
 
   return {
+    get platform() {
+      return os.platform;
+    },
     backgroundDir: resolveBackgroundDir,
     subagentDir: resolveSubagentDir,
     probe: (pid) => os.probe(pid),
@@ -919,6 +1020,7 @@ export function createProcessSupervisor(options: ProcessSupervisorOptions = {}):
     killTree,
     killTreeSync,
     killTreeOnExit,
+    terminateTree,
     writeBackgroundJournal,
     readBackgroundJournals,
     updateBackgroundJournalIdentity,

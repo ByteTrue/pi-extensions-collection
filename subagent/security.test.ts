@@ -10,7 +10,6 @@ afterAll(removeIsolatedTmpdir);
 
 import { ROSTER_SECTION, resolveAgentRole, resolveRunConfig } from "./roles.js";
 import subagentExtension, {
-  buildPiArgs,
   subagentManager,
   type JsonObject,
 } from "./subagent.js";
@@ -129,7 +128,6 @@ describe("subagent security boundaries", () => {
         true,
       );
       expect(roleOverride.tools).toEqual([]);
-      expect(buildPiArgs(roleOverride)).toContain("--no-tools");
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

@@ -812,3 +812,97 @@ describe("subagent Process Journal and run-directory supervision", () => {
     expect(existsSync(agedRun)).toBe(false);
   });
 });
+
+describe("terminateTree escalation", () => {
+  it("falls back to onFallback and reports errors when Windows taskkill fails", async () => {
+    const fake = createFakeOs({ platform: "win32" });
+    fake.onExecFile = async () => {
+      throw new Error("exit 1");
+    };
+    const sup = createProcessSupervisor({ os: fake.os });
+
+    let leaderDead = false;
+    const errors: string[] = [];
+    const fallback = vi.fn(() => false);
+    const handle = sup.terminateTree(1234, {
+      isLeaderDead: () => leaderDead,
+      onFallback: fallback,
+      onFallbackError: (reason) => errors.push(reason),
+    });
+
+    await vi.waitFor(() => expect(fallback).toHaveBeenCalledTimes(1));
+    expect(fake.execCalls).toEqual([
+      { file: expect.stringMatching(/taskkill\.exe$/i), args: ["/PID", "1234", "/T", "/F"] },
+    ]);
+    expect(errors[0]).toContain("taskkill: exit 1");
+
+    // Once the leader is already dead, further termination calls are skipped.
+    leaderDead = true;
+    handle.forceKillNow();
+    expect(fake.execCalls).toHaveLength(1);
+    handle.cancel();
+  });
+
+  it("reports thrown fallback errors when POSIX group signalling fails", () => {
+    const fake = createFakeOs({ platform: "linux" });
+    fake.onSignal = () => {
+      throw Object.assign(new Error("EPERM"), { code: "EPERM" });
+    };
+    const sup = createProcessSupervisor({ os: fake.os });
+    const errors: string[] = [];
+
+    const handle = sup.terminateTree(5678, {
+      graceMs: 1500,
+      isLeaderDead: () => false,
+      onFallback: () => {
+        throw new Error("fallback boom");
+      },
+      onFallbackError: (reason) => errors.push(reason),
+    });
+    handle.cancel();
+
+    expect(errors[0]).toContain("process.kill(-pid, SIGTERM)");
+    expect(errors[0]).toContain("fallback boom");
+  });
+
+  it("escalates POSIX SIGTERM to repeated SIGKILL while the group survives and stops on cancel or death", async () => {
+    vi.useFakeTimers();
+    try {
+      const fake = createFakeOs({ platform: "linux" });
+      fake.setGroupProbe(9999, "alive");
+      const sup = createProcessSupervisor({ os: fake.os });
+
+      const handle = sup.terminateTree(9999, {
+        graceMs: 1500,
+        isLeaderDead: () => true,
+        shouldEscalate: () => true,
+      });
+
+      expect(fake.signals).toEqual([{ target: "group", pid: 9999, sig: "SIGTERM" }]);
+
+      // Leader is already dead, but group survives -> escalates to SIGKILL.
+      await vi.advanceTimersByTimeAsync(1500);
+      expect(fake.signals).toEqual([
+        { target: "group", pid: 9999, sig: "SIGTERM" },
+        { target: "group", pid: 9999, sig: "SIGKILL" },
+      ]);
+
+      // Group still survives -> re-issues SIGKILL.
+      await vi.advanceTimersByTimeAsync(1500);
+      expect(fake.signals).toHaveLength(3);
+      expect(fake.signals[2]).toEqual({ target: "group", pid: 9999, sig: "SIGKILL" });
+
+      // Once group dies, no further signals fire.
+      fake.setGroupProbe(9999, "dead");
+      await vi.advanceTimersByTimeAsync(3000);
+      expect(fake.signals).toHaveLength(3);
+
+      handle.forceKillNow();
+      expect(fake.signals).toHaveLength(4);
+      expect(fake.signals[3]).toEqual({ target: "group", pid: 9999, sig: "SIGKILL" });
+      handle.cancel();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});
