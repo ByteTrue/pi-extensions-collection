@@ -31,8 +31,17 @@ import {
   type CompletionFormatAdapter,
   type ManagedCompletionController,
 } from "../shared/completion-delivery.js";
-import { EMPTY_KILL_RESULT, killBackgroundTasksOwnedBy, killBackgroundTasksOwnedBySync, type KillOwnedBackgroundResult } from "../shared/background-journals.js";
-import { killProcessTree, killProcessTreeSync, approximateProcessStartMs, createProcessStartMatcher } from "../shared/process-tree.js";
+import {
+  createKillRetryScheduler,
+  createProcessSupervisor,
+  EMPTY_KILL_RESULT,
+  ensurePrivateDir,
+  ORPHAN_RUN_DIR_PATTERN,
+  processSupervisor,
+  registerProcessExitRegistry,
+  subagentOrphanDir,
+  type KillOwnedBackgroundResult,
+} from "../shared/process-supervision.js";
 
 const BACK = "Back";
 const VIEW_STATUS = "View status & output";
@@ -230,27 +239,14 @@ const POST_EXIT_PIPE_GRACE_MS = 150;
 // and best-effort on Windows instead of leaving orphaned child Pi processes behind.
 const ACTIVE_CHILDREN_KEY = Symbol.for("pi-subagent.active-children");
 const CHILD_EXIT_HOOK_KEY = Symbol.for("pi-subagent.exit-hook");
-const subagentGlobals = globalThis as unknown as Record<symbol, unknown>;
-const activeSubagentChildren = (subagentGlobals[ACTIVE_CHILDREN_KEY] ??= new Map<number, number | undefined>()) as Map<number, number | undefined>;
-if (!subagentGlobals[CHILD_EXIT_HOOK_KEY]) {
-  subagentGlobals[CHILD_EXIT_HOOK_KEY] = true;
-  process.on("exit", () => {
-    for (const [pid, childStartMs] of activeSubagentChildren) {
-      try { killBackgroundTasksOwnedBySync(pid, { ownerStartMs: childStartMs }); } catch {}
-      if (process.platform === "win32") {
-        try {
-          spawn("taskkill", ["/pid", String(pid), "/T", "/F"], {
-            stdio: "ignore",
-            windowsHide: true,
-            detached: true,
-          }).unref();
-        } catch {}
-      } else {
-        killProcessTreeSync(pid);
-      }
-    }
-  });
-}
+const activeSubagentChildren = registerProcessExitRegistry<number | undefined>(
+  ACTIVE_CHILDREN_KEY,
+  CHILD_EXIT_HOOK_KEY,
+  (childStartMs, pid) => {
+    try { processSupervisor.killOwnedBackgroundTasksSync(pid, { ownerStartMs: childStartMs }); } catch {}
+    processSupervisor.killTreeOnExit(pid);
+  },
+);
 const THROTTLE_MS = 300;
 const MAX_FALLBACK_OUTPUT_CHARS = 8192;
 
@@ -849,81 +845,17 @@ export function buildChildEnv(cfg?: PiRunConfig): NodeJS.ProcessEnv {
 }
 
 // ── Orphan reaper (SIGKILL/crash) ─────────────────────────────────────
-export const SUBAGENT_ORPHAN_DIR = join(tmpdir(), "pi-subagent");
-/** Run directory names: `run-<owner pid>-<6 random characters>` (mkdtemp). */
-const ORPHAN_RUN_DIR_PATTERN = /^run-([1-9][0-9]{0,9})-[A-Za-z0-9]{6}$/;
+export const SUBAGENT_ORPHAN_DIR = subagentOrphanDir();
 const SHUTDOWN_WAIT_MS = 5_000;
-
-interface SubagentJournal {
-  sessionId: string;
-  sessionFile?: string;
-  ownerPid: number;
-  childPid: number;
-  journalPath: string;
-  startedAt: number;
-  ownerStartMs?: number;
-  childStartMs?: number;
-}
-
-function ensureSubagentOrphanDir(dir: string): boolean {
-  try {
-    mkdirSync(dir, { recursive: true, mode: 0o700 });
-    return true;
-  } catch {
-    return false;
-  }
-}
-
-function subagentAlive(pid: number): boolean | undefined {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (error) {
-    return (error as NodeJS.ErrnoException).code === "ESRCH" ? false : undefined;
-  }
-}
-
-
-function writeSubagentJournal(sessionId: string, childPid: number, sessionFile?: string): SubagentJournal | undefined {
-  try {
-    if (!ensureSubagentOrphanDir(SUBAGENT_ORPHAN_DIR)) return undefined;
-    const id = `sub_${randomBytes(6).toString("hex")}`;
-    const journalPath = join(SUBAGENT_ORPHAN_DIR, `${id}.journal.json`);
-    const startedAt = Date.now();
-    const ownerStartMs = approximateProcessStartMs();
-    const childStartMs = Date.now();
-    writeFileSync(
-      journalPath,
-      JSON.stringify({ sessionId, sessionFile, ownerPid: process.pid, childPid, startedAt, ownerStartMs, childStartMs }),
-      { flag: "wx", mode: 0o600 },
-    );
-    return { sessionId, sessionFile, ownerPid: process.pid, childPid, journalPath, startedAt, ownerStartMs, childStartMs };
-  } catch {
-    return undefined;
-  }
-}
-
-function cleanupSubagentJournal(journal: Pick<SubagentJournal, "journalPath">): void {
-  try { rmSync(journal.journalPath, { force: true }); }
-  catch {}
-}
-
-const reapersKey = Symbol.for("pi-subagent.orphan-reapers");
-const reaperGlobals = globalThis as unknown as Record<symbol, Map<string, Promise<void>> | undefined>;
-const reapers = reaperGlobals[reapersKey] ??= new Map<string, Promise<void>>();
 
 export function reapSubagentOrphans(
   orphanDir = SUBAGENT_ORPHAN_DIR,
   options: { scanRunDirs?: boolean } = {},
 ): Promise<void> {
-  const dir = resolve(orphanDir);
-  const scanRunDirs = options.scanRunDirs !== false;
-  let active = reapers.get(dir);
-  if (!active) {
-    active = scanSubagentOrphans(dir, scanRunDirs).finally(() => reapers.delete(dir));
-    reapers.set(dir, active);
-  }
-  return active;
+  return createProcessSupervisor({ subagentDir: orphanDir }).reapSubagents({
+    scanRunDirs: options.scanRunDirs,
+    onFinalizeRunDir: finalizeInterruptedRun,
+  });
 }
 
 /**
@@ -1033,95 +965,6 @@ function finalizeInterruptedRun(runDir: string): void {
   writeJsonAtomic(statusPath, { ...status, state: "failed", partial: true, limitReason: "interrupted", endedAt: Date.now() });
 }
 
-const finalizedRunDirs = new Set<string>();
-
-async function scanSubagentOrphans(orphanDir: string, scanRunDirs = true): Promise<void> {
-  if (!ensureSubagentOrphanDir(orphanDir)) return;
-  let names: string[];
-  try {
-    names = readdirSync(orphanDir);
-  } catch {
-    return;
-  }
-  const terminated = new Set<number>();
-  const matchesStart = createProcessStartMatcher();
-  for (const name of names) {
-    const runOwner = ORPHAN_RUN_DIR_PATTERN.exec(name);
-    if (runOwner) {
-      if (!scanRunDirs) continue;
-      const path = join(orphanDir, name);
-      const cacheKey = `${orphanDir}:${name}`;
-      if (finalizedRunDirs.has(cacheKey)) continue;
-      try {
-        if (subagentAlive(Number(runOwner[1])) !== false) continue;
-        const info = statSync(path);
-        if (!info.isDirectory()) continue;
-        // The owner is gone: a host polling status.json would show the run as running forever
-        // (ADR 0002). Settle it as an interrupted, partial failure now; the directory itself is
-        // still retention-managed and deleted after a week.
-        finalizeInterruptedRun(path);
-        finalizedRunDirs.add(cacheKey);
-        if (Date.now() - info.mtimeMs > 7 * 24 * 60 * 60 * 1000) {
-          rmSync(path, { recursive: true, force: true });
-          finalizedRunDirs.delete(cacheKey);
-        }
-      } catch {}
-      continue;
-    }
-    if (!name.startsWith("sub_") || !name.endsWith(".journal.json")) continue;
-    const journalPath = join(orphanDir, name);
-    try {
-      const id = name.slice(0, -".journal.json".length);
-      if (!id.startsWith("sub_") || !SESSION_ID_PATTERN.test(id)) continue;
-      const parsed = JSON.parse(readFileSync(journalPath, "utf8")) as Partial<SubagentJournal>;
-      if (typeof parsed.sessionId !== "string" || !SESSION_ID_PATTERN.test(parsed.sessionId)) continue;
-      if (parsed.sessionFile !== undefined && (typeof parsed.sessionFile !== "string" || !isAbsolute(parsed.sessionFile) || !basename(parsed.sessionFile).endsWith(`_${parsed.sessionId}.jsonl`))) continue;
-      if (typeof parsed.ownerPid !== "number" || !Number.isSafeInteger(parsed.ownerPid) || parsed.ownerPid <= 0) continue;
-      if (typeof parsed.childPid !== "number" || !Number.isSafeInteger(parsed.childPid) || parsed.childPid <= 0) continue;
-      if (typeof parsed.startedAt !== "number" || !Number.isFinite(parsed.startedAt) || parsed.startedAt <= 0) continue;
-      const journal: SubagentJournal = {
-        sessionId: parsed.sessionId,
-        sessionFile: parsed.sessionFile,
-        ownerPid: parsed.ownerPid,
-        childPid: parsed.childPid,
-        journalPath,
-        startedAt: parsed.startedAt,
-        ownerStartMs: typeof parsed.ownerStartMs === "number" && Number.isFinite(parsed.ownerStartMs) ? parsed.ownerStartMs : undefined,
-        childStartMs: typeof parsed.childStartMs === "number" && Number.isFinite(parsed.childStartMs) ? parsed.childStartMs : undefined,
-      };
-      if (subagentAlive(journal.ownerPid) !== false) {
-        // The owner pid is still alive: it is either the original owner or PID reuse. Without
-        // a recorded start time we cannot tell, so keep the conservative skip.
-        if (journal.ownerStartMs === undefined) continue;
-        const sameOwner = await matchesStart(journal.ownerPid, journal.ownerStartMs);
-        if (sameOwner !== false) continue;
-      }
-      if (terminated.has(journal.childPid)) continue;
-      let childAlive = subagentAlive(journal.childPid);
-      if (childAlive === undefined) continue;
-      if (childAlive === true && journal.childStartMs !== undefined) {
-        const sameChild = await matchesStart(journal.childPid, journal.childStartMs);
-        // undefined = platform cannot report identity: fall back to liveness so a real orphan is
-        // not skipped forever; false = pid reuse, do not kill the unrelated process.
-        if (sameChild === false) childAlive = false;
-      }
-      // The child's own Background Tasks were spawned detached into separate process groups,
-      // so killing the child's group does not reach them. Stop them first, whether the child
-      // is still alive or already gone. Keep the subagent journal while any background kill is
-      // unconfirmed so the next reaper pass retries the cascade.
-      const background = await killBackgroundTasksOwnedBy(journal.childPid, { ownerStartMs: journal.childStartMs });
-      if (childAlive === false) {
-        if (background.pending === 0) cleanupSubagentJournal(journal);
-        continue;
-      }
-      if (await killProcessTree(journal.childPid)) {
-        terminated.add(journal.childPid);
-        if (background.pending === 0) cleanupSubagentJournal(journal);
-      }
-    } catch {}
-  }
-}
-
 // ── Subprocess runner ─────────────────────────────────────────────────
 export type SteerDisposition = "delivered" | "queued" | "handled";
 
@@ -1168,13 +1011,13 @@ export function runPi(
       windowsHide: true,
       detached: !isWin,
     });
-    const journal = cli.pid === undefined ? undefined : writeSubagentJournal(state.sessionId, cli.pid, cfg.resumeSessionFile);
+    const journal = cli.pid === undefined ? undefined : processSupervisor.writeSubagentJournal(state.sessionId, cli.pid, cfg.resumeSessionFile);
     if (cli.pid !== undefined) activeSubagentChildren.set(cli.pid, journal?.childStartMs);
     const unregisterChild = () => {
       if (cli.pid !== undefined) activeSubagentChildren.delete(cli.pid);
     };
     const cleanupJournal = () => {
-      if (journal) cleanupSubagentJournal(journal);
+      if (journal) processSupervisor.removeSubagentJournal(journal);
     };
     cli.on("error", () => {
       unregisterChild();
@@ -1203,7 +1046,7 @@ export function runPi(
       if (pid === undefined) return backgroundCleanup;
       backgroundCleanup = backgroundCleanup.then(async (previous) => {
         try {
-          const next = await killBackgroundTasksOwnedBy(pid, { ownerStartMs: journal?.childStartMs });
+          const next = await processSupervisor.killOwnedBackgroundTasks(pid, { ownerStartMs: journal?.childStartMs });
           return { killed: previous.killed + next.killed, pending: next.pending };
         } catch {
           return { killed: previous.killed, pending: previous.pending };
@@ -1211,20 +1054,14 @@ export function runPi(
       });
       return backgroundCleanup;
     };
-    let backgroundRetryTimer: ReturnType<typeof setTimeout> | null = null;
-    let backgroundRetryAttempt = 0;
+    const backgroundRetry = createKillRetryScheduler(() => {
+      void stopChildBackgroundTasks().then((result) => {
+        if (result.pending === 0) cleanupJournal();
+        else backgroundRetry.schedule();
+      });
+    });
     const retryChildBackgroundTasks = () => {
-      if (backgroundRetryTimer) return;
-      const delay = Math.min(5000, 200 * 2 ** Math.min(backgroundRetryAttempt, 4));
-      backgroundRetryAttempt += 1;
-      backgroundRetryTimer = setTimeout(() => {
-        backgroundRetryTimer = null;
-        void stopChildBackgroundTasks().then((result) => {
-          if (result.pending === 0) cleanupJournal();
-          else retryChildBackgroundTasks();
-        });
-      }, delay);
-      backgroundRetryTimer.unref?.();
+      backgroundRetry.schedule();
     };
     const pendingCommands = new Map<string, {
       resolve: (event: JsonObject) => void;
@@ -1249,8 +1086,7 @@ export function runPi(
     const treeAlive = () => {
       if (cli.pid === undefined) return false;
       if (isWin) return !childDead();
-      try { process.kill(-cli.pid, 0); return true; }
-      catch (error) { return (error as NodeJS.ErrnoException).code !== "ESRCH"; }
+      return processSupervisor.probeGroup(cli.pid) !== "dead";
     };
     const killFallback = (why: string): void => {
       try {
@@ -1741,7 +1577,7 @@ export function acquireSubagentSession(
 ): { release: () => void; sessionFile?: string } {
   assertSessionIdShape(sessionId, resume ? "continueSession" : "id");
   const dir = join(agentDir, "subagent-sessions");
-  if (!ensureSubagentOrphanDir(dir)) throw new Error("Cannot create private subagent session state: " + dir);
+  if (!ensurePrivateDir(dir)) throw new Error("Cannot create private subagent session state: " + dir);
   const ownerPath = join(dir, sessionId + ".json");
   const lockPath = join(dir, sessionId + ".lock");
   const token = JSON.stringify({ pid: process.pid, token: randomBytes(16).toString("hex") });
@@ -2935,7 +2771,7 @@ export default function subagentExtension(pi: {
         return result;
       };
       try {
-        if (ensureSubagentOrphanDir(SUBAGENT_ORPHAN_DIR)) {
+        if (ensurePrivateDir(SUBAGENT_ORPHAN_DIR)) {
           const dir = mkdtempSync(join(SUBAGENT_ORPHAN_DIR, `run-${process.pid}-`));
           if (/[\r\n]/.test(dir)) rmSync(dir, { recursive: true });
           else {
