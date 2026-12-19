@@ -4,10 +4,23 @@ import { chmodSync, readdirSync, readFileSync, realpathSync, mkdirSync, mkdtempS
 import { randomBytes } from "node:crypto";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { StringDecoder } from "node:string_decoder";
-import { homedir, tmpdir } from "node:os";
-import { fileURLToPath } from "node:url";
-import { getAgentDir, getPackageDir, type ExtensionAPI, type ExtensionCommandContext, type MessageRenderer } from "@earendil-works/pi-coding-agent";
+import { tmpdir } from "node:os";
+import { getPackageDir, type ExtensionAPI, type ExtensionCommandContext, type MessageRenderer } from "@earendil-works/pi-coding-agent";
 import { Box, Text } from "@earendil-works/pi-tui";
+import {
+  DEFAULT_STALL_TIMEOUT_MS,
+  ROSTER_SECTION,
+  buildAgentRosterText,
+  buildSubagentPrompt,
+  isCodemodeActive,
+  parseNonNegativeInt,
+  resolveAgentDir,
+  resolveAgentRole,
+  resolveRunConfig,
+  runSubagentConfigCommand,
+  splitModelThinking,
+  type PiRunConfig,
+} from "./roles.js";
 import {
   registerBackgroundWork,
   runningBackgroundWork,
@@ -20,91 +33,6 @@ import {
 } from "../shared/completion-delivery.js";
 import { EMPTY_KILL_RESULT, killBackgroundTasksOwnedBy, killBackgroundTasksOwnedBySync, type KillOwnedBackgroundResult } from "../shared/background-journals.js";
 import { killProcessTree, killProcessTreeSync, approximateProcessStartMs, createProcessStartMatcher } from "../shared/process-tree.js";
-
-export interface AgentConfig {
-  description?: string;
-  model?: string;
-  thinking?: string;
-  tools?: string[];
-  systemPrompt?: string;
-  maxTurns?: number;
-  timeoutMs?: number;
-  /** Stall watchdog window in ms; 0 disables it. Absent: DEFAULT_STALL_TIMEOUT_MS. */
-  stallTimeoutMs?: number;
-}
-
-export const BUILTIN_AGENTS_DIR = fileURLToPath(new URL("./agents", import.meta.url));
-
-export function listBuiltinAgentNames(): string[] {
-  try {
-    return readdirSync(BUILTIN_AGENTS_DIR, { withFileTypes: true })
-      .filter((entry) => entry.isFile() && entry.name.toLowerCase().endsWith(".md"))
-      .map((entry) => entry.name.slice(0, -3).trim().toLowerCase())
-      .filter(Boolean)
-      .sort();
-  } catch {
-    return [];
-  }
-}
-
-export const SUBAGENT_GUIDE_PROMPT = [
-  "User invoked /subagent-config to configure built-in or custom subagent roles.",
-  "",
-  "Subagent roles are Markdown files with YAML frontmatter:",
-  "- Global roles: ~/.pi/agent/agents/<role>.md",
-  "- Project roles: .pi/agents/<role>.md (requires trusted project; overrides global)",
-  "- Built-in roles: explore (read-only codebase search), general (multi-step tasks)",
-  "- Modifying built-in roles (explore, general): create or edit ~/.pi/agent/agents/<role>.md (global) or .pi/agents/<role>.md (project) with the same role name. Partial frontmatter overrides are merged onto the built-in template — any omitted fields (description, tools, system prompt body) automatically keep their built-in defaults, so you can set just `model`, `thinking`, `maxTurns`, `timeoutMs`, or `stallTimeoutMs` without copying the built-in prompt.",
-  "- Supported frontmatter keys: description, model, thinking (off|minimal|low|medium|high|xhigh|max), tools (comma-separated), maxTurns, timeoutMs, stallTimeoutMs (0 disables the stall watchdog); Markdown body is the role system prompt.",
-  "",
-  "Help the user inspect or update the built-in role overrides (explore, general) or create/edit a custom role Markdown file directly.",
-].join("\n");
-
-/** What the child will actually get, for the config listing: a level in the role document, the
- * parent's level when the child runs the parent's model, or that model's own default. */
-function agentThinkingLabel(config: { model?: string; thinking?: string }, parentModel?: string): string {
-  if (config.thinking) return config.thinking;
-  const level = /:(off|minimal|low|medium|high|xhigh|max)$/i;
-  const roleModel = config.model?.replace(level, "");
-  if (roleModel && roleModel !== parentModel?.replace(level, "")) return "child default";
-  return "inherit";
-}
-
-function describeActiveRolesForPrompt(cwd: string, projectTrusted: boolean, parentModel?: string): string {
-  const names = listDiscoveredAgentNames(cwd, projectTrusted);
-  if (names.length === 0) return "(none)";
-  const builtins = new Set(listBuiltinAgentNames());
-  return names
-    .map((name) => {
-      const { config, sourcePath } = findAgentDefinition(cwd, name, projectTrusted);
-      const parts = [
-        builtins.has(name) ? (sourcePath && !sourcePath.startsWith(BUILTIN_AGENTS_DIR) ? `built-in overridden by ${sourcePath}` : "built-in default") : (sourcePath ?? "custom"),
-        `model=${config.model ?? "inherit"}`,
-        `thinking=${agentThinkingLabel(config, parentModel)}`,
-        `tools=${config.tools ? config.tools.join(",") : "inherit"}`,
-        `maxTurns=${config.maxTurns ?? "none"}`,
-        `timeoutMs=${config.timeoutMs ? fmtDur(config.timeoutMs) : "none"}`,
-      ];
-      return `- ${name} (${parts.join(", ")})`;
-    })
-    .join("\n");
-}
-
-export async function runSubagentConfigCommand(
-  pi: Pick<ExtensionAPI, "sendUserMessage">,
-  args = "",
-  ctx?: Pick<PiExtensionContext, "cwd" | "isProjectTrusted" | "model">,
-): Promise<void> {
-  const cwd = ctx?.cwd ?? process.cwd();
-  const trusted = ctx?.isProjectTrusted?.() ?? true;
-  const parentModel = ctx?.model ? `${ctx.model.provider}/${ctx.model.id}` : undefined;
-  const activeSummary = `Current roles:\n${describeActiveRolesForPrompt(cwd, trusted, parentModel)}`;
-  const trimmed = args.trim();
-  const message = trimmed
-    ? `${SUBAGENT_GUIDE_PROMPT}\n\n${activeSummary}\n\nUser request: ${trimmed}`
-    : `${SUBAGENT_GUIDE_PROMPT}\n\n${activeSummary}`;
-  pi.sendUserMessage(message);
-}
 
 const BACK = "Back";
 const VIEW_STATUS = "View status & output";
@@ -290,68 +218,6 @@ export interface SubagentTaskItem {
   isolation?: "off" | "worktree";
 }
 
-export interface PiRunConfig {
-  model?: string;
-  thinking?: string;
-  tools?: string[];
-  cwd?: string;
-  /** Session display name, derived from the call's description. */
-  name?: string;
-  sessionId?: string;
-  resumeSession?: string;
-  /** Verified transcript path; only the extension entry may supply it. */
-  resumeSessionFile?: string;
-  timeoutMs?: number;
-  maxTurns?: number;
-  /** Stall watchdog window in ms; 0 disables it. */
-  stallTimeoutMs?: number;
-  env?: Record<string, string>;
-}
-
-
-
-const MAX_AGENT_NAME_LENGTH = 128;
-
-export function isValidAgentName(value: string): boolean {
-  const name = value.trim();
-  return (
-    name.length > 0 &&
-    name.length <= MAX_AGENT_NAME_LENGTH &&
-    !/[\u0000-\u001F\u007F-\u009F\u2028\u2029\\/]/.test(name) &&
-    !name.includes("..")
-  );
-}
-
-export function parsePositiveInt(v: unknown): number | undefined {
-  return typeof v === "number" && Number.isInteger(v) && v > 0 ? v : undefined;
-}
-
-/** Like parsePositiveInt, but keeps 0 (it is meaningful for the stall watchdog: disabled). */
-export function parseNonNegativeInt(v: unknown): number | undefined {
-  return typeof v === "number" && Number.isInteger(v) && v >= 0 ? v : undefined;
-}
-
-export function listDiscoveredAgentNames(cwd: string, projectTrusted = false): string[] {
-  const seen = new Set<string>(listBuiltinAgentNames());
-  const agentDir = process.env.PI_CODING_AGENT_DIR?.trim() || getAgentDir();
-  const dirs = [
-    join(homedir(), ".pi", "agents"),
-    join(agentDir, "agents"),
-    ...(projectTrusted ? [join(cwd, ".pi", "agents")] : []),
-  ];
-  for (const dir of dirs) {
-    try {
-      for (const entry of readdirSync(dir, { withFileTypes: true })) {
-        if (!entry.isFile() && !entry.isSymbolicLink()) continue;
-        if (!entry.name.toLowerCase().endsWith(".md")) continue;
-        const name = entry.name.slice(0, -3).trim().toLowerCase();
-        if (isValidAgentName(name)) seen.add(name);
-      }
-    } catch {}
-  }
-  return Array.from(seen).sort();
-}
-
 // ── Constants ─────────────────────────────────────────────────────────
 const MAX_TAIL = 256 * 1024;
 const MAX_TOOL_ARG_CHARS = 2048;
@@ -387,11 +253,6 @@ if (!subagentGlobals[CHILD_EXIT_HOOK_KEY]) {
 }
 const THROTTLE_MS = 300;
 const MAX_FALLBACK_OUTPUT_CHARS = 8192;
-// No default turn or wall-clock budget (ADR 0002): a child runs until it settles, until the
-// caller or role document opts into maxTurns / timeoutMs, or until it stops making progress.
-// Progress is any event from the child (a streamed delta, a tool starting or ending, a turn);
-// silence for this long is a stall, handled like any other limit.
-export const DEFAULT_STALL_TIMEOUT_MS = 10 * 60 * 1000; // 10 minutes
 
 /** Child events that count as progress for the stall watchdog. */
 const PROGRESS_EVENTS: ReadonlySet<string> = new Set([
@@ -487,14 +348,6 @@ function activeRun(d: ProgressDetails): RunState | undefined {
   return d.runs.find((r) => r.status === "running") ?? d.runs.at(-1);
 }
 
-function splitModelThinking(model?: string, fallbackThinking?: string) {
-  const m = model?.match(/^(.*):(off|minimal|low|medium|high|xhigh|max)$/i);
-  return {
-    model: m ? m[1] : model,
-    thinking: (m?.[2] ?? fallbackThinking)?.toLowerCase(),
-  };
-}
-
 function modelLabel(r: RunState): string | undefined {
   const { model, thinking } = splitModelThinking(r.model, r.thinking);
   if (!model) return undefined;
@@ -535,8 +388,7 @@ export function sessionLogPath(
   run: Pick<RunState, "cwd" | "sessionId" | "agentDir">,
 ): string | undefined {
   if (!run.cwd) return undefined;
-  const agentDir =
-    run.agentDir ?? (process.env.PI_CODING_AGENT_DIR?.trim() || join(homedir(), ".pi", "agent"));
+  const agentDir = run.agentDir ?? resolveAgentDir(run.cwd);
   const safe = (path: string) =>
     `--${resolve(path)
       .replace(/^[/\\]/, "")
@@ -816,233 +668,6 @@ export function resolvePiCli(): { command: string; args: string[] } {
   throw new Error("Cannot resolve Pi CLI entry from the current process; set PI_CLI_JS to the Pi cli.js path");
 }
 
-// ── Agent file parsing ────────────────────────────────────────────────
-function splitFM(c: string) {
-  c = c.replace(/^\uFEFF/, "");
-  const m = c.match(/^---\r?\n([\s\S]*?)\r?\n---\r?\n?/);
-  return m
-    ? { fm: m[1] ?? "", body: c.slice(m[0].length) }
-    : { fm: "", body: c };
-}
-
-export function parseAgentFile(filePath: string): AgentConfig {
-  const text = readText(filePath);
-  if (!text) return {};
-  const { fm, body } = splitFM(text);
-  const cfg: AgentConfig = { systemPrompt: body.trim() || undefined };
-  for (const rawLine of fm.split(/\r?\n/)) {
-    const m = rawLine.match(/^([A-Za-z][A-Za-z0-9_-]*)\s*:\s*(.*)$/);
-    if (!m) continue;
-    const k = m[1] ?? "",
-      v = (m[2] ?? "").trim().replace(/^["']|["']$/g, "");
-    if (k === "model") cfg.model = v || undefined;
-    else if (k === "description") cfg.description = v || undefined;
-    else if (k === "thinking") cfg.thinking = v || undefined;
-    else if (k === "tools") {
-      cfg.tools = v
-        .split(",")
-        .map((s) => s.trim().toLowerCase())
-        .filter(Boolean);
-    }
-    // A role document is untrusted user input, so budget keys go through the same
-    // strict positive-integer gate as settings: "maxTurns: abc" is dropped, not 0.
-    else if (k === "maxTurns") cfg.maxTurns = parsePositiveInt(Number(v));
-    else if (k === "timeoutMs") cfg.timeoutMs = parsePositiveInt(Number(v));
-    // stallTimeoutMs admits 0: a role document can opt out of the stall watchdog.
-    else if (k === "stallTimeoutMs") cfg.stallTimeoutMs = parseNonNegativeInt(Number(v));
-  }
-  return cfg;
-}
-
-export function findAgentDefinition(
-  cwd: string,
-  agentName?: string,
-  projectTrusted = true,
-): { config: AgentConfig; found: boolean; sourcePath?: string } {
-  if (!agentName || !isValidAgentName(agentName)) return { config: {}, found: false };
-  const sanitized = agentName
-    .replace(/[\\/]/g, "")
-    .replace(/\.\./g, "")
-    .trim()
-    .toLowerCase();
-  if (!sanitized) return { config: {}, found: false };
-  const baseName = sanitized.endsWith(".md") ? sanitized : `${sanitized}.md`;
-  const agentHome =
-    process.env.PI_CODING_AGENT_DIR ?? join(homedir(), ".pi", "agent");
-  const builtinPath = join(BUILTIN_AGENTS_DIR, baseName);
-  const baseConfig = exists(builtinPath) ? parseAgentFile(builtinPath) : undefined;
-  const userCandidates = [
-    ...(projectTrusted ? [join(cwd, ".pi", "agents", baseName)] : []),
-    join(agentHome, "agents", baseName),
-    join(homedir(), ".pi", "agents", baseName),
-  ];
-  for (const p of userCandidates) {
-    if (exists(p)) {
-      const userConfig = parseAgentFile(p);
-      return {
-        config: baseConfig
-          ? {
-              ...baseConfig,
-              ...Object.fromEntries(Object.entries(userConfig).filter(([, v]) => v !== undefined)),
-            }
-          : userConfig,
-        found: true,
-        sourcePath: p,
-      };
-    }
-  }
-  if (baseConfig) {
-    return { config: baseConfig, found: true, sourcePath: builtinPath };
-  }
-
-  return { config: {}, found: false };
-}
-
-/**
- * Load the agent document for a role, rejecting unknown names. A wrong role
- * name must not silently degrade to a role-less child: the caller asked for
- * specific tools/thinking and would get a different agent without knowing. The
- * error lists the available roles so the caller can correct itself.
- *
- * Omitting `agent` means no role at all: the child is a plain pi process that
- * inherits the parent model/thinking and pi's default toolset, with no system
- * prompt of ours prepended. There is no hidden default role to keep in sync.
- */
-export function resolveAgentRole(
-  cwd: string,
-  agentName?: string,
-  projectTrusted: boolean = true,
-): AgentConfig {
-  const name = typeof agentName === "string" ? agentName.trim() : "";
-  if (!name)
-    throw new Error(
-      "'agent' is required: pass the name of a role from the roster in the system prompt.",
-    );
-  if (!isValidAgentName(name)) {
-    throw new Error("Invalid agent role name: use at most 128 characters and no control or line-separator characters.");
-  }
-  const { config, found } = findAgentDefinition(cwd, name, projectTrusted);
-  if (found) return config;
-  const known = listDiscoveredAgentNames(cwd, projectTrusted);
-  throw new Error(
-    `Unknown agent role "${name}". Available roles: ${known.join(", ") || "(none)"}. ` +
-      "Use one of the roles above.",
-  );
-}
-
-/** System-prompt section carrying the per-session role roster. The single authority for
- * the role list: mutating this section lets Pi patch it, where a returned `systemPrompt`
- * would replace the whole prompt and cost the cached prefix. */
-export const ROSTER_SECTION = "subagent-roles";
-
-/**
- * Roster of selectable agent roles for the system-prompt section, in the spirit of
- * tintinweb's typeList: one line per role, the name plus the role document's
- * `description:` frontmatter — a trigger sentence written for the dispatching
- * model ("Use it to…"), not a property label. Documents without a description
- * and settings-only roles use the default trigger. The required `agent` field
- * selects the role explicitly.
- */
-export function buildAgentRosterText(cwd: string, projectTrusted = false): string {
-  return listDiscoveredAgentNames(cwd, projectTrusted)
-    .map((name) => {
-      const description = findAgentDefinition(cwd, name, projectTrusted).config.description?.trim();
-      return `- ${name}: ${description ?? "This subagent should only be called when explicitly requested."}`;
-    })
-    .join("\n");
-}
-
-/**
- * Determines whether the parent session is actively using codemode.
- * Prioritizes dynamic active tools in the session; falls back to static settings.
- */
-export function isCodemodeActive(pi?: unknown): boolean {
-  try {
-    const piAny = pi as {
-      getSettings?: () => { codemode?: { mode?: string }; defaultTools?: string[] };
-      getActiveTools?: () => string[];
-    };
-    const active = piAny?.getActiveTools?.();
-    if (Array.isArray(active)) {
-      return active.includes("codemode");
-    }
-    const settings = piAny?.getSettings?.();
-    if (settings?.codemode?.mode === "only") return true;
-    const defaultTools = settings?.defaultTools;
-    if (Array.isArray(defaultTools)) {
-      return defaultTools.includes("+codemode") || defaultTools.includes("codemode");
-    }
-  } catch {
-    // fallback
-  }
-  return false;
-}
-
-export function resolveRunCfg(
-  item: Partial<SubagentTaskItem>,
-  agentCfg: AgentConfig,
-  inheritedThinking?: string,
-  inheritedModel?: string,
-  inheritCodemode?: boolean,
-): PiRunConfig {
-  const THINKING_LEVELS = [
-    "off",
-    "minimal",
-    "low",
-    "medium",
-    "high",
-    "xhigh",
-    "max",
-  ];
-  const normalize = (v: unknown): string | undefined => {
-    const s = typeof v === "string" && v.trim() ? v.trim().toLowerCase() : "";
-    return THINKING_LEVELS.includes(s) ? s : undefined;
-  };
-  const suffixRe = /:(off|minimal|low|medium|high|xhigh|max)$/i;
-
-  const agentModel = str(agentCfg.model);
-  const rawModel = agentModel ?? str(inheritedModel);
-  const agentSuffixThinking = normalize(agentModel?.match(suffixRe)?.[1]);
-
-  const baseModel = rawModel?.replace(suffixRe, "");
-  // The parent's thinking level is a per-model setting: carrying it onto a model the role chose
-  // forces a level tuned for a different one. Inherit it only when the model is that same model,
-  // whether inherited or named explicitly by the role.
-  const sameModel = agentModel === undefined || baseModel === str(inheritedModel)?.replace(suffixRe, "");
-  const thinking =
-    normalize(agentCfg.thinking) ??
-    agentSuffixThinking ??
-    (sameModel ? normalize(inheritedThinking) : undefined);
-
-  const rawTools = item.tools ?? agentCfg.tools;
-  const tools =
-    inheritCodemode && rawTools && rawTools.length > 0 && !rawTools.includes("codemode")
-      ? ["codemode", ...rawTools]
-      : rawTools;
-  const cwd = item.cwd ? resolve(item.cwd) : undefined;
-  const resumeSession = str(item.continueSession);
-  const sessionId = item.id ? str(item.id) : undefined;
-  const maxTurns = parsePositiveInt(item.maxTurns) ?? parsePositiveInt(agentCfg.maxTurns);
-  const rawTimeoutMs = parsePositiveInt(item.timeoutMs) ?? parsePositiveInt(agentCfg.timeoutMs);
-  const timeoutMs = rawTimeoutMs === undefined ? undefined : Math.min(rawTimeoutMs, MAX_TIMER_MS);
-  const rawStallTimeoutMs =
-    parseNonNegativeInt(item.stallTimeoutMs) ?? parseNonNegativeInt(agentCfg.stallTimeoutMs) ?? DEFAULT_STALL_TIMEOUT_MS;
-  const stallTimeoutMs = rawStallTimeoutMs === 0 ? 0 : Math.min(rawStallTimeoutMs, MAX_TIMER_MS);
-
-  return {
-    model: baseModel && thinking ? `${baseModel}:${thinking}` : baseModel || rawModel || undefined,
-    thinking,
-    tools,
-    cwd,
-    name: item.continueSession ? undefined : item.description,
-    sessionId: sessionId || undefined,
-    resumeSession: resumeSession || undefined,
-    timeoutMs,
-    maxTurns,
-    stallTimeoutMs,
-  };
-}
-
 export function buildPiArgs(cfg: PiRunConfig): string[] {
   const args = ["--mode", "rpc"];
   if (cfg.name) args.push("--name", cfg.name);
@@ -1228,7 +853,6 @@ export const SUBAGENT_ORPHAN_DIR = join(tmpdir(), "pi-subagent");
 /** Run directory names: `run-<owner pid>-<6 random characters>` (mkdtemp). */
 const ORPHAN_RUN_DIR_PATTERN = /^run-([1-9][0-9]{0,9})-[A-Za-z0-9]{6}$/;
 const SHUTDOWN_WAIT_MS = 5_000;
-const MAX_TIMER_MS = 2_147_483_647;
 
 interface SubagentJournal {
   sessionId: string;
@@ -1319,7 +943,7 @@ function continuationRecordPath(runDir: string): string {
 function writeContinuationRecord(runDir: string, task: SubagentTaskRecord): void {
   const record: ContinuationRecord = {
     taskId: task.id,
-    agentDir: getAgentDir(),
+    agentDir: resolveAgentDir(),
     parentSessionId: task.parentSessionId,
     sessionId: task.sessionId,
     cwd: task.cwd,
@@ -1347,7 +971,7 @@ function* interruptedTasks(parentSessionId: string, orphanDir: string, taskId?: 
     const runDir = join(orphanDir, name);
     const sidecar = readJsonFile(continuationRecordPath(runDir)) as Partial<ContinuationRecord> | undefined;
     if (!sidecar || sidecar.parentSessionId !== parentSessionId) continue;
-    if (sidecar.agentDir && sidecar.agentDir !== getAgentDir()) continue;
+    if (sidecar.agentDir && sidecar.agentDir !== resolveAgentDir()) continue;
     const id = sidecar.taskId;
     if (typeof id !== "string" || !SESSION_ID_PATTERN.test(id) || (taskId !== undefined && id !== taskId)) continue;
     if (typeof sidecar.sessionId !== "string" || !sidecar.sessionId.startsWith("sub_") || !SESSION_ID_PATTERN.test(sidecar.sessionId)) continue;
@@ -2105,18 +1729,6 @@ export function runPi(
   });
 }
 
-export function buildSubagentPrompt(task: string, agentDef: AgentConfig): string {
-  if (agentDef.systemPrompt) {
-    return `${agentDef.systemPrompt}\n\n---\n## Assigned Task\n${task}`;
-  }
-  return task;
-}
-
-function resolveChildAgentDir(cwd: string): string {
-  const agentDir = process.env.PI_CODING_AGENT_DIR;
-  return resolve(cwd, (agentDir || join(homedir(), ".pi", "agent")).replace(/^~(?=$|[/\\])/, () => homedir()));
-}
-
 /** Persist parent ownership and serialize every writer of a child transcript. */
 export function acquireSubagentSession(
   cwd: string,
@@ -2850,7 +2462,7 @@ export async function runSubagent(
     const sessionId =
       item.continueSession || item.id || `sub_${randomBytes(6).toString("hex")}`;
     const agentCfg = resolveAgentRole(cwd, item.agent, projectTrusted);
-    const runCfg = resolveRunCfg(
+    const runCfg = resolveRunConfig(
       { ...item, id: sessionId },
       agentCfg,
       inheritedThinking,
@@ -2861,7 +2473,7 @@ export async function runSubagent(
     const run = newRun(role, role, item.task, sessionId);
     applyRunConfig(run, runCfg);
     run.cwd = runCfg.cwd || cwd;
-    run.agentDir = resolveChildAgentDir(run.cwd);
+    run.agentDir = resolveAgentDir(run.cwd);
     details.runs.push(run);
     emit(true);
 
@@ -3050,7 +2662,7 @@ export default function subagentExtension(pi: {
   let recoveredOrphans = false;
   const completions: ManagedCompletionController<BackgroundSubagentTask> = attachCompletionDelivery<BackgroundSubagentTask>({
     id: "subagent",
-    storageDir: join(getAgentDir(), "completion-notices"),
+    storageDir: join(resolveAgentDir(), "completion-notices"),
     pendingKey: { key: Symbol.for("@bytetrue/pi-subagent.pending-exits"), format: "tasks" },
     format: subagentCompletionFormat,
     pi,
@@ -3273,7 +2885,7 @@ export default function subagentExtension(pi: {
       const resumeFromCwd = continuationOf?.transcriptCwd;
       let lease: ReturnType<typeof acquireSubagentSession>;
       try {
-        lease = acquireSubagentSession(childCwd, resolveChildAgentDir(childCwd), childSessionId, sessionId, Boolean(item.continueSession), resumeFromCwd);
+        lease = acquireSubagentSession(childCwd, resolveAgentDir(childCwd), childSessionId, sessionId, Boolean(item.continueSession), resumeFromCwd);
       } catch (error) {
         // Nothing has run in the worktree yet, so it is discarded rather than settled.
         const leftover = worktree ? await discardWorktree(launchCwd, worktree.path) : undefined;
