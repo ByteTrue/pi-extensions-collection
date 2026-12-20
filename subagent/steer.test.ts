@@ -6,7 +6,8 @@ import { removeIsolatedTmpdir } from "./test-helpers/isolated-tmpdir.js";
 
 vi.mock("node:os", async (importOriginal) => (await import("./test-helpers/isolated-tmpdir.js")).isolatedTmpdir(importOriginal));
 
-import subagentExtension, { runSubagentCommand, subagentManager, SUBAGENT_ORPHAN_DIR, type JsonObject, type PiToolResult } from "./subagent.js";
+import subagentExtension, { runSubagentCommand, subagentManager, type JsonObject, type PiToolResult } from "./subagent.js";
+import { SUBAGENT_ORPHAN_DIR } from "./task-coordinator.js";
 
 type CommandContext = Parameters<typeof runSubagentCommand>[0];
 

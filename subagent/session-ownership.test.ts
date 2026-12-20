@@ -8,7 +8,8 @@ import { removeIsolatedTmpdir } from "./test-helpers/isolated-tmpdir.js";
 vi.mock("node:os", async (importOriginal) => (await import("./test-helpers/isolated-tmpdir.js")).isolatedTmpdir(importOriginal));
 afterAll(removeIsolatedTmpdir);
 
-import register, { acquireSubagentSession, subagentManager, SUBAGENT_ORPHAN_DIR, type JsonObject } from "./subagent.js";
+import register, { subagentManager, type JsonObject } from "./subagent.js";
+import { acquireSubagentSession, SUBAGENT_ORPHAN_DIR } from "./task-coordinator.js";
 
 function fixture() {
   const dir = realpathSync(mkdtempSync(join(tmpdir(), "subagent-owner-")));

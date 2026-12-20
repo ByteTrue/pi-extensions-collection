@@ -36,12 +36,40 @@ export interface WorktreeInfo {
   baseSha: string;
 }
 
+/** Optional root override for **Isolated Worktree** directories and markers; defaults dynamically to `tmpdir()`. */
+export interface WorktreeRootOptions {
+  worktreeRoot?: string;
+}
+
+function resolveWorktreeRoot(rootOrOptions?: string | WorktreeRootOptions): string {
+  if (typeof rootOrOptions === "string") return rootOrOptions;
+  return rootOrOptions?.worktreeRoot ?? tmpdir();
+}
+
+const trackedWorktreeRepos = new Set<string>();
+
+/** Records a repository for active shutdown pruning (`pruneTrackedWorktrees`). */
+export function trackWorktreeRepo(repo: string): void {
+  trackedWorktreeRepos.add(repo);
+}
+
+/** Prunes stale worktree administrative entries for all repositories tracked in this process. */
+export async function pruneTrackedWorktrees(): Promise<void> {
+  const repos = Array.from(trackedWorktreeRepos);
+  trackedWorktreeRepos.clear();
+  for (const repo of repos) await pruneWorktrees(repo);
+}
+
 /**
  * Creates a detached worktree at the parent session's HEAD for one Subagent Task.
  * Isolation is a strict guarantee: anything that prevents the worktree from
  * existing throws, and the caller must fail the task rather than run unisolated.
  */
-export async function createWorktree(cwd: string, taskId: string): Promise<WorktreeInfo> {
+export async function createWorktree(
+  cwd: string,
+  taskId: string,
+  options?: WorktreeRootOptions,
+): Promise<WorktreeInfo> {
   try {
     await git(cwd, ["rev-parse", "--is-inside-work-tree"], 5000);
   } catch {
@@ -59,8 +87,9 @@ export async function createWorktree(cwd: string, taskId: string): Promise<Workt
   // paths walk out of the repository and back into the main checkout.
   const prefix = await git(cwd, ["rev-parse", "--show-prefix"], 5000);
 
+  const root = resolveWorktreeRoot(options);
   const branch = `pi-agent-${taskId}`;
-  const path = join(tmpdir(), `pi-agent-${taskId}-${randomUUID().slice(0, 8)}`);
+  const path = join(root, `pi-agent-${taskId}-${randomUUID().slice(0, 8)}`);
   try {
     await git(cwd, ["worktree", "add", "--detach", path, "HEAD"], 30000);
   } catch (error) {
@@ -68,9 +97,10 @@ export async function createWorktree(cwd: string, taskId: string): Promise<Workt
     await pruneWorktrees(cwd);
     throw new Error(`isolation: could not create a worktree for "${cwd}": ${(error as Error).message}`);
   }
-  // The shutdown prune lives in memory; a marker outlives the process so a later sweep can
+  // Track in memory for shutdown pruning and persist a marker so a later sweep can
   // prune entries whose directory is already gone.
-  rememberWorktreeRepo(cwd);
+  trackWorktreeRepo(cwd);
+  rememberWorktreeRepo(cwd, root);
   const admin = linkedWorktreeAdminDir(path);
   if (admin) {
     try {
@@ -338,7 +368,8 @@ export interface OrphanedWorktree {
  * memory: `/reload` and a restart both empty the in-memory repo set, so the shutdown prune
  * never runs for them. A pending removal can outlive the .git pointer.
  */
-export function findOrphanedWorktrees(root = tmpdir()): OrphanedWorktree[] {
+export function findOrphanedWorktrees(rootOrOptions?: string | WorktreeRootOptions): OrphanedWorktree[] {
+  const root = resolveWorktreeRoot(rootOrOptions);
   const found: OrphanedWorktree[] = [];
   let names: string[];
   try {
@@ -365,7 +396,8 @@ export function findOrphanedWorktrees(root = tmpdir()): OrphanedWorktree[] {
  * ADR 0005 protects interrupted tasks. Only finish an already-requested Git removal
  * when its registration has gone and the directory is empty.
  */
-export async function sweepOrphanedWorktrees(root = tmpdir()): Promise<OrphanedWorktree[]> {
+export async function sweepOrphanedWorktrees(rootOrOptions?: string | WorktreeRootOptions): Promise<OrphanedWorktree[]> {
+  const root = resolveWorktreeRoot(rootOrOptions);
   const orphaned = findOrphanedWorktrees(root);
   // A repository whose every worktree directory is gone cannot be found from disk, and its
   // administrative entries then live forever. Each repository this extension has used leaves one
@@ -478,7 +510,8 @@ function shouldReport(item: OrphanedWorktree): boolean {
 const REPO_MARKER_PREFIX = "pi-agent-repo-";
 
 /** Records a repository this extension made a worktree in, so a later process can prune it. */
-export function rememberWorktreeRepo(repo: string, root = tmpdir()): void {
+export function rememberWorktreeRepo(repo: string, rootOrOptions?: string | WorktreeRootOptions): void {
+  const root = resolveWorktreeRoot(rootOrOptions);
   const digest = createHash("sha256").update(repo).digest("hex").slice(0, 16);
   try {
     writeFileSync(join(root, `${REPO_MARKER_PREFIX}${digest}.json`), JSON.stringify({ repo }), { mode: 0o600 });

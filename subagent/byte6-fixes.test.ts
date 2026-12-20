@@ -13,7 +13,7 @@ import {
   SubagentTaskManager,
   type SubagentInput,
   type SubagentTaskRecord,
-} from "./subagent.js";
+} from "./task-coordinator.js";
 
 const agentDir = mkdtempSync(join(tmpdir(), "subagent-byte6-"));
 beforeAll(() => vi.stubEnv("PI_CODING_AGENT_DIR", agentDir));
@@ -129,7 +129,7 @@ describe("session_shutdown reload keeps notifications (BYTE-6 #17)", () => {
     handlers.get("session_start")?.({}, { sessionManager: { getSessionId: () => "s-reload" } });
     handlers.get("agent_start")?.();
 
-    const record: import("./subagent.js").SubagentTaskRecord = {
+    const record: SubagentTaskRecord = {
       id: "sub_reload_1",
       parentSessionId: "s-reload",
       description: "d",
