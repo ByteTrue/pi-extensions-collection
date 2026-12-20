@@ -252,6 +252,8 @@ describe("task-coordinator canonical metadata projection", () => {
 describe("task-coordinator leases, run directories, and Windows-lock retries", () => {
   it("manages session leases, private continuation.json, and terminal status.json without parentSessionId leaks", async () => {
     const cwd = makeTempDir("subagent-launch-cwd-");
+    mkdirSync(join(cwd, ".pi", "agents"), { recursive: true });
+    writeFileSync(join(cwd, ".pi", "agents", "explore.md"), "---\ntools: read\nmaxTurns: 2\n---\n");
     let releaseRun!: () => void;
     const { agentDir, calls, coordinator } = makeCoordinator({
       run: async (request) => {
@@ -272,14 +274,12 @@ describe("task-coordinator leases, run directories, and Windows-lock retries", (
       cwd,
       parentSessionId: "parent-lease",
       hasExplicitSessionId: true,
-      projectTrusted: false,
+      projectTrusted: true,
       codemodeActive: false,
       input: {
         task: "Inspect code",
         agent: "explore",
         description: "Inspect code",
-        tools: ["read"],
-        maxTurns: 2,
       },
     });
     const details = launched.details as { id: string; sessionId: string; asyncDir: string };
@@ -305,9 +305,9 @@ describe("task-coordinator leases, run directories, and Windows-lock retries", (
       parentSessionId: "parent-lease",
       sessionId: details.sessionId,
       cwd: resolve(cwd),
-      tools: ["read"],
-      budget: { maxTurns: 2 },
     });
+    expect(sidecar).not.toHaveProperty("tools");
+    expect(sidecar).not.toHaveProperty("budget");
 
     // Rejects a concurrent launch while the lock is held.
     await expect(
@@ -433,6 +433,8 @@ describe("task-coordinator leases, run directories, and Windows-lock retries", (
 describe("task-coordinator steer, continuation, and interrupted rehydration", () => {
   it("routes steerOrContinue to running tasks as a Steer Message and to settled tasks as a Continuation Message", async () => {
     const cwd = makeTempDir("subagent-steer-cwd-");
+    mkdirSync(join(cwd, ".pi", "agents"), { recursive: true });
+    writeFileSync(join(cwd, ".pi", "agents", "explore.md"), "---\ntools: read\nmaxTurns: 4\n---\n");
     let releaseFirst!: () => void;
     const steered: string[] = [];
     const { agentDir, calls, coordinator } = makeCoordinator({
@@ -457,7 +459,7 @@ describe("task-coordinator steer, continuation, and interrupted rehydration", ()
       cwd,
       parentSessionId: "parent-sc",
       hasExplicitSessionId: true,
-      projectTrusted: false,
+      projectTrusted: true,
       codemodeActive: false,
     };
 
@@ -467,7 +469,7 @@ describe("task-coordinator steer, continuation, and interrupted rehydration", ()
 
     const launched = await coordinator.launch({
       ...baseOpts,
-      input: { task: "First", agent: "explore", description: "Work", tools: ["read"], maxTurns: 4 },
+      input: { task: "First", agent: "explore", description: "Work" },
     });
     const firstId = (launched.details as { id: string }).id;
     const childSessionId = (launched.details as { sessionId: string }).sessionId;
@@ -558,6 +560,8 @@ describe("task-coordinator steer, continuation, and interrupted rehydration", ()
       limitReason: "interrupted",
       partial: true,
     });
+    expect(rehydrated).not.toHaveProperty("budget");
+    expect(rehydrated).not.toHaveProperty("tools");
     expect(coordinator.listInterruptedTasks("parent-rh").map((t) => t.id)).toEqual([taskId]);
   });
 });

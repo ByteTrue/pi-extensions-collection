@@ -538,7 +538,7 @@ describe("background-terminal completion notices", () => {
     expect(readFileSync(task.outputPath, "utf8")).toContain("HIDDEN-TITLE");
   });
 
-  it("reports a non-zero exit code and a timed-out lifetime in the notice", async () => {
+  it("reports a non-zero exit code and a killed task in the notice", async () => {
     const { sent, handlers, manager, trackSession } = harness();
     const sessionId = trackSession("notice-status-session");
     await handlers.session_start?.({ type: "session_start", reason: "startup" }, ctxFor(sessionId));
@@ -548,12 +548,12 @@ describe("background-terminal completion notices", () => {
     expect(sent[0]?.message.content).toContain("Exit code: 3");
 
     sent.length = 0;
-    manager.start("sleep 30", process.cwd(), sessionId, { timeoutSeconds: 1 });
+    const task = manager.start("sleep 30", process.cwd(), sessionId);
+    manager.kill(task.id, sessionId);
     await vi.waitFor(() => expect(sent).toHaveLength(1), { timeout: 8000 });
     const content = sent[0]?.message.content ?? "";
-    expect(content).toContain('state="timed_out"');
-    expect(content).toContain("Timed out after 1 seconds");
-    expect(content).toContain("Do not start another copy");
+    expect(content).toContain('state="killed"');
+    expect(content).toContain("The task was stopped.");
   });
 
   it("flushes pending completions for the newly active session on session_switch", async () => {

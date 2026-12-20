@@ -249,13 +249,17 @@ describe("subagent steering", () => {
     process.env.FAKE_PI_SETTLE_AFTER_PROMPT = "1";
     const agentDir = mkdtempSync(join(tmpdir(), "steer-continuation-agent-"));
     dirs.push(agentDir);
+    mkdirSync(join(agentDir, "agents"), { recursive: true });
+    writeFileSync(join(agentDir, "agents", "explore.md"), "---\ntools: read\n---\n");
     process.env.PI_CODING_AGENT_DIR = agentDir;
-    const { tools, ctx, logFile, taskId } = await launchFake("steer-continuation", "steer-continuation-parent", { tools: ["read"] });
+    const { tools, ctx, logFile, taskId } = await launchFake("steer-continuation", "steer-continuation-parent");
     await subagentManager.get(taskId)!.done;
     expect(subagentManager.get(taskId)!.status).toBe("succeeded");
     // The run directory carries the private sidecar a later Pi process rehydrates from.
     const sidecar = JSON.parse(readFileSync(join(subagentManager.get(taskId)!.asyncRun!.dir, "continuation.json"), "utf8")) as Record<string, unknown>;
-    expect(sidecar).toMatchObject({ taskId, parentSessionId: "steer-continuation-parent", sessionId: subagentManager.get(taskId)!.sessionId, tools: ["read"] });
+    expect(sidecar).toMatchObject({ taskId, parentSessionId: "steer-continuation-parent", sessionId: subagentManager.get(taskId)!.sessionId });
+    expect(sidecar).not.toHaveProperty("tools");
+    expect(sidecar).not.toHaveProperty("budget");
 
     const notices: string[] = [];
     await runSubagentCommand({ ...ctx, ui: { notify: (message: string) => notices.push(message) } } as unknown as CommandContext, `steer ${taskId} Continue remaining work`);
@@ -269,7 +273,7 @@ describe("subagent steering", () => {
     expect(prompts).toHaveLength(2);
     expect(prompts[0]?.message).toContain("keep working");
     expect(prompts[1]?.message).toContain("Continue remaining work");
-    // The new run keeps the original call's tool restriction (model and thinking come from the role).
+    // Both runs resolve tools, model, and thinking from the role document.
     const argvs = loggedEntries(logFile).flatMap((entry) => (entry.type === "argv" && entry.argv ? [entry.argv] : []));
     expect(argvs).toHaveLength(2);
     for (const argv of argvs) {
@@ -323,10 +327,12 @@ describe("subagent steering", () => {
     const continued = subagentManager.get(details.id)!;
     await continued.done;
     expect(continued.revivedFrom).toBe(interruptedId);
-    expect(continued.budget?.maxTurns).toBe(3);
+    // Legacy continuation.json budget/tools fields are ignored; the role's current config applies (ADR 0007).
+    expect(continued).not.toHaveProperty("budget");
+    expect(continued).not.toHaveProperty("tools");
     const argv = loggedEntries(logFile).find((entry) => entry.type === "argv")?.argv ?? [];
     expect(argv[argv.indexOf("--session") + 1]).toBe(join(sessionDir, "2026-12-08T00-00-00-000Z_" + childSessionId + ".jsonl"));
-    expect(argv[argv.indexOf("--tools") + 1]).toBe("read");
+    expect(argv[argv.indexOf("--tools") + 1]).toBe("read,bash,grep,find,ls");
   });
 
   it("does not rehydrate a run that is not its own interrupted one", async () => {

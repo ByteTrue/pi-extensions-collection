@@ -94,23 +94,6 @@ describe("createBackgroundTerminalRuntime", () => {
     expect(workB.running("sess")).toEqual([]);
   });
 
-  it("normalizes timeoutSeconds inside the runtime including 0, negative, non-finite, and values above Pi's max", async () => {
-    const dir = makeTempDir();
-    const runtime = createBackgroundTerminalRuntime({
-      storageDir: dir,
-      operations: { exec: async () => ({ exitCode: 0 }) },
-    });
-
-    for (const raw of [0, -5, Number.NaN, Number.POSITIVE_INFINITY]) {
-      const task = runtime.manager.start("noop", process.cwd(), "sess", { timeoutSeconds: raw });
-      expect(task.timeoutSeconds).toBeUndefined();
-    }
-    const clamped = runtime.manager.start("noop", process.cwd(), "sess", { timeoutSeconds: 99_999_999 });
-    expect(clamped.timeoutSeconds).toBe(2_147_483);
-
-    await vi.waitFor(() => expect(runtime.manager.get(clamped.id, "sess")?.status).toBe("exited"));
-  });
-
   it("sweeps and reaps only within its injected storageDir", async () => {
     const dirA = makeTempDir();
     const dirB = makeTempDir();

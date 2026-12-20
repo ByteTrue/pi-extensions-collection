@@ -110,7 +110,7 @@ describe("registerBashDefaultTimeout", () => {
 describe("disclosure of the default", () => {
   const event = () => ({ sections: {} as Record<string, string> });
 
-  it("states the default and the opt-out, so the model can plan around it", () => {
+  it("states the default, unit, omit-by-default guidance, and opt-out so the model can plan around it", () => {
     const handlers = harness(registerBashTimeout);
     const options = event();
     handlers["before_agent_start"]?.({ systemPromptOptions: options }, {});
@@ -118,6 +118,8 @@ describe("disclosure of the default", () => {
     // Literal 120: the documented opencode contract, not the implementation's constant.
     expect(text).toContain("120 seconds");
     expect(text).toContain("timeout: 0");
+    expect(text).toMatch(/omit timeout/i);
+    expect(text).toMatch(/in seconds \(not milliseconds\)/i);
   });
 
   it("names no tool from another extension: this entry must work with background-terminal absent", () => {

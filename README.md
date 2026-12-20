@@ -51,7 +51,7 @@ entry in `~/.pi/agent/settings.json`, for example
 
 | Extension | What it does |
 | --- | --- |
-| [`background-terminal`](./background-terminal/) | `background_run` / `background_status` / `background_kill` tools plus the `/background` menu: pure-background execution whose exit wakes the agent with a `<shell>` notice; no lifetime by default, killed at session exit. Built-in `bash`/`powershell` stay untouched |
+| [`background-terminal`](./background-terminal/) | `background_run` / `background_status` / `background_kill` tools plus the `/background` menu: pure-background execution whose exit wakes the agent with a `<shell>` notice; no lifetime cap, killed at session exit. Built-in `bash`/`powershell` stay untouched |
 | [`bash-timeout`](./bash-timeout/) | Optional 120s default timeout for the built-in `bash`/`powershell` tools; explicit `timeout: 0` disables it and larger values are honored, and a `before_agent_start` section tells the model the default exists (two event hooks; registers no tools) |
 | [`ask-user`](./ask-user/) | `ask_user` tool: single- or multi-select decision questions (required options), with an in-place multiselect checklist and back-navigation |
 | [`goal`](./goal/) | `/goal`: one durable objective per session, continued automatically at Pi's settle boundary until `goal_done` with evidence; untrusted-objective wrapper, 50-round and 3-stall guards, background-work wait, restart pause |

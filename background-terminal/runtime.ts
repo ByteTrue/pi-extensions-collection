@@ -38,7 +38,6 @@ export { runningBackgroundWork, type BackgroundWorkItem };
 export interface BackgroundExecOptions {
   onData: (data: Buffer) => void | Promise<void>;
   signal?: AbortSignal;
-  timeout?: number;
   env?: NodeJS.ProcessEnv;
 }
 
@@ -46,7 +45,6 @@ export interface BackgroundOperations {
   exec: (command: string, cwd: string, options: BackgroundExecOptions) => Promise<{ exitCode: number | null }>;
 }
 
-export const MAX_TIMEOUT_SECONDS = 2_147_483;
 /** Recent-output preview held in memory for background_status; the full output lives in the file. */
 export const TAIL_PREVIEW_CHARS = 4000;
 export const NOTIFICATION_TAIL_LINES = 50;
@@ -105,11 +103,8 @@ export function createBackgroundBashOperations(
   onSpawn?: (pid: number) => void,
 ): BackgroundOperations {
   return {
-    async exec(command, cwd, { onData, signal, timeout, env }) {
+    async exec(command, cwd, { onData, signal, env }) {
       if (signal?.aborted) throw new Error("aborted");
-      if (timeout !== undefined && (typeof timeout !== "number" || !Number.isFinite(timeout) || timeout <= 0 || timeout > MAX_TIMEOUT_SECONDS)) {
-        throw new Error(`Invalid timeout: ${timeout}. Expected a positive number up to ${MAX_TIMEOUT_SECONDS}.`);
-      }
       await access(cwd).catch(() => {
         throw new Error(`Working directory does not exist: ${cwd}`);
       });
@@ -176,8 +171,7 @@ export function createBackgroundBashOperations(
         let code: number | null = null;
         let exitSignal: NodeJS.Signals | null = null;
         let sinkError: unknown;
-        let termination: "aborted" | "timeout" | undefined;
-        let timeoutHandle: ReturnType<typeof setTimeout> | undefined;
+        let aborted = false;
         let pipeGraceHandle: ReturnType<typeof setTimeout> | undefined;
 
         const armPipeGrace = () => {
@@ -190,7 +184,6 @@ export function createBackgroundBashOperations(
         };
 
         const cleanup = () => {
-          clearTimeout(timeoutHandle);
           clearTimeout(pipeGraceHandle);
           killRetry.cancel();
           unregisterExecution();
@@ -206,25 +199,23 @@ export function createBackgroundBashOperations(
 
         const maybeFinish = () => {
           if (settled || writing || !exited) return;
-          if (!sinkError && !termination && !pipes.every((pipe) => pipe.readableEnded || pipe.destroyed)) {
+          if (!sinkError && !aborted && !pipes.every((pipe) => pipe.readableEnded || pipe.destroyed)) {
             armPipeGrace();
             return;
           }
           settled = true;
           cleanup();
           if (sinkError) reject(sinkError);
-          else if (termination === "aborted") reject(new Error("aborted"));
-          else if (termination === "timeout") reject(new Error(`timeout:${timeout}`));
+          else if (aborted) reject(new Error("aborted"));
           else {
             const sigNum = exitSignal ? osConstants.signals[exitSignal as keyof typeof osConstants.signals] : undefined;
             resolve({ exitCode: code ?? (exitSignal ? 128 + (sigNum ?? 1) : null) });
           }
         };
 
-        const terminate = (reason: "aborted" | "timeout") => {
-          if (settled || termination) return;
-          termination = reason;
-          clearTimeout(timeoutHandle);
+        const onAbort = () => {
+          if (settled || aborted) return;
+          aborted = true;
           signal?.removeEventListener("abort", onAbort);
           if (exited) {
             for (const pipe of pipes) pipe.destroy();
@@ -233,8 +224,6 @@ export function createBackgroundBashOperations(
           }
           stopTree();
         };
-
-        const onAbort = () => terminate("aborted");
         const onChildError = (err: Error) => {
           if (settled) return;
           if (writing) {
@@ -261,7 +250,7 @@ export function createBackgroundBashOperations(
             for (const pipe of pipes) pipe.pause();
             return;
           }
-          if (settled || sinkError || termination) {
+          if (settled || sinkError || aborted) {
             maybeFinish();
             return;
           }
@@ -318,9 +307,6 @@ export function createBackgroundBashOperations(
           }
           signal.addEventListener("abort", onAbort, { once: true });
         }
-        if (timeout !== undefined) {
-          timeoutHandle = setTimeout(() => terminate("timeout"), timeout * 1000);
-        }
         pump();
       });
     },
@@ -328,30 +314,10 @@ export function createBackgroundBashOperations(
 }
 
 // ---------------------------------------------------------------------------
-// shell-timeout
-// ---------------------------------------------------------------------------
-
-/**
- * An explicit lifetime cap the caller actually asked for, in seconds. `0` is a
- * valid explicit value and means "no timeout" (opencode's shell contract);
- * negative, non-finite and non-number values count as absent.
- *
- * background_run keeps no default lifetime: a background task ends when the
- * command exits, when an explicit timeout expires, when background_kill stops
- * it, or when the owning Pi session shuts down. An explicit value above the
- * provider's own ceiling is clamped to it, because the shell operation would
- * otherwise reject the run outright.
- */
-function explicitTimeout(value: unknown): number | undefined {
-  if (typeof value !== "number" || !Number.isFinite(value) || value <= 0) return undefined;
-  return Math.min(value, MAX_TIMEOUT_SECONDS);
-}
-
-// ---------------------------------------------------------------------------
 // background manager
 // ---------------------------------------------------------------------------
 
-export type BackgroundStatus = "running" | "exited" | "killed" | "failed" | "timed_out";
+export type BackgroundStatus = "running" | "exited" | "killed" | "failed";
 
 export interface BackgroundTask {
   id: string;
@@ -366,8 +332,6 @@ export interface BackgroundTask {
   tail: string;
   /** True when older output was dropped from the in-memory preview. */
   tailTruncated?: boolean;
-  /** Lifetime cap in seconds, when one was explicitly set. */
-  timeoutSeconds?: number;
   error?: string;
 }
 
@@ -385,8 +349,6 @@ export interface InternalBackgroundTask extends BackgroundTask {
 }
 
 export interface StartBackgroundOptions {
-  /** Hard lifetime cap in seconds; the task is killed when it expires. */
-  timeoutSeconds?: number;
   /** Shell operations to run the command with; defaults to bash with no custom shellPath. */
   operations?: BackgroundOperations;
   /** Shell path resolved from the live settings when `operations` is not supplied. */
@@ -501,7 +463,6 @@ export class BackgroundManager {
     const fileStream = createWriteStream(outputPath, { flags: "a" });
     const controller = new AbortController();
     const decoder = new StringDecoder("utf8");
-    const timeoutSeconds = explicitTimeout(options?.timeoutSeconds);
 
     const task: InternalBackgroundTask = {
       id,
@@ -515,7 +476,6 @@ export class BackgroundManager {
       lineCount: 0,
       tail: "",
       tailTruncated: false,
-      timeoutSeconds,
       controller,
       notifyOnExit: true,
       notified: false,
@@ -533,7 +493,7 @@ export class BackgroundManager {
     });
     // Output-file cap: a pathological producer (`yes`) can otherwise write tens of GB.
     // Past the cap the file stops growing and a marker line records what was dropped;
-    // the task itself keeps running to its exit or explicit timeout.
+    // the task itself keeps running until it exits, is killed, or the session ends.
     let fileBytes = 0;
     let fileCapped = false;
 
@@ -561,8 +521,6 @@ export class BackgroundManager {
       return ops.exec(wrapped, cwd, {
         signal: controller.signal,
         env: options?.env,
-        // The backend owns the explicit lifetime and kills the process tree on timeout.
-        timeout: timeoutSeconds,
         onData: (chunk) => {
           this.appendTail(task, decoder.write(chunk));
           if (fileCapped) return;
@@ -586,8 +544,6 @@ export class BackgroundManager {
       .catch((error) => {
         if (task.error) {
           task.status = "failed";
-        } else if (error instanceof Error && error.message.startsWith("timeout:")) {
-          task.status = "timed_out";
         } else if (controller.signal.aborted) {
           task.status = "killed";
         } else {

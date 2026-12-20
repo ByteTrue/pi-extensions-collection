@@ -43,11 +43,24 @@ afterEach(async () => {
 });
 
 describe("background_run tool", () => {
-  it("defines its own schema: command required, timeout optional", async () => {
+  it("defines its own schema: command only, refusing unknown parameters including timeout", async () => {
     const { runTool } = await createFixture();
     expect(runTool.name).toBe("background_run");
-    expect(Object.keys(runTool.parameters.properties ?? {}).sort()).toEqual(["command", "timeout"]);
-    expect(runTool.parameters.required).toContain("command");
+    expect(Object.keys(runTool.parameters.properties ?? {})).toEqual(["command"]);
+    expect(runTool.parameters.required).toEqual(["command"]);
+    expect(runTool.parameters.additionalProperties).toBe(false);
+
+    await expect(call(runTool, { command: "echo x", timeout: 60 }, SESSION)).rejects.toThrow(
+      /"timeout" is not a parameter of background_run.*background_kill.*timeout/i,
+    );
+    await expect(call(runTool, { command: "echo x", cwd: "/tmp" }, SESSION)).rejects.toThrow(
+      /Unknown parameter: cwd\. Valid parameters: command\./,
+    );
+
+    const description = String(runTool.description);
+    const guidelines = (runTool.promptGuidelines ?? []).join("\n");
+    expect(description).not.toMatch(/\btimeout\b|timed-out/i);
+    expect(guidelines).not.toMatch(/\btimeout\b|renew a long-running/i);
   });
 
   it("returns a task id immediately and never blocks, even for a long command", { timeout: 10_000 }, async () => {
@@ -74,46 +87,13 @@ describe("background_run tool", () => {
     expect(harness.sent[0]?.message.content).toContain("done");
   });
 
-  it("has no lifetime by default; an explicit timeout is honored without a second cap", async () => {
+  it("has no lifetime cap and runs until the command exits or the session ends", async () => {
     const { runTool, runtime } = await createFixture();
     const result = await call(runTool, { command: "echo x" }, SESSION);
     const id = result.content[0]?.text.match(/(bg_[0-9a-f]+)/)?.[1];
     await vi.waitFor(() => expect(runtime.manager.get(id!, SESSION)?.status).not.toBe("running"), { timeout: 5000 });
-    expect(runtime.manager.get(id!, SESSION)?.timeoutSeconds).toBeUndefined();
-    expect(result.content[0]?.text).toContain("No lifetime cap");
-
-    const result2 = await call(runTool, { command: "echo y", timeout: 1800 }, SESSION);
-    const id2 = result2.content[0]?.text.match(/(bg_[0-9a-f]+)/)?.[1];
-    await vi.waitFor(() => expect(runtime.manager.get(id2!, SESSION)?.status).not.toBe("running"), { timeout: 5000 });
-    expect(runtime.manager.get(id2!, SESSION)?.timeoutSeconds).toBe(1800);
-    expect(result2.content[0]?.text).toContain("Lifetime: 1800s");
-
-    const result3 = await call(runTool, { command: "echo z", timeout: 86400 }, SESSION);
-    const id3 = result3.content[0]?.text.match(/(bg_[0-9a-f]+)/)?.[1];
-    await vi.waitFor(() => expect(runtime.manager.get(id3!, SESSION)?.status).not.toBe("running"), { timeout: 5000 });
-    expect(runtime.manager.get(id3!, SESSION)?.timeoutSeconds).toBe(86_400);
-    expect(result3.content[0]?.text).toContain("Lifetime: 86400s");
-  });
-
-  it("treats 0, negative, NaN and Infinity as no lifetime", async () => {
-    // 0 is an explicit opt-out (opencode semantics); negative/non-finite values
-    // carry no meaningful bound and are also treated as absent.
-    const { runTool, runtime } = await createFixture();
-    for (const timeout of [0, -5, Number.NaN, Number.POSITIVE_INFINITY]) {
-      const result = await call(runTool, { command: "echo degenerate", timeout }, SESSION);
-      expect(result.content[0]?.text).toContain("No lifetime cap");
-      const id = result.content[0]?.text.match(/(bg_[0-9a-f]+)/)?.[1];
-      expect(runtime.manager.get(id!, SESSION)?.timeoutSeconds).toBeUndefined();
-    }
-  });
-
-  it("a short explicit timeout hard-kills the task as timed_out", { timeout: 10_000 }, async () => {
-    const { runTool, runtime, harness } = await createFixture();
-    const result = await call(runTool, { command: "sleep 30", timeout: 0.5 }, SESSION);
-    const id = result.content[0]?.text.match(/(bg_[0-9a-f]+)/)?.[1]!;
-    await vi.waitFor(() => expect(harness.sent).toHaveLength(1), { timeout: 8000 });
-    expect(harness.sent[0]?.message.content).toContain(id);
-    expect(runtime.manager.get(id, SESSION)?.status).toBe("timed_out");
+    expect(runtime.manager.get(id!, SESSION)).not.toHaveProperty("timeoutSeconds");
+    expect(result.content[0]?.text).toContain("No lifetime cap; it runs until it exits, background_kill stops it, or the session ends.");
   });
 
   it("passes the session ID to the command", async () => {
@@ -149,13 +129,5 @@ describe("background_run tool", () => {
 
     await harness.handlers.session_shutdown?.({ type: "session_shutdown", reason: "quit" }, ctx);
     expect(runtime.workRegistry.running(SESSION).some((work) => work.id === id)).toBe(false);
-  });
-
-  it("clamps an explicit lifetime at pi's platform maximum", async () => {
-    const { runTool, runtime } = await createFixture();
-    const result = await call(runTool, { command: "echo huge", timeout: 99_999_999 }, SESSION);
-    const id = result.content[0]?.text.match(/(bg_[0-9a-f]+)/)?.[1];
-    expect(runtime.manager.get(id!, SESSION)?.timeoutSeconds).toBe(2_147_483);
-    expect(result.content[0]?.text).toContain("Lifetime: 2147483s");
   });
 });

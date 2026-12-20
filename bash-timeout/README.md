@@ -16,8 +16,10 @@ and discloses it to the model through one `before_agent_start` section:
 - **Explicit timeout** — positive values are respected up to Pi's platform maximum
   of 2,147,483 seconds.
 - **Disclosure** — a `before_agent_start` hook puts the default in a system-prompt
-  section, so the model plans around it instead of reading a cut call as a failure.
-  The text names no other extension's tool: this entry stays self-contained.
+  section, telling the model to omit `timeout` for ordinary commands instead of
+  guessing smaller values, and to pass seconds (not milliseconds) when extending
+  it or `0` to disable it. The text names no other extension's tool: this entry
+  stays self-contained.
 
 The extension registers no tools or commands and leaves tool results unchanged.
 

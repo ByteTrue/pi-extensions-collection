@@ -434,7 +434,7 @@ export default function subagentExtension(pi: {
   pi.registerTool?.({
     name: "subagent",
     label: "Subagent",
-    description: `Delegate ONE self-contained task to an isolated child agent session. 'agent' is required: pass the name of a role from the roster in the system prompt, matching its trigger description to the job; roles come from .pi/agents/ (project, trusted projects only) and ~/.pi/agent/agents/ (global). 'description' is a short 3-5 word label shown to the user.\n\nThe call returns at once with a task id and child sessionID; the result arrives later as a new message that starts your next turn, and a report over about 40,000 characters arrives as a path to read — until then, continue with other work or end your turn. Do not sleep, poll, or ask the child for status, and work on tasks that do not overlap with the child's files. Children share your working directory unless 'cwd' or 'isolation' says otherwise: when several children will write to one repository, pass isolation: "worktree" so each works in its own git worktree. To run several tasks at once, make multiple subagent calls in the same message; use subagent_status to check one, subagent_steer to add mid-run guidance or to continue a task that stopped at a budget limit (a Continuation Message: a new run of the same child session with a fresh budget), and subagent_stop to stop one.`,
+    description: `Delegate ONE self-contained task to an isolated child agent session. 'agent' is required: pass the name of a role from the roster in the system prompt, matching its trigger description to the job; roles come from .pi/agents/ (project, trusted projects only) and ~/.pi/agent/agents/ (global). 'description' is a short 3-5 word label shown to the user.\n\nThe call returns at once with a task id and child sessionID; the result arrives later as a new message that starts your next turn, and a report over about 40,000 characters arrives as a path to read — until then, continue with other work or end your turn. Do not sleep, poll, or ask the child for status, and work on tasks that do not overlap with the child's files. Children share your working directory unless 'cwd' or 'isolation' says otherwise: when several children will write to one repository, pass isolation: "worktree" so each works in its own git worktree. To run several tasks at once, make multiple subagent calls in the same message; use subagent_status to check one, subagent_steer to add mid-run guidance or to continue a settled task (including one that stopped at a role budget or stall limit — a Continuation Message starts a new run of the same child session using the role's current configuration), and subagent_stop to stop one. Tool access and any turn or timeout limits belong strictly to the role's Markdown frontmatter, never to this call.`,
     promptSnippet:
       "Delegate a self-contained job to a roster role in an isolated child session; the call returns at once and the result arrives later as a new message.",
     promptGuidelines: [
@@ -460,12 +460,6 @@ export default function subagentExtension(pi: {
           description:
             "Required short 3-5 word label for the task, displayed to the user and used as the child session title.",
         },
-        tools: {
-          type: "array",
-          items: { type: "string" },
-          description:
-            "Optional active tool selection. Omit to use role/default tools; [] disables tools. Codemode may reach registered codemode/deferred tools outside this selection, so this is not a security sandbox.",
-        },
         cwd: {
           type: "string",
           description: "Optional working directory, resolved relative to the parent session workspace.",
@@ -475,21 +469,6 @@ export default function subagentExtension(pi: {
           enum: ["off", "worktree"],
           description:
             'Optional isolated worktree. "worktree" runs the child in a temporary git worktree created from the parent session\'s HEAD, so parallel writers do not share a checkout; the worktree is removed when the task settles, and any work is preserved on a branch named in the result. "off", or omitting it, runs the child in the parent\'s working directory.',
-        },
-        timeoutMs: {
-          type: "number",
-          description:
-            "Optional wall-clock budget in milliseconds. No default: without it a child runs until it settles or stops making progress. A role document's own timeoutMs applies to that role, and this parameter applies to one Async Run. 0 and negative values are ignored.",
-        },
-        maxTurns: {
-          type: "number",
-          description:
-            "Optional turn budget. No default: without it a child runs until it settles. Hitting it is a resumable failure (partial output kept; continue with subagent_steer). A role document's own maxTurns applies to that role, and this parameter applies to one Async Run. 0 and negative values are ignored.",
-        },
-        stallTimeoutMs: {
-          type: "number",
-          description:
-            "Optional stall watchdog window in milliseconds. Default: 600000 (10m): a child that emits nothing for that long is treated as stalled (a resumable failure; continue with subagent_steer). Streaming deltas and tool events count as progress, and the window is paused while a tool executes. 0 disables the watchdog; negative values are ignored. A role document's own stallTimeoutMs applies to that role.",
         },
       },
       required: ["task", "agent", "description"],
@@ -514,7 +493,7 @@ export default function subagentExtension(pi: {
     name: "subagent_steer",
     label: "Steer Subagent",
     description:
-      "Send a message to one subagent task by id. To a running task it is a Steer Message: Pi incorporates it at the next safe point without interrupting the current tool or restarting the task (a queued receipt means Pi accepted it, not that the model has consumed it). To a task that already settled — completed, failed, or stopped at a budget limit — it is a Continuation Message: it starts a new run of the same child session with a fresh budget and returns a new task id linked by revivedFrom.",
+      "Send a message to one subagent task by id. To a running task it is a Steer Message: Pi incorporates it at the next safe point without interrupting the current tool or restarting the task (a queued receipt means Pi accepted it, not that the model has consumed it). To a task that already settled — completed, failed, or stopped at a role budget or stall limit — it is a Continuation Message: it starts a new run of the same child session with a fresh budget from the role's current frontmatter and returns a new task id linked by revivedFrom.",
     promptSnippet: "Steer one running subagent task, or continue a settled one with a Continuation Message.",
     parameters: {
       type: "object",
@@ -608,7 +587,7 @@ export default function subagentExtension(pi: {
     name: "subagent_stop",
     label: "Stop Subagent",
     description:
-      "Stop a running subagent task by id. The child is cancelled and the call returns at once; the cancellation notice arrives later as its own message. A task that has already settled is reported as such rather than stopped. Use it when the task is on the wrong track or no longer needed: a task stopped at a budget limit is a resumable failure, and subagent_steer continues it with a fresh budget. The id comes from the subagent call or subagent_status.",
+      "Stop a running subagent task by id. The child is cancelled and the call returns at once; the cancellation notice arrives later as its own message. A task that has already settled is reported as such rather than stopped. Use it when the task is on the wrong track or no longer needed: a task stopped at a role budget or stall limit is a resumable failure, and subagent_steer continues it with a fresh budget. The id comes from the subagent call or subagent_status.",
     promptSnippet: "Stop one subagent task.",
     parameters: {
       type: "object",

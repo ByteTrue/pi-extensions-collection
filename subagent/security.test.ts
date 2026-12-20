@@ -108,14 +108,15 @@ describe("subagent security boundaries", () => {
     }
   });
 
-  it("passes an explicit empty tool list to the child as --no-tools", async () => {
+  it("passes a role's explicit empty tool list to the child as --no-tools", async () => {
     const dir = mkdtempSync(join(tmpdir(), "subagent-empty-tools-"));
     try {
+      mkdirSync(join(dir, "agent-home", "agents"), { recursive: true });
+      writeFileSync(join(dir, "agent-home", "agents", "no-tools.md"), "---\ntools:\n---\nNo tools role");
       const child = await executeWithFakePi(dir, {
         task: "review",
-        agent: "explore",
+        agent: "no-tools",
         description: "empty tools",
-        tools: [],
       });
       expect(child.argv).toContain("--no-tools");
       expect(child.argv).not.toContain("--tools");

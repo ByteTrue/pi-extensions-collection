@@ -26,8 +26,10 @@ export const TIMEOUT_SECTION = "bash-timeout";
  * (README, "Deliberate limits"). */
 export function timeoutSection(): string {
   return (
-    `bash and powershell stop after ${DEFAULT_TIMEOUT_SECONDS} seconds unless the call passes its own timeout; ` +
-    "timeout: 0 removes the limit for that call. Pass a timeout for a command that may run longer than that."
+    `bash and powershell stop after ${DEFAULT_TIMEOUT_SECONDS} seconds by default. ` +
+    "Omit timeout for ordinary commands instead of guessing a smaller value; " +
+    "pass timeout in seconds (not milliseconds) only when a command may run longer than " +
+    `${DEFAULT_TIMEOUT_SECONDS} seconds, or timeout: 0 to remove the limit for that call.`
   );
 }
 

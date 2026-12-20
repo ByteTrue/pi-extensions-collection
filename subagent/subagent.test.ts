@@ -47,12 +47,6 @@ afterEach(() => {
 });
 
 describe("subagent unit tests", () => {
-  it("drops non-positive budgets during task normalization", () => {
-    const zeroed = normalizeTask({ task: "x", agent: "explore", description: "x", timeoutMs: 0, maxTurns: -3 });
-    expect(zeroed.timeoutMs).toBeUndefined();
-    expect(zeroed.maxTurns).toBeUndefined();
-  });
-
   it("fails a subagent call with an unknown agent role before starting a task (issue 097)", async () => {
     const registered = new Map<string, JsonObject>();
     const prevChildEnv = process.env.PI_SUBAGENT_CHILD;
@@ -341,6 +335,12 @@ describe("subagent unit tests", () => {
     expect(props).not.toHaveProperty("thinking");
     // Pure background (issue 088): there is no foreground mode to opt out of.
     expect(props).not.toHaveProperty("async");
+    // ADR 0007: budgets and tools live strictly on Subagent Role frontmatter.
+    expect(props).not.toHaveProperty("tools");
+    expect(props).not.toHaveProperty("timeoutMs");
+    expect(props).not.toHaveProperty("maxTurns");
+    expect(props).not.toHaveProperty("stallTimeoutMs");
+    expect(Object.keys(props).sort()).toEqual(["agent", "cwd", "description", "isolation", "task"]);
     expect(registered).not.toHaveProperty("renderResult");
 
     // The agent requirement must stay visible on every model-facing surface,
@@ -1069,7 +1069,22 @@ describe("subagent tool parameters (ADR 0005)", () => {
       /"worktree" is not a parameter.*isolation: "worktree"/,
     );
     expect(() => normalizeTask({ ...base, model: "gpt-5", thinking: "off" } as unknown as SubagentInput)).toThrow(
-      /Unknown parameters: model, thinking\. Valid parameters: task, agent, description, tools, cwd, timeoutMs, maxTurns, stallTimeoutMs, isolation\./,
+      /Unknown parameters: model, thinking\. Valid parameters: task, agent, description, cwd, isolation\./,
+    );
+  });
+
+  it("gives dedicated messages for removed per-call budget and tools parameters (ADR 0007)", () => {
+    expect(() => normalizeTask({ ...base, maxTurns: 6 } as unknown as SubagentInput)).toThrow(
+      /maxTurns.*not a parameter.*stall watchdog.*frontmatter.*\/subagent-config/i,
+    );
+    expect(() => normalizeTask({ ...base, stallTimeoutMs: 0 } as unknown as SubagentInput)).toThrow(
+      /stallTimeoutMs.*not a parameter.*frontmatter.*\/subagent-config.*10-minute stall watchdog/i,
+    );
+    expect(() => normalizeTask({ ...base, timeoutMs: 60_000, stallTimeoutMs: 0 } as unknown as SubagentInput)).toThrow(
+      /timeoutMs.*stallTimeoutMs.*not parameters.*frontmatter.*\/subagent-config/i,
+    );
+    expect(() => normalizeTask({ ...base, tools: ["read"] } as unknown as SubagentInput)).toThrow(
+      /"tools" is not a parameter.*frontmatter/i,
     );
   });
 
@@ -1119,6 +1134,23 @@ describe("subagent tool parameters (ADR 0005)", () => {
         });
         expect(() => validateToolArguments(hostTool, call(valid[name]!)), name).not.toThrow();
         expect(() => validateToolArguments(hostTool, call({ ...valid[name], worktree: true })), name).toThrow();
+      }
+      const subagentHostTool = registered.get("subagent")! as unknown as Parameters<typeof validateToolArguments>[0];
+      const extras: Record<string, unknown>[] = [
+        { maxTurns: 6 },
+        { timeoutMs: 60_000 },
+        { stallTimeoutMs: 0 },
+        { tools: ["read"] },
+      ];
+      for (const extra of extras) {
+        expect(() =>
+          validateToolArguments(subagentHostTool, {
+            type: "toolCall",
+            id: "call",
+            name: "subagent",
+            arguments: { ...valid.subagent, ...extra } as ToolCall["arguments"],
+          }),
+        ).toThrow();
       }
     } finally {
       if (prevChildEnv !== undefined) process.env.PI_SUBAGENT_CHILD = prevChildEnv;

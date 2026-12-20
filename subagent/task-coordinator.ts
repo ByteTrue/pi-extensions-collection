@@ -28,7 +28,6 @@ import {
   buildSubagentPrompt,
   formatDuration,
   isCodemodeActive,
-  parseNonNegativeInt,
   resolveAgentDir as defaultResolveAgentDir,
   resolveAgentRole as defaultResolveAgentRole,
   resolveRunConfig as defaultResolveRunConfig,
@@ -111,15 +110,10 @@ export interface SubagentInput {
   task: string;
   description?: string;
   agent?: string;
-  tools?: string[];
   cwd?: string;
   /** Internal: the settled child session a Continuation Message continues. Not a tool parameter. */
   continueSession?: string;
   id?: string;
-  timeoutMs?: number;
-  maxTurns?: number;
-  /** Stall watchdog window in ms; 0 disables it. Default: DEFAULT_STALL_TIMEOUT_MS. */
-  stallTimeoutMs?: number;
   /** `"worktree"` runs the child in an **Isolated Worktree**; `"off"` or omitted runs it in the parent's working directory. */
   isolation?: "off" | "worktree";
 }
@@ -129,23 +123,12 @@ export interface SubagentTaskItem {
   task: string;
   description: string;
   agent: string;
-  tools?: string[];
   cwd?: string;
   /** Internal: the settled child session a Continuation Message continues. Not a tool parameter. */
   continueSession?: string;
   id?: string;
-  timeoutMs?: number;
-  maxTurns?: number;
-  stallTimeoutMs?: number;
   isolation?: "off" | "worktree";
 }
-
-/** A run-level budget; every field is optional (ADR 0002: no defaults). */
-export type SubagentBudget = {
-  maxTurns?: number;
-  timeoutMs?: number;
-  stallTimeoutMs?: number;
-};
 
 /** The **Isolated Worktree** a Subagent Task ran in: unsettled while it runs, then what settling left behind. */
 export type TaskWorktree =
@@ -173,10 +156,6 @@ export interface SubagentTaskRecord {
   partial?: boolean;
   /** Set on a task started by a Continuation Message: the settled task it continues. */
   revivedFrom?: string;
-  /** The call-level budgets; a Continuation Message applies them to the new run. */
-  budget?: SubagentBudget;
-  /** The call-level tool restriction (undefined = the role's tools); kept by a Continuation Message. */
-  tools?: string[];
   /** Where the child session's transcript lives, when that is not `cwd` (an isolated task continued after its worktree was removed). */
   transcriptCwd?: string;
   /** The **Isolated Worktree** the task ran in, when it was launched with `isolation: "worktree"` (ADR 0005). */
@@ -497,13 +476,10 @@ const TOOL_PARAMETERS = [
   "task",
   "agent",
   "description",
-  "tools",
   "cwd",
-  "timeoutMs",
-  "maxTurns",
-  "stallTimeoutMs",
   "isolation",
 ];
+const BUDGET_PARAMETERS = ["maxTurns", "timeoutMs", "stallTimeoutMs"] as const;
 const KNOWN_INPUT_FIELDS = new Set([...TOOL_PARAMETERS, "continueSession", "id"]);
 
 export function normalizeTask(input: SubagentInput): SubagentTaskItem {
@@ -532,6 +508,21 @@ export function normalizeTask(input: SubagentInput): SubagentTaskItem {
     if (unknown.includes("worktree")) {
       throw new Error(
         '"worktree" is not a parameter of this tool: pass isolation: "worktree" to run the child in an isolated git worktree.',
+      );
+    }
+    const budgetKeys = BUDGET_PARAMETERS.filter((key) => unknown.includes(key));
+    if (budgetKeys.length > 0) {
+      const label =
+        budgetKeys.length === 1
+          ? `"${budgetKeys[0]}" is not a parameter of this tool`
+          : `${budgetKeys.map((key) => `"${key}"`).join(", ")} are not parameters of this tool`;
+      throw new Error(
+        `${label}: budgets and the stall watchdog threshold belong strictly in the role's Markdown frontmatter (via .pi/agents/, ~/.pi/agent/agents/, or /subagent-config); children have no default turn or wall-clock cap and keep a 10-minute stall watchdog unless the role overrides it. Omit ${budgetKeys.length === 1 ? "it" : "them"} and retry.`,
+      );
+    }
+    if (unknown.includes("tools")) {
+      throw new Error(
+        '"tools" is not a parameter of this tool: tool access is defined by the role\'s Markdown frontmatter. Choose a role from the roster (\'explore\' for read-only search, \'general\' for full tools, or a custom role) and omit "tools".',
       );
     }
     throw new Error(
@@ -565,19 +556,9 @@ export function normalizeTask(input: SubagentInput): SubagentTaskItem {
     task,
     description: oneLine(description, 80),
     agent,
-    tools: input.tools,
     cwd: input.cwd,
     continueSession: continueSession || undefined,
     id: id || undefined,
-    timeoutMs:
-      typeof input.timeoutMs === "number" && input.timeoutMs > 0
-        ? input.timeoutMs
-        : undefined,
-    maxTurns:
-      typeof input.maxTurns === "number" && input.maxTurns > 0
-        ? input.maxTurns
-        : undefined,
-    stallTimeoutMs: parseNonNegativeInt(input.stallTimeoutMs),
     isolation,
   };
 }
@@ -1057,8 +1038,6 @@ type ContinuationRecord = Pick<
   | "cwd"
   | "description"
   | "agent"
-  | "budget"
-  | "tools"
   | "startedAt"
   | "worktree"
   | "transcriptCwd"
@@ -1194,8 +1173,6 @@ export function createTaskCoordinator(
       cwd: task.cwd,
       description: task.description,
       agent: task.agent,
-      budget: task.budget,
-      tools: task.tools,
       startedAt: task.startedAt,
       worktree: task.worktree,
       transcriptCwd: task.transcriptCwd,
@@ -1261,10 +1238,6 @@ export function createTaskCoordinator(
         done: Promise.resolve(),
         limitReason: "interrupted",
         partial: true,
-        budget: sidecar.budget,
-        tools: Array.isArray(sidecar.tools)
-          ? sidecar.tools.filter((t): t is string => typeof t === "string")
-          : undefined,
         worktree:
           isObj(sidecar.worktree) &&
           typeof sidecar.worktree.repoCwd === "string" &&
@@ -1392,12 +1365,6 @@ export function createTaskCoordinator(
       done: Promise.resolve(),
       cwd: childCwd,
       revivedFrom: continuationOf?.id,
-      budget: {
-        maxTurns: item.maxTurns,
-        timeoutMs: item.timeoutMs,
-        stallTimeoutMs: item.stallTimeoutMs,
-      },
-      tools: item.tools,
     };
 
     if (worktree) {
@@ -1551,10 +1518,6 @@ export function createTaskCoordinator(
           : `Continue ${task.description}`,
         cwd: task.worktree ? task.worktree.repoCwd : task.cwd,
         continueSession: task.sessionId,
-        maxTurns: task.budget?.maxTurns,
-        timeoutMs: task.budget?.timeoutMs,
-        stallTimeoutMs: task.budget?.stallTimeoutMs,
-        tools: task.tools,
       },
       continuationOf: task,
     });

@@ -153,7 +153,9 @@ it("2 · a live steer keeps the launch id and the notice carries the same id", a
 
 it("4 · hitting the turn limit is a resumable failure: state failed, partial, limitReason, flags", async () => {
   const h = await setup("turns");
-  const details = await launch(h, h.dir, { maxTurns: 1 });
+  mkdirSync(join(h.dir, "agents"), { recursive: true });
+  writeFileSync(join(h.dir, "agents", "explore.md"), "---\nmaxTurns: 1\n---\n");
+  const details = await launch(h, h.dir);
   cleanup.push(() => rmSync(details.asyncDir, { recursive: true, force: true }));
   await subagentManager.get(details.id)?.done;
 
@@ -217,7 +219,9 @@ it("5 · a continuation message to a settled task starts a new run in a new dire
 });
 it("6 · continuing a task that hit its limit runs the same child session with a fresh budget and links the runs", async () => {
   const h = await setup("turns");
-  const first = await launch(h, h.dir, { maxTurns: 1 });
+  mkdirSync(join(h.dir, "agents"), { recursive: true });
+  writeFileSync(join(h.dir, "agents", "explore.md"), "---\nmaxTurns: 1\n---\n");
+  const first = await launch(h, h.dir);
   cleanup.push(() => rmSync(first.asyncDir, { recursive: true, force: true }));
   await subagentManager.get(first.id)?.done;
   expect(statusOf(first.asyncDir)).toMatchObject({ state: "failed", limitReason: "max_turns" });
@@ -228,7 +232,7 @@ it("6 · continuing a task that hit its limit runs the same child session with a
   expectContinuationDetails(second, first, statusOf(first.asyncDir).steps[0]?.sessionFile);
   expect((steer.content[0] as { text: string }).text).toContain("New task ID: " + second.id);
 
-  // The continuation re-applies the original call's budgets to the new run: one fresh turn.
+  // The continuation re-applies the role document's budgets to the new run: one fresh turn.
   await subagentManager.get(second.id)?.done;
   expect(statusOf(second.asyncDir)).toMatchObject({
     state: "failed",

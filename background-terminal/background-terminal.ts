@@ -28,7 +28,6 @@ import {
   createDefaultBackgroundTerminalRuntime,
   describeOutput,
   MANAGER_TASKS_KEY,
-  MAX_TIMEOUT_SECONDS,
   NOTIFICATION_TAIL_LINES,
   OUTPUT_FILE_CAP_BYTES,
   prependAgentBinToPath,
@@ -88,7 +87,7 @@ function registerBackgroundRunTool(pi: ExtensionAPI, taskManager: BackgroundMana
   pi.registerTool({
     name: "background_run",
     label: "Run Command in Background",
-    description: `Starts a shell command in the background and returns immediately with a task id; the command keeps running on its own. Use it for work that should run hands-off — builds, test suites, dev servers, watch mode. When you need the output to decide your next step, use bash instead. After it starts, continue with other work or end your turn: its exit — natural, failed, or timed-out — arrives as a new message that starts your next turn. That notification is how you wait. There is no lifetime by default; pass timeout to set one (0 also means no timeout), and a task that hits it is killed and reported. The exit notice includes recent output. Read the log file only for missing details, not to wait for completion.`,
+    description: `Starts a shell command in the background and returns immediately with a task id; the command keeps running on its own. Use it for work that should run hands-off — builds, test suites, dev servers, watch mode. When you need the output to decide your next step, use bash instead. After it starts, continue with other work or end your turn: its exit — natural, failed, or killed — arrives as a new message that starts your next turn. That notification is how you wait. There is no lifetime cap: tasks run until they exit, background_kill stops them, or the session ends. The exit notice includes recent output. Read the log file only for missing details, not to wait for completion.`,
     promptSnippet: `Start a command in the background; its exit arrives later as a new message. Use bash when you need the result now.`,
     // Positive-first wording (decision 001): each line says what to do; the wait model is stated
     // explicitly because a bare "do not poll" left a vacuum the model filled with `sleep`.
@@ -96,21 +95,24 @@ function registerBackgroundRunTool(pi: ExtensionAPI, taskManager: BackgroundMana
       "Use background_run for work that should run hands-off — builds, test suites, dev servers, watch mode — anything you can leave running while you do other things",
       "When you need a command's output to decide your next step, use bash — it blocks and returns the output",
       "After background_run returns, the command is already running: continue with other work or end your turn. Its exit arrives as a new message that starts your next turn — that notification is how you wait. If nothing else is ready, end your turn instead of repeatedly checking background_status or reading the log",
-      "There is no lifetime by default; pass timeout (seconds) only when the command must be killed at a bound, and restart with background_run when that timeout notification arrives to renew a long-running service. Pi kills every task when the session exits",
+      "Background tasks have no lifetime cap; stop one with background_kill when it is no longer needed, and Pi kills every task when the session exits",
       "For a long-running command you do not need to block on, use background_run instead of tying up bash",
     ],
     parameters: Type.Object({
       command: Type.String({ minLength: 1, description: "The shell command to run in the background" }),
-      timeout: Type.Optional(
-        Type.Number({
-          minimum: 0,
-          maximum: MAX_TIMEOUT_SECONDS,
-          description:
-            "Lifetime cap in seconds. Omit or pass 0 for no timeout; a positive value kills the task when it expires and the completion notice says so. Negative or non-finite values are treated as absent.",
-        }),
-      ),
     }, { additionalProperties: false }),
     async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
+      const unknown = Object.keys(params ?? {}).filter((key) => key !== "command");
+      if (unknown.includes("timeout")) {
+        throw new Error(
+          '"timeout" is not a parameter of background_run: background tasks have no lifetime cap. Stop a task with background_kill, or wrap the command with shell timeout (e.g. "timeout 300 <cmd>") when it must end after a bound.',
+        );
+      }
+      if (unknown.length > 0) {
+        throw new Error(
+          `Unknown parameter${unknown.length > 1 ? "s" : ""}: ${unknown.join(", ")}. Valid parameters: command.`,
+        );
+      }
       // Settings are resolved from the live ctx: an untrusted project's settings must not
       // influence shell resolution here, exactly like Pi's own built-in creation.
       const key = `${ctx.isProjectTrusted() ? "t" : "u"}:${ctx.cwd}`;
@@ -118,15 +120,10 @@ function registerBackgroundRunTool(pi: ExtensionAPI, taskManager: BackgroundMana
         cached = { key, settings: resolveShellOptions(ctx.cwd, ctx.isProjectTrusted()) };
       }
       const task = taskManager.start(params.command, ctx.cwd, ctx.sessionManager.getSessionId(), {
-        timeoutSeconds: params.timeout,
         shellPath: cached.settings.shellPath,
         env: sessionEnv(ctx),
         commandPrefix: cached.settings.commandPrefix,
       });
-      const lifetime =
-        task.timeoutSeconds && task.timeoutSeconds > 0
-          ? `Lifetime: ${task.timeoutSeconds}s; it will be killed if it runs longer.`
-          : "No lifetime cap; it runs until it exits or the session ends.";
       return {
         content: [
           {
@@ -135,7 +132,7 @@ function registerBackgroundRunTool(pi: ExtensionAPI, taskManager: BackgroundMana
               `Started in background: ${task.id}`,
               `status: running`,
               `Output file: ${task.outputPath}`,
-              lifetime,
+              "No lifetime cap; it runs until it exits, background_kill stops it, or the session ends.",
               "Its exit will arrive as a new message with recent output. Do not poll or sleep on it: continue with other work, or end your turn instead of rereading the log.",
             ].join("\n"),
           },
@@ -516,11 +513,7 @@ function formatExitMessage(task: BackgroundTask): string {
   const state = notificationState(task);
   const body: string[] = [formatNotificationOutput(task)];
 
-  if (task.status === "timed_out") {
-    body.push(
-      `Timed out after ${task.timeoutSeconds ?? "?"} seconds. Do not start another copy while it is still being stopped; restart with background_run to renew it if the service should keep running.`,
-    );
-  } else if (task.status === "failed") {
+  if (task.status === "failed") {
     body.push(`Error: ${task.error ?? "unknown error"}`);
   } else if (task.status === "killed") {
     body.push("The task was stopped.");

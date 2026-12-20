@@ -479,8 +479,8 @@ describe("resolveRunConfig", () => {
     expect(explicitRoleThinking.thinking).toBe("low");
   });
 
-  it("prepends codemode without duplicating or altering empty/omitted tool lists", () => {
-    expect(resolveRunConfig({ tools: ["read", "grep"] }, {}, undefined, undefined, true).tools).toEqual([
+  it("prepends codemode without duplicating or altering empty/omitted role tool lists", () => {
+    expect(resolveRunConfig({}, { tools: ["read", "grep"] }, undefined, undefined, true).tools).toEqual([
       "codemode",
       "read",
       "grep",
@@ -490,16 +490,16 @@ describe("resolveRunConfig", () => {
       "read",
       "bash",
     ]);
-    expect(resolveRunConfig({ tools: ["codemode", "read"] }, {}, undefined, undefined, true).tools).toEqual([
+    expect(resolveRunConfig({}, { tools: ["codemode", "read"] }, undefined, undefined, true).tools).toEqual([
       "codemode",
       "read",
     ]);
-    expect(resolveRunConfig({ tools: [] }, {}, undefined, undefined, true).tools).toEqual([]);
+    expect(resolveRunConfig({}, { tools: [] }, undefined, undefined, true).tools).toEqual([]);
     expect(resolveRunConfig({}, {}, undefined, undefined, true).tools).toBeUndefined();
-    expect(resolveRunConfig({ tools: ["read"] }, {}, undefined, undefined, false).tools).toEqual(["read"]);
+    expect(resolveRunConfig({}, { tools: ["read"] }, undefined, undefined, false).tools).toEqual(["read"]);
   });
 
-  it("preserves ADR 0002 no-default-budget rules, stallTimeoutMs: 0 opt-out, and MAX_TIMER_MS clamping", () => {
+  it("resolves ADR 0002/0007 role-only budgets, stallTimeoutMs: 0 opt-out, and MAX_TIMER_MS clamping", () => {
     expect(DEFAULT_STALL_TIMEOUT_MS).toBe(10 * 60 * 1000);
     expect(MAX_TIMER_MS).toBe(2_147_483_647);
 
@@ -513,23 +513,24 @@ describe("resolveRunConfig", () => {
     expect(roleBudgets.timeoutMs).toBe(3_600_000);
     expect(roleBudgets.stallTimeoutMs).toBe(0);
 
-    const overridden = resolveRunConfig(
-      { maxTurns: 200, timeoutMs: 900_000, stallTimeoutMs: 5_000 },
-      { maxTurns: 150, timeoutMs: 3_600_000, stallTimeoutMs: 0 },
+    const perCallIgnored = resolveRunConfig(
+      { maxTurns: 200, timeoutMs: 900_000, stallTimeoutMs: 5_000, tools: ["read"] } as unknown as Parameters<typeof resolveRunConfig>[0],
+      { maxTurns: 150, timeoutMs: 3_600_000, stallTimeoutMs: 0, tools: ["grep"] },
     );
-    expect(overridden.maxTurns).toBe(200);
-    expect(overridden.timeoutMs).toBe(900_000);
-    expect(overridden.stallTimeoutMs).toBe(5_000);
+    expect(perCallIgnored.maxTurns).toBe(150);
+    expect(perCallIgnored.timeoutMs).toBe(3_600_000);
+    expect(perCallIgnored.stallTimeoutMs).toBe(0);
+    expect(perCallIgnored.tools).toEqual(["grep"]);
 
     const invalidIgnored = resolveRunConfig(
+      {},
       { maxTurns: -3, timeoutMs: 0, stallTimeoutMs: -5 },
-      { stallTimeoutMs: 0 },
     );
     expect(invalidIgnored.maxTurns).toBeUndefined();
     expect(invalidIgnored.timeoutMs).toBeUndefined();
-    expect(invalidIgnored.stallTimeoutMs).toBe(0);
+    expect(invalidIgnored.stallTimeoutMs).toBe(DEFAULT_STALL_TIMEOUT_MS);
 
-    const clamped = resolveRunConfig({ timeoutMs: 1e15, stallTimeoutMs: 1e15 }, {});
+    const clamped = resolveRunConfig({}, { timeoutMs: 1e15, stallTimeoutMs: 1e15 });
     expect(clamped.timeoutMs).toBe(MAX_TIMER_MS);
     expect(clamped.stallTimeoutMs).toBe(MAX_TIMER_MS);
   });

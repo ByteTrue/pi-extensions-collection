@@ -28,14 +28,10 @@ export interface RoleLookupResult {
 }
 
 export interface RunConfigInput {
-  tools?: string[];
   cwd?: string;
   continueSession?: string;
   id?: string;
   description?: string;
-  timeoutMs?: number;
-  maxTurns?: number;
-  stallTimeoutMs?: number;
 }
 
 export interface PiRunConfig {
@@ -154,7 +150,7 @@ function parsePositiveInt(v: unknown): number | undefined {
 }
 
 /** Like parsePositiveInt, but keeps 0 (it is meaningful for the stall watchdog: disabled). */
-export function parseNonNegativeInt(v: unknown): number | undefined {
+function parseNonNegativeInt(v: unknown): number | undefined {
   return typeof v === "number" && Number.isInteger(v) && v >= 0 ? v : undefined;
 }
 
@@ -534,7 +530,7 @@ export function resolveRunConfig(
   inheritCodemode?: boolean,
 ): PiRunConfig {
   const { model, thinking } = resolveRoleModelThinking(agentCfg, inheritedModel, inheritedThinking);
-  const rawTools = item.tools ?? agentCfg.tools;
+  const rawTools = agentCfg.tools;
   const tools =
     inheritCodemode && rawTools && rawTools.length > 0 && !rawTools.includes("codemode")
       ? ["codemode", ...rawTools]
@@ -542,13 +538,11 @@ export function resolveRunConfig(
   const cwd = item.cwd ? resolve(item.cwd) : undefined;
   const continueSession = nonEmptyTrimmed(item.continueSession);
   const sessionId = item.id ? nonEmptyTrimmed(item.id) : undefined;
-  const maxTurns = parsePositiveInt(item.maxTurns) ?? parsePositiveInt(agentCfg.maxTurns);
-  const rawTimeoutMs = parsePositiveInt(item.timeoutMs) ?? parsePositiveInt(agentCfg.timeoutMs);
+  const maxTurns = parsePositiveInt(agentCfg.maxTurns);
+  const rawTimeoutMs = parsePositiveInt(agentCfg.timeoutMs);
   const timeoutMs = rawTimeoutMs === undefined ? undefined : Math.min(rawTimeoutMs, MAX_TIMER_MS);
   const rawStallTimeoutMs =
-    parseNonNegativeInt(item.stallTimeoutMs) ??
-    parseNonNegativeInt(agentCfg.stallTimeoutMs) ??
-    DEFAULT_STALL_TIMEOUT_MS;
+    parseNonNegativeInt(agentCfg.stallTimeoutMs) ?? DEFAULT_STALL_TIMEOUT_MS;
   const stallTimeoutMs = rawStallTimeoutMs === 0 ? 0 : Math.min(rawStallTimeoutMs, MAX_TIMER_MS);
 
   return {

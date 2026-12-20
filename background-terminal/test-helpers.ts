@@ -109,8 +109,9 @@ export const extensionCtxFor = (sessionId: string, setStatus = vi.fn()) => ({
 
 export interface RegisteredTool {
   name: string;
+  description?: string;
   promptGuidelines?: string[];
-  parameters: { properties?: Record<string, unknown>; required?: string[] };
+  parameters: { properties?: Record<string, unknown>; required?: string[]; additionalProperties?: boolean };
   execute: (
     toolCallId: string,
     params: Record<string, unknown>,
