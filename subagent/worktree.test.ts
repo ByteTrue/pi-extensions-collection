@@ -4,7 +4,7 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, renameSync,
 import { rmdir } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
 import { tmpdir } from "node:os";
-import { cleanupWorktree, createWorktree, describeWorktreeOutcome, discardWorktree, findOrphanedWorktrees, pruneWorktrees, rememberWorktreeRepo, sweepOrphanedWorktrees, worktreeWorkPath, type WorktreeCleanupResult, type WorktreeInfo } from "./worktree.js";
+import { cleanupWorktree, createWorktree, describeWorktreeOutcome, discardWorktree, findOrphanedWorktrees, pruneTrackedWorktrees, pruneWorktrees, rememberWorktreeRepo, sweepOrphanedWorktrees, trackWorktreeRepo, worktreeWorkPath, type WorktreeCleanupResult, type WorktreeInfo } from "./worktree.js";
 import { gitSync, makeRepo } from "./test-helpers/git-repo.js";
 import { removeIsolatedTmpdir } from "./test-helpers/isolated-tmpdir.js";
 
@@ -707,6 +707,45 @@ describe("worktrees a crash left behind", () => {
       expect(existsSync(posixOrphan)).toBe(true);
     } finally {
       removeDir(root);
+      removeDir(repo);
+    }
+  });
+
+  it("supports an injectable worktreeRoot option and tracks active repos for pruning", async () => {
+    const repo = makeRepo();
+    const extraRepo = makeRepo();
+    const customRoot = mkdtempSync(join(tmpdir(), "pi-agent-custom-root-"));
+    try {
+      const info = await createWorktree(repo, "sub_custom_root", { worktreeRoot: customRoot });
+      expect(dirname(info.path)).toBe(customRoot);
+      expect(findOrphanedWorktrees({ worktreeRoot: customRoot }).map((item) => item.path)).toEqual([info.path]);
+
+      rememberWorktreeRepo(extraRepo, { worktreeRoot: customRoot });
+      const markerFiles = readdirSync(customRoot).filter((name) => name.startsWith("pi-agent-repo-"));
+      expect(markerFiles).toHaveLength(2);
+
+      // Delete the linked worktree directory out-of-band so pruning drops its admin entry.
+      removeDir(info.path);
+      expect(gitSync(repo, "worktree", "list", "--porcelain")).toContain("sub_custom_root");
+      await pruneTrackedWorktrees();
+      expect(gitSync(repo, "worktree", "list", "--porcelain")).not.toContain("sub_custom_root");
+
+      // Explicitly tracked repos are pruned and cleared after pruning.
+      const stale = await createWorktree(extraRepo, "sub_tracked_prune", { worktreeRoot: customRoot });
+      const trackedOnly = makeRepo();
+      const stale2 = await createWorktree(trackedOnly, "sub_tracked_only", { worktreeRoot: customRoot });
+      // Remove directories directly so git worktree prune removes both admin entries.
+      removeDir(stale.path);
+      removeDir(stale2.path);
+      trackWorktreeRepo(trackedOnly);
+      await pruneTrackedWorktrees();
+      expect(gitSync(extraRepo, "worktree", "list", "--porcelain")).not.toContain("sub_tracked_prune");
+      expect(gitSync(trackedOnly, "worktree", "list", "--porcelain")).not.toContain("sub_tracked_only");
+      expect(await sweepOrphanedWorktrees({ worktreeRoot: customRoot })).toEqual([]);
+      removeDir(trackedOnly);
+    } finally {
+      removeDir(customRoot);
+      removeDir(extraRepo);
       removeDir(repo);
     }
   });

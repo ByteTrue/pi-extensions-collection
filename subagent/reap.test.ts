@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { afterAll, describe, expect, it, vi } from "vitest";
 import { createProcessSupervisor } from "../shared/process-supervision.js";
 import { createRpcRunner } from "./rpc-runner.js";
-import { reapSubagentOrphans, rehydrateInterruptedTask, SUBAGENT_ORPHAN_DIR } from "./subagent.js";
+import { reapSubagentOrphans, rehydrateInterruptedTask, SUBAGENT_ORPHAN_DIR } from "./task-coordinator.js";
 import { createInMemoryRpcAdapter } from "./test-helpers/in-memory-rpc.js";
 import { removeIsolatedTmpdir } from "./test-helpers/isolated-tmpdir.js";
 

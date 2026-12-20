@@ -7,22 +7,20 @@ vi.mock("node:os", async (importOriginal) => (await import("./test-helpers/isola
 afterAll(removeIsolatedTmpdir);
 import { resolveAgentRole } from "./roles.js";
 import { rpcRunner, type ProgressDetails, type RunState } from "./rpc-runner.js";
-import subagentExtension from "./subagent.js";
+import subagentExtension, { subagentManager, type JsonObject } from "./subagent.js";
 import {
   acquireSubagentSession,
   normalizeTask,
   SubagentTaskManager,
   toMessageDetails,
   toSummaryDetails,
-  subagentManager,
   describeTask,
   formatSubagentStatus,
   formatSubagentTaskStatus,
   sessionLogPath,
-  type JsonObject,
   type SubagentInput,
   type SubagentTaskRecord,
-} from "./subagent.js";
+} from "./task-coordinator.js";
 
 import { writeFileSync, mkdirSync, rmSync, readFileSync, mkdtempSync } from "node:fs";
 import { fakePiScript } from "./test-helpers/fake-pi.js";
@@ -957,7 +955,7 @@ it("sessionLogPath picks the newest file when several share a session id (issue 
 
 describe("shared manager callbacks (reload)", () => {
   it("routes a completion from an older load to the latest callbacks", () => {
-    const tasks = new Map<string, import("./subagent.js").SubagentTaskRecord>();
+    const tasks = new Map<string, SubagentTaskRecord>();
     const oldLoad = new SubagentTaskManager(tasks, true);
     const newLoad = new SubagentTaskManager(tasks, true);
     let seen = "";
@@ -985,6 +983,7 @@ describe("shared manager callbacks (reload)", () => {
 
 describe("completion notice shape (D3/D10/D13)", () => {
   it("wraps the result in a subagent tag, falls back on empty output, and lists parent background work", async () => {
+    const coord = await import("./task-coordinator.js");
     const mod = await import("./subagent.js");
     const record = {
       id: "sub_task",
@@ -1016,7 +1015,7 @@ describe("completion notice shape (D3/D10/D13)", () => {
           usage: { input: 0, output: 0, cost: 0, totalTokens: 0 },
         },
       },
-    } as unknown as import("./subagent.js").SubagentTaskRecord;
+    } as unknown as SubagentTaskRecord;
 
     const removeProvider = registerBackgroundWork("test-provider", () => [
       { kind: "shell", id: "bg_1", label: "npm test" },
@@ -1034,7 +1033,7 @@ describe("completion notice shape (D3/D10/D13)", () => {
       notifyOnExit: false,
     });
     try {
-      const text = mod.formatSubagentExitMessage(record);
+      const text = coord.formatSubagentExitMessage(record);
       expect(text).toContain('<subagent sessionID="sub_child" state="completed" description="Review the diff">');
       expect(text).toContain("Subagent completed without a text response.");
       expect(text).toContain("Background work still running:");

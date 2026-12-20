@@ -3,7 +3,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { MessageRenderer } from "@earendil-works/pi-coding-agent";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
-import registerSubagent, { formatSubagentTaskStatus, SUBAGENT_ORPHAN_DIR, SubagentTaskManager, subagentManager, type SubagentTaskRecord } from "./subagent.js";
+import registerSubagent, { subagentManager } from "./subagent.js";
+import { formatSubagentTaskStatus, SUBAGENT_ORPHAN_DIR, SubagentTaskManager, type SubagentTaskRecord } from "./task-coordinator.js";
 import { removeIsolatedTmpdir } from "./test-helpers/isolated-tmpdir.js";
 
 vi.mock("node:os", async (importOriginal) => (await import("./test-helpers/isolated-tmpdir.js")).isolatedTmpdir(importOriginal));
