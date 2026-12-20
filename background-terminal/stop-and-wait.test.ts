@@ -1,12 +1,12 @@
-import { afterAll, expect, it, vi } from "vitest";
-import { BackgroundManager } from "./background-terminal.js";
-import { removeIsolatedTmpdir } from "./test-helpers.js";
-
-vi.mock("node:os", async (importOriginal) => (await import("./test-helpers.js")).isolatedTmpdir(importOriginal));
-afterAll(removeIsolatedTmpdir);
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { expect, it, vi } from "vitest";
+import { BackgroundManager } from "./runtime.js";
 
 it("rejects an unconfirmed stop at the deadline without losing track of the task", async () => {
-  const manager = new BackgroundManager();
+  const storageDir = mkdtempSync(join(tmpdir(), "bt-stop-and-wait-"));
+  const manager = new BackgroundManager({ storageDir });
   const sessionId = "stop-and-wait";
   let signal: AbortSignal | undefined;
   let finish!: (error: Error) => void;
@@ -34,11 +34,13 @@ it("rejects an unconfirmed stop at the deadline without losing track of the task
     vi.useRealTimers();
     finish(new Error("aborted"));
     await manager.clearSession(sessionId);
+    rmSync(storageDir, { recursive: true, force: true });
   }
 });
 
 it("keeps an unconfirmed session task tracked until it actually settles", async () => {
-  const manager = new BackgroundManager();
+  const storageDir = mkdtempSync(join(tmpdir(), "bt-stop-and-wait-"));
+  const manager = new BackgroundManager({ storageDir });
   const sessionId = "stop-and-wait-unconfirmed";
   let signal: AbortSignal | undefined;
   let rejectExec!: (error: Error) => void;
@@ -69,5 +71,6 @@ it("keeps an unconfirmed session task tracked until it actually settles", async 
     vi.useRealTimers();
     rejectExec(new Error("aborted"));
     await manager.clearSession(sessionId);
+    rmSync(storageDir, { recursive: true, force: true });
   }
 });

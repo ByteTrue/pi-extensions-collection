@@ -1,13 +1,10 @@
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterAll, afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import registerBackgroundTerminal from "./background-terminal.js";
 import { createBackgroundTerminalRuntime, type BackgroundTerminalRuntime } from "./runtime.js";
-import { call, createExtensionHarness, extensionCtxFor, removeIsolatedTmpdir } from "./test-helpers.js";
-
-vi.mock("node:os", async (importOriginal) => (await import("./test-helpers.js")).isolatedTmpdir(importOriginal));
-afterAll(removeIsolatedTmpdir);
+import { call, createExtensionHarness, extensionCtxFor } from "./test-helpers.js";
 
 const SESSION_ID = "background-kill-test-session";
 const OTHER_SESSION = "background-kill-other-session";

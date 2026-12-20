@@ -35,7 +35,7 @@ Record every argument the code under test passes, dialog options included: a fak
 
 Make every swallowed error reachable from a test: a path that catches, ignores or rewords a failure gets a test that makes the failure happen (a locked worktree, a missing commit identity, a command that refuses). An error path no test reaches is a path that reports success.
 
-Never let two test files share a directory under the OS temp directory. Vitest runs test files in parallel workers, so one file's cleanup or sweep deletes another file's fixtures. Create a root with `mkdtempSync(join(tmpdir(), …))`; when the code under test keeps its state in a fixed path there, isolate `tmpdir()` per file instead, as `isolatedTmpdir()` in `background-terminal/test-helpers.ts` does.
+Never let two test files share a directory under the OS temp directory. Vitest runs test files in parallel workers, so one file's cleanup or sweep deletes another file's fixtures. Prefer injecting a per-test `mkdtempSync(join(tmpdir(), …))` root directly (`storageDir`, `orphanDir`, `agentDir`, `worktreeRoot`, `resultRoot`, or `supervisor` via `createBackgroundTerminalRuntime`, `BackgroundManager`, `createTaskCoordinator`, `createRpcRunner`, `createProcessSupervisor`, and the worktree helpers). Reserve `isolatedTmpdir()` (in `background-terminal/test-helpers.ts` and `subagent/test-helpers/isolated-tmpdir.ts`) with `afterAll(removeIsolatedTmpdir)` for tests that intentionally exercise default OS temp paths or default extension entry points; `scripts/check-tmpdir-isolation.test.mjs` enforces that boundary.
 
 ## Reviewing asynchronous and persisted state
 

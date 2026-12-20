@@ -5,7 +5,7 @@ import { PassThrough } from "node:stream";
 import { setTimeout as delay } from "node:timers/promises";
 import { getAgentDir, getShellConfig } from "@earendil-works/pi-coding-agent";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { createBackgroundBashOperations } from "./background-terminal.js";
+import { createBackgroundBashOperations } from "./runtime.js";
 import { ENV_RUNNER, shellConfig } from "./test-helpers.js";
 
 vi.mock("node:child_process", async (original) => {
@@ -289,7 +289,7 @@ describe("background execution", () => {
     await a.started;
     const afterFirst = process.listeners("exit");
     vi.resetModules();
-    const reloaded = await import("./background-terminal.js");
+    const reloaded = await import("./runtime.js");
     const b = controlled();
     const second = reloaded.createBackgroundBashOperations(b.killTree).exec("b", process.cwd(), { onData: () => {} });
     await b.started;
