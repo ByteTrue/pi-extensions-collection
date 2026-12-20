@@ -8,8 +8,9 @@ import { removeIsolatedTmpdir } from "./test-helpers/isolated-tmpdir.js";
 vi.mock("node:os", async (importOriginal) => (await import("./test-helpers/isolated-tmpdir.js")).isolatedTmpdir(importOriginal));
 afterAll(removeIsolatedTmpdir);
 
+import { subagentOrphanDir } from "../shared/process-supervision.js";
 import register, { subagentManager, type JsonObject } from "./subagent.js";
-import { acquireSubagentSession, SUBAGENT_ORPHAN_DIR } from "./task-coordinator.js";
+import { acquireSubagentSession } from "./task-coordinator.js";
 
 function fixture() {
   const dir = realpathSync(mkdtempSync(join(tmpdir(), "subagent-owner-")));
@@ -89,7 +90,7 @@ describe("child session ownership", () => {
       'fs.writeFileSync(' + JSON.stringify(log) + ', JSON.stringify(args));',
       'process.stdin.on("data", () => console.log(JSON.stringify({type:"agent_settled"})));',
       'process.stdin.resume(); process.stdin.on("end", () => {',
-      ' const journalDir = ' + JSON.stringify(SUBAGENT_ORPHAN_DIR) + ';',
+      ' const journalDir = ' + JSON.stringify(subagentOrphanDir()) + ';',
       ' const record = fs.readdirSync(journalDir).filter(name => name.endsWith(".journal.json")).flatMap(name => { try { return [JSON.parse(fs.readFileSync(path.join(journalDir, name), "utf8"))]; } catch { return []; } }).find(record => record.childPid === process.pid);',
       ' fs.writeFileSync(' + JSON.stringify(journalLog) + ', JSON.stringify(record));',
       ' console.log(JSON.stringify({type:"message_end", message:{role:"assistant",content:[{type:"text",text:"done"}]}}));',

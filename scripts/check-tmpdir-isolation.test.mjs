@@ -23,9 +23,9 @@ const DYNAMIC_ENTRY_IMPORT = /\bimport\s*\(\s*["']\.\/(?:subagent|background-ter
 const BG_MANAGER_IMPORT =
   /\bimport\s+(?:[A-Za-z_$][\w$]*\s*,\s*)?\{[^}]*\bmanager\b[^}]*\}\s*from\s+["']\.\/background-terminal\.js["']/;
 const DEFAULT_STATE_IMPORT =
-  /\bimport\s+(?:[A-Za-z_$][\w$]*\s*,\s*)?\{[^}]*\b(?:SUBAGENT_ORPHAN_DIR|reapSubagentOrphans|runPi|sweepOrphanLogs|reapOrphans|rpcRunner|createDefaultBackgroundTerminalRuntime)\b[^}]*\}\s*from\s+["']\.\/(?:subagent|background-terminal|task-coordinator|rpc-runner)\.js["']/;
+  /\bimport\s+(?:[A-Za-z_$][\w$]*\s*,\s*)?\{[^}]*\b(?:reapSubagentOrphans|runPi|sweepOrphanLogs|reapOrphans|rpcRunner|createDefaultBackgroundTerminalRuntime)\b[^}]*\}\s*from\s+["']\.\/(?:subagent|background-terminal|task-coordinator|rpc-runner)\.js["']/;
 const DEFAULT_STATE_SYMBOLS =
-  /(?<!\.)\b(?:SUBAGENT_ORPHAN_DIR|reapSubagentOrphans|runPi|sweepOrphanLogs|reapOrphans|createDefaultBackgroundTerminalRuntime)\b/;
+  /(?<!\.)\b(?:reapSubagentOrphans|runPi|sweepOrphanLogs|reapOrphans|createDefaultBackgroundTerminalRuntime)\b/;
 const LITERAL_FIXED_TMPDIR =
   /\btmpdir\s*\(\s*\)\s*,\s*["'](?:pi-subagent|background-terminal)["']/;
 
@@ -75,6 +75,33 @@ function stripComments(source) {
     }
     out += ch;
     i++;
+  }
+  return out;
+}
+
+function stripStringLiterals(code) {
+  let out = "";
+  let quote = null;
+  for (let i = 0; i < code.length; i++) {
+    const ch = code[i];
+    if (quote) {
+      if (ch === "\\" && i + 1 < code.length) {
+        out += "  ";
+        i++;
+        continue;
+      }
+      if (ch === quote) {
+        quote = null;
+        out += ch;
+        continue;
+      }
+      out += ch === "\n" ? "\n" : " ";
+      continue;
+    }
+    if (ch === "'" || ch === '"' || ch === "`") {
+      quote = ch;
+    }
+    out += ch;
   }
   return out;
 }
@@ -208,6 +235,9 @@ function hasUnisolatedCall(code, pattern, isIsolated) {
 export function touchesSharedTempState(source) {
   const code = stripComments(source);
   const body = stripImportStatements(code);
+  const bodySymbols = stripStringLiterals(body);
+  const redirectsTmpEnv =
+    /\bprocess\.env\.TMPDIR\s*=/.test(body) && /\bprocess\.env\.TEMP\s*=/.test(body);
   return (
     DEFAULT_SUBAGENT_IMPORT.test(code) ||
     NAMESPACE_ENTRY_IMPORT.test(code) ||
@@ -215,7 +245,7 @@ export function touchesSharedTempState(source) {
     BG_MANAGER_IMPORT.test(code) ||
     LITERAL_FIXED_TMPDIR.test(body) ||
     DEFAULT_STATE_IMPORT.test(code) ||
-    DEFAULT_STATE_SYMBOLS.test(body) ||
+    DEFAULT_STATE_SYMBOLS.test(bodySymbols) ||
     hasUnisolatedDefaultBgUse(code, body) ||
     hasUnisolatedCall(body, /\bnew\s+BackgroundManager\s*\(/, (args) =>
       hasTopLevelObjectKeys(args[0], ["storageDir", "supervisor"], "any"),
@@ -229,6 +259,10 @@ export function touchesSharedTempState(source) {
     hasUnisolatedCall(body, /(?<!\.)\bcreateRpcRunner\s*\(/, (args) =>
       hasTopLevelObjectKeys(args[0], ["supervisor", "resultRoot"], "all"),
     ) ||
+    (!redirectsTmpEnv &&
+      hasUnisolatedCall(body, /(?<!\.)\bsubagentOrphanDir\s*\(/, (args) =>
+        Boolean(args[0]?.trim()),
+      )) ||
     hasUnisolatedCall(body, /(?<!\.)\brehydrateInterruptedTask\s*\(/, (args) =>
       Boolean(args[2]?.trim()),
     ) ||
@@ -287,7 +321,7 @@ test("flags unisolated tests touching default OS temp paths or uninjected factor
     unisolatedTestFiles([
       {
         path: "subagent/default-entry.test.ts",
-        content: 'import subagent from "./subagent.js";\nimport { SUBAGENT_ORPHAN_DIR } from "./task-coordinator.js";',
+        content: 'import subagent from "./subagent.js";\nimport { subagentOrphanDir } from "../shared/process-supervision.js";\nsubagentOrphanDir();',
       },
       {
         path: "subagent/dynamic-import.test.ts",
@@ -384,7 +418,8 @@ test("flags unisolated tests touching default OS temp paths or uninjected factor
         content: [
           'import { removeIsolatedTmpdir } from "./test-helpers/isolated-tmpdir.js";',
           'vi.mock("node:os", async (importOriginal) => (await import("./test-helpers/isolated-tmpdir.js")).isolatedTmpdir(importOriginal));',
-          'import { SUBAGENT_ORPHAN_DIR } from "./task-coordinator.js";',
+          'import { subagentOrphanDir } from "../shared/process-supervision.js";',
+          "subagentOrphanDir();",
         ].join("\n"),
       },
     ]),
@@ -423,7 +458,8 @@ test("accepts isolated default-path tests, injected-root tests, and stateless te
           'vi.mock("node:os", async (importOriginal) => (await import("./test-helpers/isolated-tmpdir.js")).isolatedTmpdir(importOriginal));',
           "afterAll(removeIsolatedTmpdir);",
           'import register from "./subagent.js";',
-          'import { SUBAGENT_ORPHAN_DIR } from "./task-coordinator.js";',
+          'import { subagentOrphanDir } from "../shared/process-supervision.js";',
+          "subagentOrphanDir();",
         ].join("\n"),
       },
       {
@@ -464,6 +500,7 @@ test("accepts isolated default-path tests, injected-root tests, and stateless te
           "rememberWorktreeRepo(repo, { worktreeRoot: root });",
           "await sweepOrphanedWorktrees({ worktreeRoot: root });",
           'rehydrateInterruptedTask("sub_1", "parent", orphanDir);',
+          "subagentOrphanDir(root);",
         ].join("\n"),
       },
       {

@@ -26,6 +26,7 @@ import {
 import {
   buildAgentRosterText,
   buildSubagentPrompt,
+  formatDuration,
   isCodemodeActive,
   parseNonNegativeInt,
   resolveAgentDir as defaultResolveAgentDir,
@@ -35,7 +36,11 @@ import {
   type AgentConfig,
 } from "./roles.js";
 import {
+  cloneProgress,
+  isObj,
+  oneLine,
   rpcRunner as defaultRpcRunner,
+  str,
   type LimitReason,
   type ProgressDetails,
   type RpcRunner,
@@ -49,12 +54,13 @@ import {
 import {
   cleanupWorktree,
   createWorktree,
+  createWorktreeRepoTracker,
   describeWorktreeOutcome,
   discardWorktree,
-  pruneTrackedWorktrees,
   sweepOrphanedWorktrees,
   type OrphanedWorktree,
   type WorktreeCleanupResult,
+  type WorktreeRepoTracker,
 } from "./worktree.js";
 
 export type {
@@ -218,6 +224,8 @@ export interface SubagentTaskCoordinatorOptions {
   orphanDir?: string;
   /** Root directory for Isolated Worktrees and repo markers; defaults dynamically to tmpdir(). */
   worktreeRoot?: string;
+  /** Tracker for repos needing shutdown pruning; defaults to an isolated per-coordinator tracker. */
+  worktreeRepoTracker?: WorktreeRepoTracker;
   /** Override for Background Work query in completion notices; defaults to shared runningBackgroundWork. */
   getRunningBackgroundWork?: (sessionId: string) => BackgroundWorkItem[];
 }
@@ -255,34 +263,27 @@ export type SteerOrContinueResult =
       details: unknown;
     };
 
+export type ProjectableTask = Pick<SubagentTaskRecord, "id" | "status"> & {
+  agent?: string;
+  description?: string;
+  revivedFrom?: string;
+  sessionId?: string;
+  cwd?: string;
+  transcriptCwd?: string;
+  progress?: ProgressDetails;
+};
+
 export interface SubagentTaskCoordinator {
   readonly manager: SubagentTaskManager;
   orphanDir(): string;
   worktreeRoot(): string;
   resolveAgentDir(cwd?: string): string;
   projectMetadata(
-    task: Pick<SubagentTaskRecord, "id" | "status"> & {
-      agent?: string;
-      description?: string;
-      revivedFrom?: string;
-      sessionId?: string;
-      cwd?: string;
-      transcriptCwd?: string;
-      progress?: ProgressDetails;
-    },
+    task: ProjectableTask,
     options?: { sessionFile?: string },
   ): TaskMetadataProjection;
   toMessageDetails(task: SubagentTaskRecord): Record<string, unknown>;
-  toSummaryDetails(
-    task: Pick<SubagentTaskRecord, "id" | "status" | "progress"> & {
-      agent?: string;
-      description?: string;
-      revivedFrom?: string;
-      sessionId?: string;
-      cwd?: string;
-      transcriptCwd?: string;
-    },
-  ): TaskMetadataProjection;
+  toSummaryDetails(task: ProjectableTask): TaskMetadataProjection;
   formatStatus(tasks: SubagentTaskRecord[], now?: number): string | undefined;
   formatTaskStatus(task: SubagentTaskRecord, now?: number): string;
   formatExitMessage(task: SubagentTaskRecord): string;
@@ -338,31 +339,7 @@ const callbacksGlobal = globalThis as unknown as Record<
 >;
 const sharedCallbacks: ManagerCallbacks = (callbacksGlobal[CALLBACKS_KEY] ??= {});
 
-// Legacy alias exported for existing test files until tmpdir-isolation cleanup (T7).
-export const SUBAGENT_ORPHAN_DIR = subagentOrphanDir();
-
 // ── Shared utilities ──────────────────────────────────────────────────
-export function isObj(v: unknown): v is JsonObject {
-  return typeof v === "object" && v !== null && !Array.isArray(v);
-}
-
-function str(v: unknown): string | null {
-  return typeof v === "string" && v.trim() ? v.trim() : null;
-}
-
-export function oneLine(v: unknown, max = 80): string {
-  return String(v || "...")
-    .replace(/\s+/g, " ")
-    .trim()
-    .slice(0, max);
-}
-
-export function fmtDur(ms: number): string {
-  if (ms < 1000) return `${ms}ms`;
-  const s = Math.floor(ms / 1000);
-  if (s < 60) return `${s}s`;
-  return `${Math.floor(s / 60)}m${s % 60}s`;
-}
 
 function fmtNum(n: number): string {
   if (!n) return "0";
@@ -386,17 +363,6 @@ function modelLabel(r: RunState): string | undefined {
   const { model, thinking } = splitModelThinking(r.model, r.thinking);
   if (!model) return undefined;
   return thinking && thinking !== "off" ? `${model}(${thinking})` : model;
-}
-
-function cloneProgress(d: ProgressDetails): ProgressDetails {
-  return {
-    ...d,
-    run: {
-      ...d.run,
-      tools: d.run.tools.map((t) => ({ ...t })),
-      usage: { ...d.run.usage },
-    },
-  };
 }
 
 function toolArgs(t: ToolTrace): JsonObject {
@@ -921,16 +887,6 @@ export class SubagentTaskManager {
 }
 
 // ── Canonical projections ─────────────────────────────────────────────
-type ProjectableTask = Pick<SubagentTaskRecord, "id" | "status"> & {
-  agent?: string;
-  description?: string;
-  revivedFrom?: string;
-  sessionId?: string;
-  cwd?: string;
-  transcriptCwd?: string;
-  progress?: ProgressDetails;
-};
-
 /**
  * Single canonical metadata projection shared across launch details, message details,
  * summary details, `subagent_status`, `/subagent`, `status.json`, and Completion Notices.
@@ -1008,7 +964,7 @@ export function formatSubagentStatus(
     .slice(0, 3)
     .map(
       (t) =>
-        `${t.agent ?? "subagent"} ${fmtDur(Math.max(0, now - t.startedAt))}`,
+        `${t.agent ?? "subagent"} ${formatDuration(Math.max(0, now - t.startedAt))}`,
     );
   const rest = running.length - parts.length;
   if (rest > 0) parts.push(`+${rest} more`);
@@ -1021,7 +977,7 @@ export function formatSubagentTaskStatus(
   agentDir?: string,
 ): string {
   const meta = projectTaskMetadata(task, { agentDir });
-  const elapsed = fmtDur(
+  const elapsed = formatDuration(
     Math.max(0, (task.finishedAt ?? now) - task.startedAt),
   );
   const status = task.limitReason ? limitedTaskStatus(task) : meta.status;
@@ -1149,6 +1105,7 @@ export function createTaskCoordinator(
   };
   const resolveOrphanDir = (): string => options.orphanDir ?? subagentOrphanDir();
   const resolveWorktreeRoot = (): string => options.worktreeRoot ?? tmpdir();
+  const worktreeRepoTracker = options.worktreeRepoTracker ?? createWorktreeRepoTracker();
   const resolveTaskAgentDir = (cwd?: string): string =>
     options.agentDir ?? roles.resolveAgentDir(cwd);
   const getRunningWork = options.getRunningBackgroundWork ?? runningBackgroundWork;
@@ -1348,8 +1305,7 @@ export function createTaskCoordinator(
     parentSessionId: string,
   ): SubagentTaskRecord | undefined => {
     if (!id) return undefined;
-    const task =
-      manager.get(id) ?? rehydrateTask(id, parentSessionId) ?? manager.get(id);
+    const task = manager.get(id) ?? rehydrateTask(id, parentSessionId);
     return task && task.parentSessionId === parentSessionId ? task : undefined;
   };
 
@@ -1383,6 +1339,7 @@ export function createTaskCoordinator(
       item.isolation === "worktree"
         ? await createWorktree(launchCwd, taskId, {
             worktreeRoot: resolveWorktreeRoot(),
+            repoTracker: worktreeRepoTracker,
           })
         : undefined;
     const childCwd = worktree ? worktree.workPath : launchCwd;
@@ -1681,7 +1638,7 @@ export function createTaskCoordinator(
       }),
     sweepWorktrees: () =>
       sweepOrphanedWorktrees({ worktreeRoot: resolveWorktreeRoot() }),
-    pruneWorktrees: () => pruneTrackedWorktrees(),
+    pruneWorktrees: () => worktreeRepoTracker.prune(),
   };
 }
 
@@ -1703,7 +1660,7 @@ export function reapSubagentOrphans(
 ): Promise<void> {
   return defaultTaskCoordinator.recoverOrphans({
     scanRunDirs: options.scanRunDirs,
-    orphanDir: orphanDir ?? SUBAGENT_ORPHAN_DIR,
+    orphanDir: orphanDir ?? subagentOrphanDir(),
   });
 }
 
@@ -1715,6 +1672,6 @@ export function rehydrateInterruptedTask(
   return defaultTaskCoordinator.rehydrateTask(
     id,
     parentSessionId,
-    orphanDir ?? SUBAGENT_ORPHAN_DIR,
+    orphanDir ?? subagentOrphanDir(),
   );
 }

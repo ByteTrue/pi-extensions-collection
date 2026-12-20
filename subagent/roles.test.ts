@@ -438,6 +438,11 @@ describe("isCodemodeActive", () => {
         throw new Error("unavailable");
       },
     })).toBe(false);
+    expect(isCodemodeActive({
+      getSettings: () => {
+        throw new Error("settings unavailable");
+      },
+    })).toBe(false);
     expect(isCodemodeActive(undefined)).toBe(false);
     expect(isCodemodeActive({})).toBe(false);
   });

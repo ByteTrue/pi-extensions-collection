@@ -3,9 +3,9 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, w
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { afterAll, describe, expect, it, vi } from "vitest";
-import { createProcessSupervisor } from "../shared/process-supervision.js";
+import { createProcessSupervisor, subagentOrphanDir } from "../shared/process-supervision.js";
 import { createRpcRunner } from "./rpc-runner.js";
-import { reapSubagentOrphans, rehydrateInterruptedTask, SUBAGENT_ORPHAN_DIR } from "./task-coordinator.js";
+import { reapSubagentOrphans, rehydrateInterruptedTask } from "./task-coordinator.js";
 import { createInMemoryRpcAdapter } from "./test-helpers/in-memory-rpc.js";
 import { removeIsolatedTmpdir } from "./test-helpers/isolated-tmpdir.js";
 
@@ -44,7 +44,7 @@ function writeJournal(
   sessionId: string,
   childPid: number,
   ownerPid: number,
-  dir = SUBAGENT_ORPHAN_DIR,
+  dir = subagentOrphanDir(),
   overrides: Record<string, unknown> = {},
 ): string {
   mkdirSync(dir, { recursive: true, mode: 0o700 });

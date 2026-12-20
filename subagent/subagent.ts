@@ -10,14 +10,13 @@ import {
 import {
   ROSTER_SECTION,
   buildAgentRosterText,
+  formatDuration,
   isCodemodeActive,
   runSubagentConfigCommand,
 } from "./roles.js";
+import { isObj, oneLine } from "./rpc-runner.js";
 import {
   defaultTaskCoordinator,
-  fmtDur,
-  isObj,
-  oneLine,
   subagentManager,
   type BackgroundSubagentTask,
   type JsonObject,
@@ -124,7 +123,7 @@ export async function runSubagentCommand(
     const running = tasks.filter((t) => t.status === "running").length;
     const now = Date.now();
     const optionsList = tasks.map((t) => {
-      const elapsed = fmtDur(Math.max(0, (t.finishedAt ?? now) - t.startedAt));
+      const elapsed = formatDuration(Math.max(0, (t.finishedAt ?? now) - t.startedAt));
       return `[${t.status}] ${t.agent ?? "subagent"}: ${oneLine(t.description, 60)} (${elapsed}) — ${t.id}`;
     });
 
