@@ -7,13 +7,13 @@ import { removeIsolatedTmpdir } from "./test-helpers/isolated-tmpdir.js";
 
 vi.mock("node:os", async (importOriginal) => (await import("./test-helpers/isolated-tmpdir.js")).isolatedTmpdir(importOriginal));
 
+import { rpcRunner } from "./rpc-runner.js";
 import {
-  buildPiArgs,
   normalizeTask,
   SubagentTaskManager,
   type SubagentInput,
   type SubagentTaskRecord,
-} from "./subagent.js";
+} from "./task-coordinator.js";
 
 const agentDir = mkdtempSync(join(tmpdir(), "subagent-byte6-"));
 beforeAll(() => vi.stubEnv("PI_CODING_AGENT_DIR", agentDir));
@@ -51,9 +51,17 @@ describe("stop vs close race (BYTE-6 #17)", () => {
       const log = makeFakePi(dir, 3, 60_000);
       process.env.PI_CLI_JS = join(dir, "fake-pi.cjs");
 
-      const { runSubagent } = await import("./subagent.js");
       const controller = new AbortController();
-      const run = runSubagent(dir, { task: "long work", agent: "explore", description: "long work" }, controller.signal);
+      const run = rpcRunner.run({
+        cwd: dir,
+        prompt: "long work",
+        config: { sessionId: "sub_stop_race" },
+        runId: "explore",
+        agent: "explore",
+        promptSummary: "long work",
+        sessionId: "sub_stop_race",
+        signal: controller.signal,
+      });
       // Give the child time to start, then stop it.
       await new Promise((resolve) => setTimeout(resolve, 900));
       controller.abort();
@@ -121,7 +129,7 @@ describe("session_shutdown reload keeps notifications (BYTE-6 #17)", () => {
     handlers.get("session_start")?.({}, { sessionManager: { getSessionId: () => "s-reload" } });
     handlers.get("agent_start")?.();
 
-    const record: import("./subagent.js").SubagentTaskRecord = {
+    const record: SubagentTaskRecord = {
       id: "sub_reload_1",
       parentSessionId: "s-reload",
       description: "d",
@@ -200,9 +208,17 @@ describe("continuation session validation (BYTE-6 #18)", () => {
     ).toThrow(/only subagent sessions/);
   });
 
-  it("never forwards a malformed resume into pi argv", () => {
-    expect(() => {
-      buildPiArgs({ resumeSession: "bad;rm -rf /" } as Parameters<typeof buildPiArgs>[0]);
-    }).toThrow(/resume session/i);
+  it("never forwards a malformed resume into pi argv", async () => {
+    await expect(
+      rpcRunner.run({
+        cwd: agentDir,
+        prompt: "test",
+        config: { continueSession: "bad;rm -rf /" },
+        runId: "explore",
+        agent: "explore",
+        promptSummary: "test",
+        sessionId: "sub_bad",
+      }),
+    ).rejects.toThrow(/continuation session/i);
   });
 });

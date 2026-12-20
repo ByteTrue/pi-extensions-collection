@@ -38,7 +38,7 @@ jobs:
       - uses: actions/checkout@v5
         with:
           repository: ByteTrue/byspace
-          ref: 89f5a26aa017fd89ae47255d1eba6b254d348d83
+          ref: 9061a7dc4a19e88ba6c068e67f1b488109ee5ede
           path: byspace
           persist-credentials: false
       - uses: actions/setup-go@v6

@@ -31,3 +31,15 @@ _Avoid_: Background job
 **Isolated Worktree**:
 A git worktree created for one **Subagent Task** so that concurrent writers do not share a HEAD, index or working tree. It is temporary: when the task settles, its work is preserved on a branch and the worktree is removed, unless the work could not be preserved or removed, in which case it stays on disk and the result says where.
 _Avoid_: Sandbox, clone, worktree isolation
+
+**Completion Notice**:
+A durable, session-scoped exit message persisted on disk with atomic claim and receipt files, batched and delivered into a parent session when a **Background Task** or **Subagent Task** settles.
+_Avoid_: Exit card, callback notice
+
+**Process Journal**:
+An on-disk record of owner PID, child PID, and approximate start times that lets a later Pi startup reap orphaned child process trees safely despite PID reuse.
+_Avoid_: PID lockfile, crash ledger
+
+**Subagent Role**:
+A Markdown document with YAML frontmatter defining a named **Subagent Task** preset (model, thinking level, tools, budgets, and system prompt) resolved across built-in, global, and trusted-project scopes.
+_Avoid_: Agent profile, worker preset

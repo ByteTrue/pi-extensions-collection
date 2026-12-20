@@ -1,33 +1,58 @@
-import { afterAll, afterEach, describe, expect, it, vi } from "vitest";
-import { manager, registerBackgroundStatusTool } from "./background-terminal.js";
-import { call, registerOne, removeIsolatedTmpdir } from "./test-helpers.js";
-
-vi.mock("node:os", async (importOriginal) => (await import("./test-helpers.js")).isolatedTmpdir(importOriginal));
-afterAll(removeIsolatedTmpdir);
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import registerBackgroundTerminal from "./background-terminal.js";
+import { createBackgroundTerminalRuntime, type BackgroundTerminalRuntime } from "./runtime.js";
+import { call, createExtensionHarness, extensionCtxFor } from "./test-helpers.js";
 
 const SESSION_ID = "background-status-test-session";
 
-describe("background_status tool", () => {
-  afterEach(async () => {
-    await manager.clearSession(SESSION_ID);
-  });
+interface Fixture {
+  runtime: BackgroundTerminalRuntime;
+  harness: ReturnType<typeof createExtensionHarness>;
+  ctx: ReturnType<typeof extensionCtxFor>;
+  statusTool: ReturnType<ReturnType<typeof createExtensionHarness>["tool"]>;
+  storageDir: string;
+}
 
-  it("requires exactly one task id", () => {
-    const { parameters } = registerOne(registerBackgroundStatusTool);
-    expect(parameters.required).toEqual(["id"]);
-    expect(Object.keys(parameters.properties ?? {})).toEqual(["id"]);
+const fixtures: Fixture[] = [];
+
+async function createFixture(): Promise<Fixture> {
+  const storageDir = mkdtempSync(join(tmpdir(), "bt-status-"));
+  const runtime = createBackgroundTerminalRuntime({ storageDir });
+  const harness = createExtensionHarness((pi) => registerBackgroundTerminal(pi, { runtime }));
+  const ctx = extensionCtxFor(SESSION_ID);
+  await harness.handlers.session_start?.({ type: "session_start", reason: "startup" }, ctx);
+  const fixture: Fixture = { runtime, harness, ctx, statusTool: harness.tool("background_status"), storageDir };
+  fixtures.push(fixture);
+  return fixture;
+}
+
+afterEach(async () => {
+  for (const fixture of fixtures.splice(0)) {
+    await fixture.harness.handlers.session_shutdown?.({ type: "session_shutdown", reason: "quit" }, fixture.ctx);
+    rmSync(fixture.storageDir, { recursive: true, force: true });
+  }
+});
+
+describe("background_status tool", () => {
+  it("requires exactly one task id", async () => {
+    const { statusTool } = await createFixture();
+    expect(statusTool.parameters.required).toEqual(["id"]);
+    expect(Object.keys(statusTool.parameters.properties ?? {})).toEqual(["id"]);
   });
 
   it("with id, reports status, exit code, output path, line count, tail preview, and the read-tool hint", async () => {
-    manager.init(() => {});
-    const started = manager.start(
+    const { runtime, statusTool } = await createFixture();
+    const started = runtime.manager.start(
       'node -e "console.log(\'line-one\'); console.log(\'line-two\')"',
       process.cwd(),
       SESSION_ID,
     );
-    await vi.waitFor(() => expect(manager.get(started.id, SESSION_ID)?.status).toBe("exited"), { timeout: 8000 });
+    await vi.waitFor(() => expect(runtime.manager.get(started.id, SESSION_ID)?.status).toBe("exited"), { timeout: 8000 });
 
-    const text = (await call(registerOne(registerBackgroundStatusTool), { id: started.id }, SESSION_ID)).content[0]?.text ?? "";
+    const text = (await call(statusTool, { id: started.id }, SESSION_ID)).content[0]?.text ?? "";
 
     expect(text).toContain("status: exited");
     expect(text).toContain("exitCode: 0");
@@ -39,15 +64,15 @@ describe("background_status tool", () => {
   });
 
   it("reminds on an unchanged running preview, then shows new output normally", async () => {
-    const tool = registerOne(registerBackgroundStatusTool);
+    const { runtime, statusTool } = await createFixture();
     let write!: (chunk: Buffer) => unknown;
-    const task = manager.start("fixture", process.cwd(), SESSION_ID, {
+    const task = runtime.manager.start("fixture", process.cwd(), SESSION_ID, {
       operations: { exec: (_command, _cwd, { signal, onData }) => new Promise((_resolve, reject) => {
         write = onData;
         signal?.addEventListener("abort", () => reject(new Error("aborted")), { once: true });
       }) },
     });
-    const preview = async () => (await call(tool, { id: task.id }, SESSION_ID)).content[0]!.text;
+    const preview = async () => (await call(statusTool, { id: task.id }, SESSION_ID)).content[0]!.text;
     write(Buffer.from("initial"));
     expect(await preview()).toContain("initial");
     const repeated = await preview();
@@ -58,7 +83,8 @@ describe("background_status tool", () => {
   });
 
   it("throws for an unknown task id", async () => {
-    await expect(call(registerOne(registerBackgroundStatusTool), { id: "bg_nope" }, SESSION_ID)).rejects.toThrow(
+    const { statusTool } = await createFixture();
+    await expect(call(statusTool, { id: "bg_nope" }, SESSION_ID)).rejects.toThrow(
       /No background task found/,
     );
   });

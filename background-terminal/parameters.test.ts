@@ -1,22 +1,31 @@
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { validateToolArguments, type ToolCall } from "@earendil-works/pi-ai";
-import { describe, expect, it } from "vitest";
-import {
-  registerBackgroundKillTool,
-  registerBackgroundRunTool,
-  registerBackgroundStatusTool,
-} from "./background-terminal.js";
-import { registerOne } from "./test-helpers.js";
+import { afterEach, describe, expect, it } from "vitest";
+import registerBackgroundTerminal from "./background-terminal.js";
+import { createBackgroundTerminalRuntime } from "./runtime.js";
+import { createExtensionHarness } from "./test-helpers.js";
+
+const dirs: string[] = [];
+afterEach(() => {
+  for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true });
+});
 
 const TOOLS = [
-  ["background_run", registerBackgroundRunTool, { command: "echo hi" }],
-  ["background_status", registerBackgroundStatusTool, { id: "bg_1" }],
-  ["background_kill", registerBackgroundKillTool, { id: "bg_1" }],
+  ["background_run", { command: "echo hi" }],
+  ["background_status", { id: "bg_1" }],
+  ["background_kill", { id: "bg_1" }],
 ] as const;
 
 describe("tool parameters", () => {
-  for (const [name, register, valid] of TOOLS) {
+  for (const [name, valid] of TOOLS) {
     it(`${name} refuses a parameter its schema does not declare`, () => {
-      const tool = registerOne(register);
+      const storageDir = mkdtempSync(join(tmpdir(), "bt-params-"));
+      dirs.push(storageDir);
+      const runtime = createBackgroundTerminalRuntime({ storageDir });
+      const harness = createExtensionHarness((pi) => registerBackgroundTerminal(pi, { runtime }));
+      const tool = harness.tool(name);
       const hostTool = tool as unknown as Parameters<typeof validateToolArguments>[0];
       const call = (args: Record<string, unknown>): ToolCall => ({
         type: "toolCall",

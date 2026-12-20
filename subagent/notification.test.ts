@@ -3,7 +3,9 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { MessageRenderer } from "@earendil-works/pi-coding-agent";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
-import registerSubagent, { formatSubagentTaskStatus, SUBAGENT_ORPHAN_DIR, SubagentTaskManager, subagentManager, type SubagentTaskRecord } from "./subagent.js";
+import { subagentOrphanDir } from "../shared/process-supervision.js";
+import registerSubagent, { subagentManager } from "./subagent.js";
+import { formatSubagentTaskStatus, SubagentTaskManager, type SubagentTaskRecord } from "./task-coordinator.js";
 import { removeIsolatedTmpdir } from "./test-helpers/isolated-tmpdir.js";
 
 vi.mock("node:os", async (importOriginal) => (await import("./test-helpers/isolated-tmpdir.js")).isolatedTmpdir(importOriginal));
@@ -100,8 +102,9 @@ describe("subagent completion delivery", () => {
     expect(expanded).toContain("SECOND_LINE");
   });
   it("reports a dead owner's run once to its parent without a task lookup", async () => {
-    mkdirSync(SUBAGENT_ORPHAN_DIR, { recursive: true });
-    const dir = mkdtempSync(join(SUBAGENT_ORPHAN_DIR, "run-99999999-"));
+    const orphanDir = subagentOrphanDir();
+    mkdirSync(orphanDir, { recursive: true });
+    const dir = mkdtempSync(join(orphanDir, "run-99999999-"));
     const parentSessionId = "interrupted-parent";
     const taskId = "sub_interrupted";
     writeFileSync(join(dir, "status.json"), JSON.stringify({ state: "running" }));
@@ -137,8 +140,9 @@ describe("subagent completion delivery", () => {
     const profile = mkdtempSync(join(tmpdir(), "retry-"));
     const store = join(profile, "completion-notices");
     writeFileSync(store, "not a directory");
-    mkdirSync(SUBAGENT_ORPHAN_DIR, { recursive: true });
-    const dir = mkdtempSync(join(SUBAGENT_ORPHAN_DIR, `run-${process.pid}-`));
+    const orphanDir = subagentOrphanDir();
+    mkdirSync(orphanDir, { recursive: true });
+    const dir = mkdtempSync(join(orphanDir, `run-${process.pid}-`));
     writeFileSync(join(dir, "status.json"), JSON.stringify({ state: "failed", limitReason: "interrupted" }));
     writeFileSync(join(dir, "continuation.json"), JSON.stringify({
       taskId: "sub_retry", parentSessionId, sessionId: "sub_retry_child", agentDir: profile,
@@ -446,7 +450,7 @@ describe("subagent completion delivery", () => {
     const runtime = harness();
     await runtime.handlers.get("session_start")?.({}, ctxFor(sessionId));
     await runtime.handlers.get("agent_start")?.();
-    const ids = Array.from({ length: 2000 }, (_, index) => `sub_summary_${index}`);
+    const ids = Array.from({ length: 450 }, (_, index) => `sub_summary_${index}_${"a".repeat(100)}`);
     for (const id of ids) {
       subagentManager.register(task(id, sessionId));
       subagentManager.complete(id, "x".repeat(5000), false);

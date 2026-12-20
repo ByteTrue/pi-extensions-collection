@@ -2,9 +2,10 @@ import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, afterEach, describe, expect, it, vi } from "vitest";
-import { BackgroundManager, manager as globalManager, OUTPUT_FILE_CAP_BYTES, type BackgroundTask } from "./background-terminal.js";
+import { BackgroundManager, OUTPUT_FILE_CAP_BYTES, type BackgroundTask } from "./runtime.js";
 import { removeIsolatedTmpdir } from "./test-helpers.js";
 
+// Retained only for the three dynamic-import /reload legacy-key compatibility tests below.
 vi.mock("node:os", async (importOriginal) => (await import("./test-helpers.js")).isolatedTmpdir(importOriginal));
 afterAll(removeIsolatedTmpdir);
 
@@ -26,23 +27,26 @@ const SESSION_B = "session-b";
 const FOREVER = 'node -e "setInterval(() => {}, 1000)"';
 
 describe("BackgroundManager", () => {
-  const managers: BackgroundManager[] = [];
+  const managers: Array<{ manager: BackgroundManager; dir: string }> = [];
 
   afterEach(async () => {
-    // The process-global manager is included: the /reload test uses it, and a failing test must
-    // not leave a real child process running.
-    for (const manager of [...managers, globalManager]) {
+    for (const { manager, dir } of managers.splice(0)) {
       await manager.clearSession(SESSION_A);
       await manager.clearSession(SESSION_B);
+      rmSync(dir, { recursive: true, force: true });
     }
-    managers.length = 0;
   });
 
-  function createManager(): BackgroundManager {
-    const manager = new BackgroundManager();
+  function createManagerWithDir(): { manager: BackgroundManager; dir: string } {
+    const dir = mkdtempSync(join(tmpdir(), "bt-manager-"));
+    const manager = new BackgroundManager({ storageDir: dir });
     manager.init(() => {});
-    managers.push(manager);
-    return manager;
+    managers.push({ manager, dir });
+    return { manager, dir };
+  }
+
+  function createManager(): BackgroundManager {
+    return createManagerWithDir().manager;
   }
 
   it("runs a command in the background, streams output to a real file, and resolves exit status", async () => {
@@ -79,7 +83,7 @@ describe("BackgroundManager", () => {
   });
 
   it("records a synchronous backend failure and closes its output stream", async () => {
-    const manager = createManager();
+    const { manager, dir } = createManagerWithDir();
     const onExit = vi.fn();
     manager.init(onExit);
     const started = manager.start("unused", process.cwd(), SESSION_A, {
@@ -90,7 +94,7 @@ describe("BackgroundManager", () => {
     await vi.waitFor(() => expect(onExit).toHaveBeenCalledOnce());
     expect(manager.get(started.id, SESSION_A)).toMatchObject({ status: "failed", error: "synchronous backend failure" });
     expect(stream.closed).toBe(true);
-    expect(existsSync(join(tmpdir(), "background-terminal", started.id + ".journal.json"))).toBe(false);
+    expect(existsSync(join(dir, started.id + ".journal.json"))).toBe(false);
   });
 
   it("does not launch a command when its journal cannot be written", async () => {
@@ -154,14 +158,13 @@ describe("BackgroundManager", () => {
 
 
   it("writes a task journal and removes it when the task settles", async () => {
-    const manager = createManager();
+    const { manager, dir } = createManagerWithDir();
     const onExit = vi.fn();
     manager.init(onExit);
     let complete!: (result: { exitCode: number }) => void;
     const completion = new Promise<{ exitCode: number }>((resolve) => { complete = resolve; });
     const exec = vi.fn(() => completion);
     const task = manager.start("unused", process.cwd(), SESSION_A, { operations: { exec } });
-    const dir = join(tmpdir(), "background-terminal");
     const journal = join(dir, `${task.id}.journal.json`);
     const pid = join(dir, `${task.id}.pid`);
     const start = join(dir, `${task.id}.start`);
@@ -270,9 +273,11 @@ describe("BackgroundManager", () => {
     // instance's methods come from the code just loaded. Pinning the instance instead kept an
     // old prototype serving calls after an upgrade-reload.
     expect(second.manager).not.toBe(first.manager);
-    expect(second.manager.get(task.id, SESSION_A)?.status).toBe("running");
-
-    await second.manager.clearSession(SESSION_A);
+    try {
+      expect(second.manager.get(task.id, SESSION_A)?.status).toBe("running");
+    } finally {
+      await second.manager.clearSession(SESSION_A);
+    }
   });
 
   it("replaces a stale instance that an older copy of this module left on the global", async () => {
@@ -330,8 +335,7 @@ describe("BackgroundManager", () => {
   });
 
   it("stops writing the output file past the cap and records what was dropped", { timeout: 30_000 }, async () => {
-    const manager = new BackgroundManager();
-    managers.push(manager);
+    const manager = createManager();
     // Produce well past the 50 MiB cap, then a distinctive tail, then exit.
     // ~56 MiB of 'x' lines: exceeds the cap; the marker must land and the file must stay bounded.
     const cmd =

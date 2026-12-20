@@ -1,12 +1,11 @@
-import { afterAll, describe, it, expect, vi } from "vitest";
+import { afterEach, describe, it, expect, vi } from "vitest";
 import { spawn, spawnSync } from "node:child_process";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, renameSync, unlinkSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { rmdir } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
 import { tmpdir } from "node:os";
-import { cleanupWorktree, createWorktree, describeWorktreeOutcome, discardWorktree, findOrphanedWorktrees, pruneWorktrees, rememberWorktreeRepo, sweepOrphanedWorktrees, worktreeWorkPath, type WorktreeCleanupResult, type WorktreeInfo } from "./worktree.js";
+import { cleanupWorktree, createWorktree, describeWorktreeOutcome, discardWorktree, findOrphanedWorktrees, pruneTrackedWorktrees, pruneWorktrees, rememberWorktreeRepo, sweepOrphanedWorktrees, trackWorktreeRepo, worktreeWorkPath, type WorktreeCleanupResult, type WorktreeInfo } from "./worktree.js";
 import { gitSync, makeRepo } from "./test-helpers/git-repo.js";
-import { removeIsolatedTmpdir } from "./test-helpers/isolated-tmpdir.js";
 
 vi.mock("node:fs", async (original) => {
   const fs = await original<typeof import("node:fs")>();
@@ -16,13 +15,23 @@ vi.mock("node:fs/promises", async (original) => {
   const fs = await original<typeof import("node:fs/promises")>();
   return { ...fs, rmdir: vi.fn(fs.rmdir) };
 });
-vi.mock("node:os", async (importOriginal) => (await import("./test-helpers/isolated-tmpdir.js")).isolatedTmpdir(importOriginal));
-afterAll(removeIsolatedTmpdir);
 
 /** Removes a temporary directory, retrying transient Windows file locks. */
 function removeDir(dir: string): void {
   rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
 }
+
+const worktreeRoots: string[] = [];
+
+function makeWorktreeRoot(): string {
+  const root = mkdtempSync(join(tmpdir(), "pi-worktree-root-"));
+  worktreeRoots.push(root);
+  return root;
+}
+
+afterEach(() => {
+  for (const root of worktreeRoots.splice(0)) removeDir(root);
+});
 
 /** Asserts that settling preserved the work on a branch, and narrows the result to that case. */
 function expectBranch(result: WorktreeCleanupResult): Extract<WorktreeCleanupResult, { kind: "branch" }> {
@@ -34,7 +43,7 @@ describe("createWorktree", () => {
   it("refuses to isolate a directory that is not a git repository", async () => {
     const dir = mkdtempSync(join(tmpdir(), "subagent-worktree-"));
     try {
-      await expect(createWorktree(dir, "sub_000000000000")).rejects.toThrow(/not a git repository/i);
+      await expect(createWorktree(dir, "sub_000000000000", { worktreeRoot: makeWorktreeRoot() })).rejects.toThrow(/not a git repository/i);
     } finally {
       removeDir(dir);
     }
@@ -44,7 +53,7 @@ describe("createWorktree", () => {
     const dir = mkdtempSync(join(tmpdir(), "subagent-worktree-"));
     try {
       gitSync(dir, "init", "-q");
-      await expect(createWorktree(dir, "sub_000000000000")).rejects.toThrow(/no commits/i);
+      await expect(createWorktree(dir, "sub_000000000000", { worktreeRoot: makeWorktreeRoot() })).rejects.toThrow(/no commits/i);
     } finally {
       removeDir(dir);
     }
@@ -53,15 +62,16 @@ describe("createWorktree", () => {
   it("creates a detached worktree at HEAD and maps the parent's subdirectory into it", async () => {
     const repo = makeRepo();
     mkdirSync(join(repo, "packages", "api"), { recursive: true });
+    const root = makeWorktreeRoot();
     let info: WorktreeInfo | undefined;
     try {
-      info = await createWorktree(join(repo, "packages", "api"), "sub_abc123");
+      info = await createWorktree(join(repo, "packages", "api"), "sub_abc123", { worktreeRoot: root });
       const head = gitSync(repo, "rev-parse", "HEAD");
 
       expect(info.baseSha).toBe(head);
       expect(info.branch).toBe("pi-agent-sub_abc123");
-      // The worktree lives in the OS temp directory, named after the task.
-      expect(dirname(info.path)).toBe(tmpdir());
+      // The worktree lives inside the configured worktree root, named after the task.
+      expect(dirname(info.path)).toBe(root);
       expect(basename(info.path)).toMatch(/^pi-agent-sub_abc123-[0-9a-f]{8}$/);
       // A package-scoped cwd stays scoped inside the copy.
       expect(info.workPath).toBe(join(info.path, "packages", "api"));
@@ -95,7 +105,7 @@ describe("worktreeWorkPath", () => {
 describe("cleanupWorktree", () => {
   it("removes a worktree that holds no changes and leaves no branch", async () => {
     const repo = makeRepo();
-    const info = await createWorktree(repo, "sub_clean");
+    const info = await createWorktree(repo, "sub_clean", { worktreeRoot: makeWorktreeRoot() });
     try {
       const result = await cleanupWorktree(repo, info, "clean run");
 
@@ -113,7 +123,7 @@ describe("cleanupWorktree", () => {
 
   it("says a worktree was already gone instead of claiming it held no changes", async () => {
     const repo = makeRepo();
-    const info = await createWorktree(repo, "sub_vanished");
+    const info = await createWorktree(repo, "sub_vanished", { worktreeRoot: makeWorktreeRoot() });
     try {
       // Something else removed it - another process, or a user tidying up.
       rmSync(info.path, { recursive: true, force: true });
@@ -134,7 +144,7 @@ describe("cleanupWorktree", () => {
     const hook = join(repo, ".git", "hooks", "pre-commit");
     writeFileSync(hook, "#!/bin/sh\nexit 1\n");
     chmodSync(hook, 0o755);
-    const info = await createWorktree(repo, "sub_dirty");
+    const info = await createWorktree(repo, "sub_dirty", { worktreeRoot: makeWorktreeRoot() });
     try {
       writeFileSync(join(info.path, "README.md"), "changed\n");
       gitSync(info.path, "add", "README.md");
@@ -162,7 +172,7 @@ describe("cleanupWorktree", () => {
 
   it("keeps the task's own commits on the branch without adding a preservation commit", async () => {
     const repo = makeRepo();
-    const info = await createWorktree(repo, "sub_committed");
+    const info = await createWorktree(repo, "sub_committed", { worktreeRoot: makeWorktreeRoot() });
     try {
       writeFileSync(join(info.path, "feature.txt"), "done\n");
       gitSync(info.path, "add", "-A");
@@ -185,7 +195,7 @@ describe("cleanupWorktree", () => {
   it("lands on a suffixed branch when the task's branch name is already taken", async () => {
     const repo = makeRepo();
     gitSync(repo, "branch", "pi-agent-sub_taken");
-    const info = await createWorktree(repo, "sub_taken");
+    const info = await createWorktree(repo, "sub_taken", { worktreeRoot: makeWorktreeRoot() });
     try {
       writeFileSync(join(info.path, "feature.txt"), "new\n");
 
@@ -205,7 +215,7 @@ describe("cleanupWorktree", () => {
 
   it("keeps the worktree and says why when the work cannot be preserved", async () => {
     const repo = makeRepo();
-    const info = await createWorktree(repo, "sub_noid");
+    const info = await createWorktree(repo, "sub_noid", { worktreeRoot: makeWorktreeRoot() });
     // No commit identity anywhere, so the preservation commit cannot be created.
     gitSync(repo, "config", "--unset", "user.email");
     gitSync(repo, "config", "--unset", "user.name");
@@ -242,7 +252,7 @@ describe("cleanupWorktree", () => {
 
   it("keeps the worktree and still names the branch when git refuses to remove it", async () => {
     const repo = makeRepo();
-    const info = await createWorktree(repo, "sub_locked");
+    const info = await createWorktree(repo, "sub_locked", { worktreeRoot: makeWorktreeRoot() });
     try {
       writeFileSync(join(info.path, "feature.txt"), "new\n");
       // A locked worktree can be read and committed to, but git will not remove it.
@@ -271,7 +281,7 @@ describe("cleanupWorktree", () => {
 
   it("keeps a clean worktree and says so when git refuses to remove it", async () => {
     const repo = makeRepo();
-    const info = await createWorktree(repo, "sub_locked_clean");
+    const info = await createWorktree(repo, "sub_locked_clean", { worktreeRoot: makeWorktreeRoot() });
     try {
       gitSync(repo, "worktree", "lock", info.path);
 
@@ -298,7 +308,7 @@ describe("pruneWorktrees", () => {
   it("drops the entry of a worktree whose directory is gone and leaves a live one alone", async () => {
     const repo = makeRepo();
     const gone = join(repo, "gone");
-    const live = await createWorktree(repo, "sub_live");
+    const live = await createWorktree(repo, "sub_live", { worktreeRoot: makeWorktreeRoot() });
     try {
       // What a process that died between `git worktree add` and its cleanup leaves behind.
       gitSync(repo, "worktree", "add", "--detach", gone, "HEAD");
@@ -357,7 +367,7 @@ describe("repository markers", () => {
     // used to survive every sweep. The marker is what remembers the repository.
     const repo = makeRepo();
     const root = mkdtempSync(join(tmpdir(), "pi-agent-markers-"));
-    const info = await createWorktree(repo, "sub_pruned");
+    const info = await createWorktree(repo, "sub_pruned", { worktreeRoot: makeWorktreeRoot() });
     try {
       rmSync(info.path, { recursive: true, force: true });
       expect(gitSync(repo, "worktree", "list", "--porcelain")).toContain("sub_pruned");
@@ -385,7 +395,7 @@ describe("worktrees a crash left behind", () => {
     });
     let info: WorktreeInfo | undefined;
     try {
-      info = await createWorktree(repo, "sub_denied");
+      info = await createWorktree(repo, "sub_denied", { worktreeRoot: makeWorktreeRoot() });
       expect(warn).toHaveBeenCalledWith(expect.stringContaining("Cannot mark active worktree"));
       expect(await sweepOrphanedWorktrees(dirname(info.path))).toContainEqual({ path: info.path, repo });
     } finally {
@@ -402,7 +412,7 @@ describe("worktrees a crash left behind", () => {
     vi.useFakeTimers({ toFake: ["setInterval", "clearInterval", "Date"] });
     let info: WorktreeInfo | undefined;
     try {
-      info = await createWorktree(repo, "sub_long");
+      info = await createWorktree(repo, "sub_long", { worktreeRoot: makeWorktreeRoot() });
       const root = dirname(info.path);
       const marker = join(gitSync(info.path, "rev-parse", "--absolute-git-dir"), "pi-owner");
       vi.setSystemTime(Date.now() + 2 * 86_400_000);
@@ -424,7 +434,7 @@ describe("worktrees a crash left behind", () => {
 
   it("reports stale PID reuse and keeps a worktree with a damaged removal journal", async () => {
     const repo = makeRepo();
-    const info = await createWorktree(repo, "sub_stale");
+    const info = await createWorktree(repo, "sub_stale", { worktreeRoot: makeWorktreeRoot() });
     const admin = gitSync(info.path, "rev-parse", "--absolute-git-dir");
     const journal = info.path + ".pi-removal.json";
     const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
@@ -446,7 +456,7 @@ describe("worktrees a crash left behind", () => {
 
   it("recovers partial removal without .git but never deletes remaining files", async () => {
     const repo = makeRepo();
-    const info = await createWorktree(repo, "sub_partial");
+    const info = await createWorktree(repo, "sub_partial", { worktreeRoot: makeWorktreeRoot() });
     const root = dirname(info.path);
     try {
       gitSync(repo, "worktree", "lock", info.path);
@@ -480,9 +490,10 @@ describe("worktrees a crash left behind", () => {
 
   it("retries removeWorktree after transient locks and clears existing removal journals", async () => {
     const repo = makeRepo();
-    const first = await createWorktree(repo, "sub_retry");
-    const second = await createWorktree(repo, "sub_discard");
-    const third = await createWorktree(repo, "sub_exhaust");
+    const root = makeWorktreeRoot();
+    const first = await createWorktree(repo, "sub_retry", { worktreeRoot: root });
+    const second = await createWorktree(repo, "sub_discard", { worktreeRoot: root });
+    const third = await createWorktree(repo, "sub_exhaust", { worktreeRoot: root });
     try {
       gitSync(repo, "worktree", "lock", first.path);
       expect(await cleanupWorktree(repo, first, "locked")).toMatchObject({ kind: "kept" });
@@ -530,9 +541,9 @@ describe("worktrees a crash left behind", () => {
 
   it("ignores directories removed concurrently during a sweep without writing reminders", async () => {
     const repo = makeRepo();
-    const infoA = await createWorktree(repo, "sub_conc_a");
-    const infoB = await createWorktree(repo, "sub_conc_b");
-    const root = dirname(infoA.path);
+    const root = makeWorktreeRoot();
+    const infoA = await createWorktree(repo, "sub_conc_a", { worktreeRoot: root });
+    const infoB = await createWorktree(repo, "sub_conc_b", { worktreeRoot: root });
     const realWrite = vi.mocked(writeFileSync).getMockImplementation()!;
     try {
       gitSync(repo, "worktree", "lock", infoA.path);
@@ -550,7 +561,7 @@ describe("worktrees a crash left behind", () => {
       expect(reports).not.toContainEqual({ path: infoB.path, repo });
       expect(existsSync(infoB.path + ".pi-reported")).toBe(false);
 
-      const infoC = await createWorktree(repo, "sub_conc_c");
+      const infoC = await createWorktree(repo, "sub_conc_c", { worktreeRoot: root });
       try {
         removeDir(gitSync(infoC.path, "rev-parse", "--absolute-git-dir"));
         vi.mocked(writeFileSync).mockImplementationOnce((p, d, o) => {
@@ -572,7 +583,7 @@ describe("worktrees a crash left behind", () => {
 
   it("keeps a replacement directory and reaps abandoned markers", async () => {
     const repo = makeRepo();
-    const { path, ...rest } = await createWorktree(repo, "sub_replaced");
+    const { path, ...rest } = await createWorktree(repo, "sub_replaced", { worktreeRoot: makeWorktreeRoot() });
     const root = dirname(path);
     try {
       gitSync(repo, "worktree", "lock", path);
@@ -597,7 +608,7 @@ describe("worktrees a crash left behind", () => {
 
   it("reports a fresh marker once its owner process has exited", async () => {
     const repo = makeRepo();
-    const info = await createWorktree(repo, "sub_dead_pid");
+    const info = await createWorktree(repo, "sub_dead_pid", { worktreeRoot: makeWorktreeRoot() });
     try {
       const dead = spawnSync(process.execPath, ["-e", ""]);
       const marker = join(gitSync(info.path, "rev-parse", "--absolute-git-dir"), "pi-owner");
@@ -659,7 +670,7 @@ describe("worktrees a crash left behind", () => {
 
   it("skips live owners and reports a leftover again only after the reminder interval", async () => {
     const repo = makeRepo();
-    const info = await createWorktree(repo, "sub_live");
+    const info = await createWorktree(repo, "sub_live", { worktreeRoot: makeWorktreeRoot() });
     const root = dirname(info.path);
     try {
       const reported = async () => (await sweepOrphanedWorktrees(root)).map(item => item.path);
@@ -707,6 +718,45 @@ describe("worktrees a crash left behind", () => {
       expect(existsSync(posixOrphan)).toBe(true);
     } finally {
       removeDir(root);
+      removeDir(repo);
+    }
+  });
+
+  it("supports an injectable worktreeRoot option and tracks active repos for pruning", async () => {
+    const repo = makeRepo();
+    const extraRepo = makeRepo();
+    const customRoot = mkdtempSync(join(tmpdir(), "pi-agent-custom-root-"));
+    try {
+      const info = await createWorktree(repo, "sub_custom_root", { worktreeRoot: customRoot });
+      expect(dirname(info.path)).toBe(customRoot);
+      expect(findOrphanedWorktrees({ worktreeRoot: customRoot }).map((item) => item.path)).toEqual([info.path]);
+
+      rememberWorktreeRepo(extraRepo, { worktreeRoot: customRoot });
+      const markerFiles = readdirSync(customRoot).filter((name) => name.startsWith("pi-agent-repo-"));
+      expect(markerFiles).toHaveLength(2);
+
+      // Delete the linked worktree directory out-of-band so pruning drops its admin entry.
+      removeDir(info.path);
+      expect(gitSync(repo, "worktree", "list", "--porcelain")).toContain("sub_custom_root");
+      await pruneTrackedWorktrees();
+      expect(gitSync(repo, "worktree", "list", "--porcelain")).not.toContain("sub_custom_root");
+
+      // Explicitly tracked repos are pruned and cleared after pruning.
+      const stale = await createWorktree(extraRepo, "sub_tracked_prune", { worktreeRoot: customRoot });
+      const trackedOnly = makeRepo();
+      const stale2 = await createWorktree(trackedOnly, "sub_tracked_only", { worktreeRoot: customRoot });
+      // Remove directories directly so git worktree prune removes both admin entries.
+      removeDir(stale.path);
+      removeDir(stale2.path);
+      trackWorktreeRepo(trackedOnly);
+      await pruneTrackedWorktrees();
+      expect(gitSync(extraRepo, "worktree", "list", "--porcelain")).not.toContain("sub_tracked_prune");
+      expect(gitSync(trackedOnly, "worktree", "list", "--porcelain")).not.toContain("sub_tracked_only");
+      expect(await sweepOrphanedWorktrees({ worktreeRoot: customRoot })).toEqual([]);
+      removeDir(trackedOnly);
+    } finally {
+      removeDir(customRoot);
+      removeDir(extraRepo);
       removeDir(repo);
     }
   });

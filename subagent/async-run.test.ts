@@ -3,7 +3,7 @@ import { writeFakePiScript } from "./test-helpers/fake-pi.js";
 import { tmpdir } from "node:os";
 import { basename, join, resolve } from "node:path";
 import { afterAll, expect, it, vi } from "vitest";
-import register, { acquireSubagentSession, subagentManager } from "./subagent.js";
+import register, { subagentManager } from "./subagent.js";
 import { removeIsolatedTmpdir } from "./test-helpers/isolated-tmpdir.js";
 
 vi.mock("node:os", async (importOriginal) => (await import("./test-helpers/isolated-tmpdir.js")).isolatedTmpdir(importOriginal));

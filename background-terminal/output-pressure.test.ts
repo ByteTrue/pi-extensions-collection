@@ -1,13 +1,11 @@
-import fs from "node:fs";
+import fs, { mkdtempSync, rmSync } from "node:fs";
 import { spawn, type ChildProcess } from "node:child_process";
 import { EventEmitter } from "node:events";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { PassThrough } from "node:stream";
-import { afterAll, afterEach, describe, expect, it, vi } from "vitest";
-import { BackgroundManager, createBackgroundBashOperations, type BackgroundTask } from "./background-terminal.js";
-import { removeIsolatedTmpdir } from "./test-helpers.js";
-
-vi.mock("node:os", async (importOriginal) => (await import("./test-helpers.js")).isolatedTmpdir(importOriginal));
-afterAll(removeIsolatedTmpdir);
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { BackgroundManager, createBackgroundBashOperations, type BackgroundTask } from "./runtime.js";
 
 vi.mock("node:child_process", async (importOriginal) => {
   const actual = await importOriginal<typeof import("node:child_process")>();
@@ -21,8 +19,10 @@ vi.mock("node:fs", async (importOriginal) => {
 import { createWriteStream } from "node:fs";
 
 const managers: BackgroundManager[] = [];
+const tempDirs: string[] = [];
 afterEach(async () => {
   for (const manager of managers.splice(0)) await manager.clearSession("pressure");
+  for (const dir of tempDirs.splice(0)) rmSync(dir, { recursive: true, force: true });
   vi.restoreAllMocks();
   vi.mocked(createWriteStream).mockReset();
 });
@@ -56,7 +56,9 @@ async function slowOutput(fail = false) {
     stream.on("drain", () => { drains++; });
     return stream;
   });
-  const manager = new BackgroundManager();
+  const storageDir = mkdtempSync(join(tmpdir(), "bt-output-pressure-"));
+  tempDirs.push(storageDir);
+  const manager = new BackgroundManager({ storageDir });
   managers.push(manager);
   const exits: BackgroundTask[] = [];
   manager.init((task) => exits.push(task));

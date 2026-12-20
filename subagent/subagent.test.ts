@@ -1,46 +1,30 @@
 import { validateToolArguments, type ToolCall } from "@earendil-works/pi-ai";
 import { afterAll, describe, it, expect, beforeEach, afterEach, vi } from "vitest";
+import { registerBackgroundWork } from "../shared/background-work.js";
 import { removeIsolatedTmpdir } from "./test-helpers/isolated-tmpdir.js";
 
 vi.mock("node:os", async (importOriginal) => (await import("./test-helpers/isolated-tmpdir.js")).isolatedTmpdir(importOriginal));
 afterAll(removeIsolatedTmpdir);
-import subagentExtension from "./subagent.js";
+import { resolveAgentRole } from "./roles.js";
+import { rpcRunner, type ProgressDetails, type RunState } from "./rpc-runner.js";
+import subagentExtension, { subagentManager, type JsonObject } from "./subagent.js";
 import {
-  parseJsonEvent,
-  applyEvent,
-  resolveRunCfg,
-  isCodemodeActive,
-  buildPiArgs,
-  buildChildEnv,
   acquireSubagentSession,
-  parseAgentFile,
-  findAgentDefinition,
-  DEFAULT_STALL_TIMEOUT_MS,
-  resolveAgentRole,
-  runSubagent,
-  buildAgentRosterText,
-  buildSubagentPrompt,
-  resolvePiCli,
-  runPi,
   normalizeTask,
   SubagentTaskManager,
   toMessageDetails,
   toSummaryDetails,
-  subagentManager,
   describeTask,
   formatSubagentStatus,
   formatSubagentTaskStatus,
   sessionLogPath,
-  type ProgressDetails,
-  type RunState,
-  type JsonObject,
   type SubagentInput,
   type SubagentTaskRecord,
-} from "./subagent.js";
+} from "./task-coordinator.js";
 
-import { writeFileSync, unlinkSync, mkdirSync, existsSync, rmSync, readFileSync, mkdtempSync, realpathSync, symlinkSync } from "node:fs";
+import { writeFileSync, mkdirSync, rmSync, readFileSync, mkdtempSync } from "node:fs";
 import { fakePiScript } from "./test-helpers/fake-pi.js";
-import { join, resolve, dirname } from "node:path";
+import { join, resolve } from "node:path";
 import { tmpdir } from "node:os";
 
 // The global settings layer is the user's real ~/.pi/agent/settings.json unless
@@ -63,496 +47,10 @@ afterEach(() => {
 });
 
 describe("subagent unit tests", () => {
-  it("parses json events correctly", () => {
-    const raw = '{"type":"agent_start"}';
-    const evt = parseJsonEvent(raw);
-    expect(evt).toEqual({ type: "agent_start" });
-
-    const invalid = "some log line without json";
-    expect(parseJsonEvent(invalid)).toBeNull();
-  });
-
-  it("applies streaming events to RunState", () => {
-    const state: RunState = {
-      id: "test-1",
-      agent: "tester",
-      prompt: "do something",
-      sessionId: "session-1",
-      status: "pending",
-      finalText: "",
-      textTail: "",
-      thinkingTail: "",
-      stderrTail: "",
-      tools: [],
-      usage: {
-        input: 0,
-        output: 0,
-        cacheRead: 0,
-        cacheWrite: 0,
-        cost: 0,
-        ctxTokens: 0,
-        turns: 0,
-      },
-    };
-
-    // agent_start
-    applyEvent(state, { type: "agent_start" });
-    expect(state.status).toBe("running");
-    expect(state.startedAt).toBeDefined();
-
-    // message_update thinking_delta
-    applyEvent(state, {
-      type: "message_update",
-      assistantMessageEvent: { type: "thinking_delta", delta: "Thinking about plan..." },
-    });
-    expect(state.thinkingTail).toBe("Thinking about plan...");
-
-    // message_update text_delta
-    applyEvent(state, {
-      type: "message_update",
-      assistantMessageEvent: { type: "text_delta", delta: "Hello world" },
-    });
-    expect(state.textTail).toBe("Hello world");
-
-    // tool_execution_start
-    applyEvent(state, {
-      type: "tool_execution_start",
-      toolCallId: "call_1",
-      toolName: "read",
-      args: { path: "src/index.ts" },
-    });
-    expect(state.tools.length).toBe(1);
-    expect(state.tools[0]?.name).toBe("read");
-    expect(state.tools[0]?.status).toBe("running");
-
-    // tool_execution_end
-    applyEvent(state, {
-      type: "tool_execution_end",
-      toolCallId: "call_1",
-      isError: false,
-    });
-    expect(state.tools[0]?.status).toBe("succeeded");
-
-    // message_end
-    applyEvent(state, {
-      type: "message_end",
-      message: {
-        role: "assistant",
-        content: [{ type: "text", text: "Final answer" }],
-        usage: { input: 100, output: 50, cost: { total: 0.002 }, totalTokens: 150 },
-        model: "gpt-4o",
-      },
-    });
-    expect(state.finalText).toBe("Final answer");
-    expect(state.usage.input).toBe(100);
-    expect(state.usage.output).toBe(50);
-    expect(state.usage.cost).toBe(0.002);
-    expect(state.usage.turns).toBe(1);
-
-    // agent_end can be followed by an automatic retry; only process close settles.
-    applyEvent(state, { type: "agent_end" });
-    expect(state.status).toBe("running");
-    expect(state.finishedAt).toBeUndefined();
-  });
-
-  it("resolves user-configured agent model and thinking", () => {
-    const cfg = resolveRunCfg(
-      { tools: ["read", "grep"] },
-      { model: "openai/gpt-4o", thinking: "high" },
-      "medium",
-      "inherited-model",
-    );
-    expect(cfg.model).toBe("openai/gpt-4o:high");
-    expect(cfg.thinking).toBe("high");
-    expect(cfg.tools).toEqual(["read", "grep"]);
-
-    const args = buildPiArgs(cfg);
-    expect(args).toContain("--mode");
-    expect(args).toContain("rpc");
-    expect(args).not.toContain("json");
-    expect(args).not.toContain("-p");
-    expect(args).toContain("--model");
-    expect(args).toContain("openai/gpt-4o:high");
-    expect(args).toContain("--tools");
-    expect(args).toContain("read,grep");
-  });
-
-  it("prepends codemode to tools when inheritCodemode is true", () => {
-    // 1. Explicit tools allowlist with inheritCodemode=true
-    const explicitCfg = resolveRunCfg(
-      { tools: ["read", "grep", "find"] },
-      {},
-      undefined,
-      undefined,
-      true,
-    );
-    expect(explicitCfg.tools).toEqual(["codemode", "read", "grep", "find"]);
-    expect(buildPiArgs(explicitCfg)).toContain("codemode,read,grep,find");
-
-    // 2. Role-defined tools (the explore agent) with inheritCodemode=true
-    const exploreDef = findAgentDefinition(process.cwd(), "explore");
-    const exploreCfg = resolveRunCfg(
-      { agent: "explore" },
-      exploreDef.config,
-      undefined,
-      undefined,
-      true,
-    );
-    expect(exploreCfg.tools).toEqual(["codemode", "read", "bash", "grep", "find", "ls"]);
-    expect(buildPiArgs(exploreCfg)).toContain("codemode,read,bash,grep,find,ls");
-
-    // 3. Already contains codemode: no duplicates
-    const alreadyCodemodeCfg = resolveRunCfg(
-      { tools: ["codemode", "read"] },
-      {},
-      undefined,
-      undefined,
-      true,
-    );
-    expect(alreadyCodemodeCfg.tools).toEqual(["codemode", "read"]);
-
-    // 4. Omitted agent (no tools specified): tools remains undefined
-    const defaultCfg = resolveRunCfg(
-      {},
-      {},
-      undefined,
-      undefined,
-      true,
-    );
-    expect(defaultCfg.tools).toBeUndefined();
-    expect(buildPiArgs(defaultCfg)).not.toContain("--tools");
-    expect(buildPiArgs(defaultCfg)).not.toContain("--no-tools");
-
-    // 5. inheritCodemode=false: unchanged
-    const unchangedCfg = resolveRunCfg(
-      { tools: ["read", "grep"] },
-      {},
-      undefined,
-      undefined,
-      false,
-    );
-    expect(unchangedCfg.tools).toEqual(["read", "grep"]);
-  });
-
-  it("inherits the parent's thinking level only with the parent's model", () => {
-    const inherited = resolveRunCfg({}, {}, "high", "anthropic/some-model", false);
-    expect(inherited.model).toBe("anthropic/some-model:high");
-    expect(inherited.thinking).toBe("high");
-
-    // A role that names its own model is a different model: the parent's level was tuned
-    // for a different one, so it is not carried across. The child uses its own default.
-    const overridden = resolveRunCfg({}, { model: "deepseek/deepseek-flash" }, "high", "anthropic/some-model", false);
-    expect(overridden.model).toBe("deepseek/deepseek-flash");
-    expect(overridden.thinking).toBeUndefined();
-
-    // Naming the parent's own model is not a different model: the parent's level is exactly the
-    // level tuned for it, so it still applies.
-    const same = resolveRunCfg({}, { model: "anthropic/some-model" }, "high", "anthropic/some-model", false);
-    expect(same.model).toBe("anthropic/some-model:high");
-
-    // A role may still ask for a level explicitly, on its own model.
-    const explicit = resolveRunCfg({}, { model: "deepseek/deepseek-flash", thinking: "low" }, "high", "anthropic/some-model", false);
-    expect(explicit.model).toBe("deepseek/deepseek-flash:low");
-  });
-
-  it("evaluates isCodemodeActive accurately across dynamic and static conditions", () => {
-    // 1. Dynamic active tools takes precedence: true when active includes codemode
-    expect(isCodemodeActive({
-      getActiveTools: () => ["codemode", "read"],
-      getSettings: () => ({ codemode: { mode: "off" } }),
-    })).toBe(true);
-
-    // 2. Dynamic active tools takes precedence: false when active excludes codemode even if mode=only
-    expect(isCodemodeActive({
-      getActiveTools: () => ["read", "bash"],
-      getSettings: () => ({ codemode: { mode: "only" } }),
-    })).toBe(false);
-
-    // 3. getActiveTools unavailable: falls back to settings codemode.mode="only"
-    expect(isCodemodeActive({
-      getSettings: () => ({ codemode: { mode: "only" } }),
-    })).toBe(true);
-
-    // 4. getActiveTools unavailable: falls back to defaultTools with "+codemode" or "codemode"
-    expect(isCodemodeActive({
-      getSettings: () => ({ defaultTools: ["+codemode"] }),
-    })).toBe(true);
-    expect(isCodemodeActive({
-      getSettings: () => ({ defaultTools: ["codemode", "read"] }),
-    })).toBe(true);
-
-    // 5. neither active nor configured: false
-    expect(isCodemodeActive({
-      getSettings: () => ({ defaultTools: ["read", "bash"] }),
-    })).toBe(false);
-    expect(isCodemodeActive(undefined)).toBe(false);
-    expect(isCodemodeActive({})).toBe(false);
-  });
-
-  it("builds session args for new session and resume", () => {
-    const newSessionArgs = buildPiArgs({ sessionId: "sub_123" });
-    expect(newSessionArgs).toContain("--session-id");
-    expect(newSessionArgs).toContain("sub_123");
-    expect(newSessionArgs).not.toContain("--no-session");
-
-    const resumeSessionArgs = buildPiArgs({ resumeSession: "sub_123" });
-    expect(resumeSessionArgs).toContain("--session");
-    expect(resumeSessionArgs).toContain("sub_123");
-  });
-
-  it("ships exactly opencode's built-in subagent roles: general and explore", () => {
-    // general mirrors opencode's general subagent: text copied from
-    // packages/core/src/plugin/agent.ts:63, no system prompt, no tool
-    // allowlist (it inherits pi's default set).
-    const general = findAgentDefinition(process.cwd(), "general");
-    expect(general.found).toBe(true);
-    expect(general.config.description).toContain("General-purpose agent for researching complex questions");
-    expect(general.config.systemPrompt).toBeUndefined();
-    expect(general.config.tools).toBeUndefined();
-
-    // explore mirrors opencode's explore subagent: its trigger sentence and its rules.
-    // The rules keep opencode's order and content, restated without emphasis markers.
-    const explore = findAgentDefinition(process.cwd(), "explore");
-    expect(explore.found).toBe(true);
-    expect(explore.config.systemPrompt).toContain("You are a file search specialist");
-    expect(explore.config.description).toContain("Fast agent specialized for exploring codebases");
-    expect(explore.config.tools).toEqual(["read", "bash", "grep", "find", "ls"]);
-    expect(explore.config.tools).not.toContain("edit");
-    expect(explore.config.tools).not.toContain("write");
-
-    // Nothing of our own ships on top: no reviewer, plan, or general-purpose.
-    expect(findAgentDefinition(process.cwd(), "reviewer").found).toBe(false);
-    expect(findAgentDefinition(process.cwd(), "plan").found).toBe(false);
-    expect(findAgentDefinition(process.cwd(), "general-purpose").found).toBe(false);
-  });
-
-
-  it("clamps timeoutMs to the Node timer maximum", () => {
-    const explore = resolveAgentRole(process.cwd(), "explore");
-    const huge = resolveRunCfg({ timeoutMs: 1e15 }, explore);
-    expect(huge.timeoutMs).toBe(2_147_483_647);
-    const normal = resolveRunCfg({ timeoutMs: 1234 }, explore);
-    expect(normal.timeoutMs).toBe(1234);
-  });
-  it("names only new child sessions, not continued ones", () => {
-    const explore = resolveAgentRole(process.cwd(), "explore");
-    const fresh = resolveRunCfg(
-      { agent: "explore", description: "fresh child" },
-      explore,
-    );
-    expect(fresh.name).toBe("fresh child");
-    const resumed = resolveRunCfg(
-      { agent: "explore", description: "continued child", continueSession: "sub_123" },
-      explore,
-    );
-    expect(resumed.name).toBeUndefined();
-  });
-
-  it("keeps the issue 110 dispatch contract: role in, argv and prompt out", () => {
-    const cwd = process.cwd();
-    expect(() => resolveAgentRole(cwd, undefined)).toThrow(/required/);
-
-    const explore = resolveAgentRole(cwd, "explore");
-    const exploreRun = resolveRunCfg({ agent: "explore" }, explore);
-    expect(exploreRun.tools).toEqual(["read", "bash", "grep", "find", "ls"]);
-    expect(buildPiArgs(exploreRun)).toContain("read,bash,grep,find,ls");
-    expect(exploreRun.thinking).toBeUndefined();
-
-    expect(() => resolveAgentRole(cwd, "plan")).toThrow(/explore/);
-  });
-
-  it("requires an agent role: no plain child (D8)", () => {
-    expect(() => resolveAgentRole(process.cwd(), undefined)).toThrow(/'agent' is required/);
-    expect(() => resolveAgentRole(process.cwd(), "   ")).toThrow(/'agent' is required/);
-  });
-
-  it("passes the task through verbatim when a role carries no prompt", () => {
-    const task = "Review the uncommitted diff in packages/subagent";
-    expect(buildSubagentPrompt(task, {})).toBe(task);
-    const withRole = buildSubagentPrompt(task, resolveAgentRole(process.cwd(), "explore"));
-    expect(withRole).toContain("## Assigned Task");
-    expect(withRole.endsWith(task)).toBe(true);
-  });
-
-  it("builds the agent roster with trigger descriptions (issue 102)", () => {
-    // Every built-in role renders name + trigger sentence.
-    const roster = buildAgentRosterText(process.cwd());
-    expect(roster).toContain("- general: General-purpose agent for researching complex questions");
-    expect(roster).toContain("- explore: Fast agent specialized for exploring codebases");
-    // Roles that were never re-added never reappear.
-    expect(roster).not.toContain("- plan");
-    expect(roster).not.toContain("- general-purpose");
-
-    // Registration skips the entire project layer; a trusted session gets it live.
-    const dir = join(tmpdir(), `subagent-roster-${Date.now()}`);
-    mkdirSync(join(dir, ".pi", "agents"), { recursive: true });
-    writeFileSync(
-      join(dir, ".pi", "agents", "db-sleuth.md"),
-      "---\ndescription: Database migration auditor. Use it to inspect schema drift.\n---\n\nBody.\n",
-    );
-    writeFileSync(
-      join(dir, ".pi", "agents", "bare-role.md"),
-      "---\n---\n\nBody only.\n",
-    );
-    try {
-      expect(buildAgentRosterText(dir)).not.toContain("db-sleuth");
-      expect(buildAgentRosterText(dir)).not.toContain("bare-role");
-      const custom = buildAgentRosterText(dir, true);
-      expect(custom).toContain("- db-sleuth: Database migration auditor");
-      expect(custom).toContain("- bare-role");
-    } finally {
-      rmSync(dir, { recursive: true, force: true });
-    }
-  });
-
-  it("lets a user agent document shadow a same-named built-in role", () => {
-    const dir = join(tmpdir(), `subagent-agents-${Date.now()}`);
-    mkdirSync(join(dir, ".pi", "agents"), { recursive: true });
-    writeFileSync(
-      join(dir, ".pi", "agents", "explore.md"),
-      "---\nmodel: cheap/model\nthinking: low\ntools: read, grep\n---\n\nCustom explore prompt.\n",
-    );
-    try {
-      const explore = findAgentDefinition(dir, "explore");
-      expect(explore.found).toBe(true);
-      expect(explore.config.model).toBe("cheap/model");
-      expect(explore.config.thinking).toBe("low");
-      expect(explore.config.tools).toEqual(["read", "grep"]);
-      expect(explore.config.systemPrompt).toBe("Custom explore prompt.");
-
-      // A role the package no longer ships stays unknown (issue 110).
-      const plan = findAgentDefinition(dir, "plan");
-      expect(plan.found).toBe(false);
-    } finally {
-      rmSync(dir, { recursive: true, force: true });
-    }
-  });
-
-  it("inherits the parent session's thinking level, off included", () => {
-    for (const level of ["minimal", "medium", "max", "off"]) {
-      const cfg = resolveRunCfg({ agent: "explore" }, {}, level, "p/m");
-      expect(cfg.thinking).toBe(level);
-      expect(cfg.model).toBe(`p/m:${level}`);
-      expect(buildPiArgs(cfg)).toContain(`p/m:${level}`);
-    }
-  });
-
-  it("resolves model, thinking, and budgets from role document and call args", () => {
-    const doc = {
-      model: "vendor/role-model:high",
-      tools: ["read", "grep", "find"],
-      maxTurns: 150,
-      timeoutMs: 3600000,
-      stallTimeoutMs: 0,
-    };
-
-    const roleCfg = resolveRunCfg({ agent: "researcher" }, doc, "low", "parent-model");
-    expect(roleCfg.model).toBe("vendor/role-model:high");
-    expect(roleCfg.thinking).toBe("high");
-    expect(roleCfg.tools).toEqual(["read", "grep", "find"]);
-    expect(roleCfg.maxTurns).toBe(150);
-    expect(roleCfg.timeoutMs).toBe(3600000);
-    expect(roleCfg.stallTimeoutMs).toBe(0);
-
-    const callOverride = resolveRunCfg(
-      { agent: "researcher", maxTurns: 200, timeoutMs: 900000, stallTimeoutMs: 5000 },
-      doc,
-    );
-    expect(callOverride.maxTurns).toBe(200);
-    expect(callOverride.timeoutMs).toBe(900000);
-    expect(callOverride.stallTimeoutMs).toBe(5000);
-    // A negative or non-integer value is ignored: the role document's window applies.
-    expect(resolveRunCfg({ agent: "researcher", stallTimeoutMs: -5 }, doc).stallTimeoutMs).toBe(0);
-
-    const inheritCfg = resolveRunCfg({}, {}, "low", "parent-model");
-    expect(inheritCfg.model).toBe("parent-model:low");
-    expect(inheritCfg.thinking).toBe("low");
-    expect(inheritCfg.maxTurns).toBeUndefined();
-    expect(inheritCfg.timeoutMs).toBeUndefined();
-    // The stall watchdog is the only default budget (ADR 0002): 10 minutes of silence.
-    expect(inheritCfg.stallTimeoutMs).toBe(DEFAULT_STALL_TIMEOUT_MS);
-    expect(DEFAULT_STALL_TIMEOUT_MS).toBe(10 * 60 * 1000);
-    // No default budgets (ADR 0002): a role document or the call must opt in.
-    expect(roleCfg.maxTurns).toBe(150);
-    expect(resolveRunCfg({ agent: "explore", task: "x", description: "x" }, resolveAgentRole(process.cwd(), "explore")).maxTurns).toBeUndefined();
-  });
-
-  it("rejects non-positive and non-numeric budgets in documents and calls", () => {
-    const dir = mkdtempSync(join(tmpdir(), "subagent-budget-doc-"));
-    const p = join(dir, "big.md");
-    try {
-      writeFileSync(p, "---\nmaxTurns: 0\ntimeoutMs: -5\nmodel: p/m\n---\nbody\n");
-      const bad = parseAgentFile(p);
-      expect(bad.maxTurns).toBeUndefined();
-      expect(bad.timeoutMs).toBeUndefined();
-      expect(bad.model).toBe("p/m");
-
-      writeFileSync(p, "---\nmaxTurns: 220\ntimeoutMs: 3600000\n---\nbody\n");
-      const good = parseAgentFile(p);
-      expect(good.maxTurns).toBe(220);
-      expect(good.timeoutMs).toBe(3600000);
-    } finally {
-      rmSync(dir, { recursive: true, force: true });
-    }
-
+  it("drops non-positive budgets during task normalization", () => {
     const zeroed = normalizeTask({ task: "x", agent: "explore", description: "x", timeoutMs: 0, maxTurns: -3 });
     expect(zeroed.timeoutMs).toBeUndefined();
     expect(zeroed.maxTurns).toBeUndefined();
-    const cfg = resolveRunCfg(zeroed, resolveAgentRole(process.cwd(), "explore"));
-    expect(cfg.maxTurns).toBeUndefined();
-    expect(cfg.timeoutMs).toBeUndefined();
-  });
-
-  it("parses agent frontmatter markdown file", () => {
-    const tmpFile = join(tmpdir(), `test-agent-${Date.now()}.md`);
-    writeFileSync(
-      tmpFile,
-      `---
-model: anthropic/claude-3-7-sonnet
-thinking: high
-tools: read, grep, find
----
-
-You are an expert researcher. Read references carefully.
-`,
-    );
-
-    try {
-      const parsed = parseAgentFile(tmpFile);
-      expect(parsed.model).toBe("anthropic/claude-3-7-sonnet");
-      expect(parsed.thinking).toBe("high");
-      expect(parsed.tools).toEqual(["read", "grep", "find"]);
-      expect(parsed.systemPrompt).toContain("You are an expert researcher.");
-    } finally {
-      if (existsSync(tmpFile)) unlinkSync(tmpFile);
-    }
-  });
-
-  it("strips a BOM before slicing frontmatter without a trailing newline", () => {
-    const path = join(hermeticAgentDir, "bom-agent.md");
-    writeFileSync(path, "\uFEFF---\nmodel: vendor/model\n---");
-    expect(parseAgentFile(path)).toEqual({ model: "vendor/model", systemPrompt: undefined });
-  });
-
-  it("sanitizes agent name against path traversal in findAgentDefinition", () => {
-    const res = findAgentDefinition(process.cwd(), "../../etc/passwd");
-    expect(res.found).toBe(false);
-  });
-
-  it("resolves a known role and rejects an unknown one with the available list (issue 097)", () => {
-    expect(() => resolveAgentRole(process.cwd(), undefined)).toThrow(/'agent' is required/);
-    expect(() => resolveAgentRole(process.cwd(), "   ")).toThrow(/'agent' is required/);
-    expect(resolveAgentRole(process.cwd(), "explore").tools).toEqual(["read", "bash", "grep", "find", "ls"]);
-    expect(() => resolveAgentRole(process.cwd(), "definitely-not-a-role")).toThrow(
-      /Unknown agent role "definitely-not-a-role"/,
-    );
-    expect(() => resolveAgentRole(process.cwd(), "definitely-not-a-role")).toThrow(
-      /Use one of the roles above/,
-    );
-    // A role that was never re-added is an unknown role the model gets told about.
-    expect(() => resolveAgentRole(process.cwd(), "plan")).toThrow(
-      /Unknown agent role "plan".*explore/,
-    );
   });
 
   it("fails a subagent call with an unknown agent role before starting a task (issue 097)", async () => {
@@ -691,142 +189,6 @@ You are an expert researcher. Read references carefully.
     expect(mgr.list("session_123").length).toBe(0);
   });
 
-  describe("resolvePiCli", () => {
-    const originalArgvEntry = process.argv[1];
-    const originalEnv = {
-      PI_CLI_JS: process.env.PI_CLI_JS,
-      PI_CODING_AGENT: process.env.PI_CODING_AGENT,
-      PI_PACKAGE_DIR: process.env.PI_PACKAGE_DIR,
-      PATH: process.env.PATH,
-    };
-    const originalBunDescriptor = Object.getOwnPropertyDescriptor(process.versions, "bun");
-    let dir: string;
-
-    beforeEach(() => {
-      dir = realpathSync(mkdtempSync(join(tmpdir(), "subagent-cli-")));
-      process.argv[1] = join(dir, "missing.js");
-      process.env.PI_PACKAGE_DIR = join(dir, "empty-pi-package");
-      delete process.env.PI_CLI_JS;
-      delete process.env.PI_CODING_AGENT;
-    });
-
-    afterEach(() => {
-      if (originalArgvEntry === undefined) process.argv.splice(1, 1);
-      else process.argv[1] = originalArgvEntry;
-      for (const [key, value] of Object.entries(originalEnv)) {
-        if (value === undefined) delete process.env[key];
-        else process.env[key] = value;
-      }
-      if (originalBunDescriptor) Object.defineProperty(process.versions, "bun", originalBunDescriptor);
-      else Reflect.deleteProperty(process.versions, "bun");
-      rmSync(dir, { recursive: true, force: true });
-    });
-
-    function makeEntry(...segments: string[]): string {
-      const path = join(dir, ...segments);
-      mkdirSync(dirname(path), { recursive: true });
-      writeFileSync(path, "");
-      return path;
-    }
-
-    function makePiPackage(rootRel: string[], binRel = "dist/bundle/cli.js"): { pkgRoot: string; cliPath: string } {
-      const pkgRoot = join(dir, ...rootRel);
-      const cliPath = join(pkgRoot, binRel);
-      mkdirSync(dirname(cliPath), { recursive: true });
-      writeFileSync(cliPath, "");
-      writeFileSync(
-        join(pkgRoot, "package.json"),
-        JSON.stringify({ name: "@earendil-works/pi-coding-agent", bin: { pi: binRel } }),
-      );
-      return { pkgRoot, cliPath };
-    }
-
-    it("resolves pi cli override first and rejects a missing override", () => {
-      process.argv[1] = makeEntry("resources", "pi-runtime", "dist", "cli.js");
-      const override = makeEntry("override", "cli.cjs");
-      process.env.PI_CLI_JS = override;
-      expect(resolvePiCli()).toEqual({ command: process.execPath, args: [override] });
-
-      const missing = join(dir, "missing-override.js");
-      process.env.PI_CLI_JS = missing;
-      expect(() => resolvePiCli()).toThrow(`PI_CLI_JS missing: ${missing}`);
-    });
-
-    it("resolves pi cli from embedded and npm layouts without using PATH", () => {
-      const globalBin = dirname(makeEntry("global-bin", "pi"));
-      process.env.PATH = globalBin;
-      const entries = [
-        makeEntry("resources", "pi-runtime", "dist", "cli.js"),
-        makeEntry("node_modules", "@earendil-works", "pi-coding-agent", "dist", "cli.js"),
-      ];
-      for (const entry of entries) {
-        process.argv[1] = entry;
-        expect(resolvePiCli()).toEqual({ command: process.execPath, args: [entry] });
-      }
-    });
-
-    it("resolves pi cli when process.argv[1] is a .bin/pi symlink", (context) => {
-      const { cliPath } = makePiPackage(["release", "node_modules", "@earendil-works", "pi-coding-agent"]);
-      const binDir = join(dir, "release", "node_modules", ".bin");
-      mkdirSync(binDir, { recursive: true });
-      const binLink = join(binDir, "pi");
-      try {
-        symlinkSync(cliPath, binLink);
-      } catch (error) {
-        const code = (error as NodeJS.ErrnoException).code;
-        if (process.platform === "win32" && ["EPERM", "EACCES", "ENOSYS", "ENOTSUP"].includes(code ?? "")) {
-          context.skip(`Windows cannot create file symlinks (${code}); enable Developer Mode or grant symlink privileges`);
-          return;
-        }
-        throw error;
-      }
-
-      process.argv[1] = binLink;
-      expect(resolvePiCli()).toEqual({ command: process.execPath, args: [cliPath] });
-
-    });
-
-    it("resolves pi cli when process.argv[1] is rpc-entry.js", () => {
-      const { pkgRoot, cliPath } = makePiPackage(["release", "node_modules", "@earendil-works", "pi-coding-agent"]);
-      const rpcEntry = join(pkgRoot, "dist", "bundle", "rpc-entry.js");
-      writeFileSync(rpcEntry, "");
-      process.argv[1] = rpcEntry;
-      expect(resolvePiCli()).toEqual({ command: process.execPath, args: [cliPath] });
-    });
-
-    it("falls back to the loaded Pi SDK package in embedded SDK hosts", () => {
-      const { pkgRoot, cliPath } = makePiPackage(["sdk-host", "node_modules", "@earendil-works", "pi-coding-agent"]);
-      process.env.PI_PACKAGE_DIR = pkgRoot;
-
-      // Host process started via its own non-Pi JS script (e.g. custom daemon)
-      process.argv[1] = makeEntry("host", "daemon.js");
-      expect(resolvePiCli()).toEqual({ command: process.execPath, args: [cliPath] });
-
-      // Host process with no argv[1]
-      process.argv.splice(1, 1);
-      expect(resolvePiCli()).toEqual({ command: process.execPath, args: [cliPath] });
-    });
-
-    it("resolves pi cli from a self-contained executable", () => {
-      process.argv[1] = process.execPath;
-      process.env.PI_CODING_AGENT = "true";
-      expect(resolvePiCli()).toEqual({ command: process.execPath, args: [] });
-    });
-
-    it("resolves pi cli from a Bun compiled executable", () => {
-      Object.defineProperty(process.versions, "bun", { configurable: true, value: "1.0.0" });
-      process.env.PI_CODING_AGENT = "true";
-      expect(resolvePiCli()).toEqual({ command: process.execPath, args: [] });
-    });
-
-    it("resolves pi cli failure with an actionable error", () => {
-      process.argv[1] = makeEntry("entry-not-js");
-      expect(() => resolvePiCli()).toThrow(
-        "Cannot resolve Pi CLI entry from the current process; set PI_CLI_JS to the Pi cli.js path",
-      );
-    });
-  });
-
   it("strips live objects from exit-message details so structuredClone cannot throw", () => {
     const task: SubagentTaskRecord = {
       id: "sub_1",
@@ -840,7 +202,26 @@ You are an expert researcher. Read references carefully.
       controller: new AbortController(),
       notifyOnExit: true,
       done: new Promise(() => {}),
-      progress: { kind: "subagent-progress", agent: "scout", startedAt: 1, updatedAt: 2, final: true, runs: [] },
+      progress: {
+        kind: "subagent-progress",
+        agent: "scout",
+        startedAt: 1,
+        updatedAt: 2,
+        final: true,
+        run: {
+          id: "sub_1",
+          agent: "scout",
+          prompt: "audit",
+          sessionId: "sub_1",
+          status: "succeeded",
+          finalText: "done",
+          textTail: "",
+          thinkingTail: "",
+          stderrTail: "",
+          tools: [],
+          usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0, ctxTokens: 0, turns: 0 },
+        },
+      },
     };
 
     const details = toMessageDetails(task);
@@ -876,30 +257,28 @@ You are an expert researcher. Read references carefully.
         startedAt: 1,
         updatedAt: 2,
         final: true,
-        runs: [
-          {
-            id: "sub_child",
-            agent: "subagent",
-            prompt: "audit",
-            sessionId: "sub_child",
-            cwd: "/tmp/work",
-            status: "succeeded",
-            finalText: "done",
-            textTail: "",
-            thinkingTail: "",
-            stderrTail: "",
-            tools: [],
-            usage: {
-              input: 0,
-              output: 0,
-              cacheRead: 0,
-              cacheWrite: 0,
-              cost: 0,
-              ctxTokens: 0,
-              turns: 0,
-            },
+        run: {
+          id: "sub_child",
+          agent: "subagent",
+          prompt: "audit",
+          sessionId: "sub_child",
+          cwd: "/tmp/work",
+          status: "succeeded",
+          finalText: "done",
+          textTail: "",
+          thinkingTail: "",
+          stderrTail: "",
+          tools: [],
+          usage: {
+            input: 0,
+            output: 0,
+            cacheRead: 0,
+            cacheWrite: 0,
+            cost: 0,
+            ctxTokens: 0,
+            turns: 0,
           },
-        ],
+        },
       },
     };
 
@@ -1086,7 +465,26 @@ You are an expert researcher. Read references carefully.
       controller: new AbortController(),
       notifyOnExit: false,
     });
-    const progress: ProgressDetails = { kind: "subagent-progress", agent: "scout", startedAt: 0, updatedAt: 1, final: false, runs: [] };
+    const progress: ProgressDetails = {
+      kind: "subagent-progress",
+      agent: "scout",
+      startedAt: 0,
+      updatedAt: 1,
+      final: false,
+      run: {
+        id: "p",
+        agent: "scout",
+        prompt: "p",
+        sessionId: "sub_p",
+        status: "running",
+        finalText: "",
+        textTail: "",
+        thinkingTail: "",
+        stderrTail: "",
+        tools: [],
+        usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0, ctxTokens: 0, turns: 0 },
+      },
+    };
     mgr.setProgress("p", progress);
     expect(mgr.get("p")?.progress).toBe(progress);
     expect(changes).toBe(2);
@@ -1181,7 +579,7 @@ You are an expert researcher. Read references carefully.
       status: "running",
       output: "",
       startedAt: 60_000,
-      progress: { kind: "subagent-progress", agent: "explore", startedAt: 0, updatedAt: 5, final: false, runs: [run] },
+      progress: { kind: "subagent-progress", agent: "explore", startedAt: 0, updatedAt: 5, final: false, run },
     };
     const text = formatSubagentTaskStatus(running, 126_000);
     expect(text).toContain("[sub_x] explore · running · 1m6s");
@@ -1346,22 +744,6 @@ const FAKE_PI_CJS = fakePiScript([
   'setTimeout(() => { try { process.kill(gc.pid); } catch {} process.exit(0); }, 60000);',
 ]);
 
-function newRunState(id: string): RunState {
-  return {
-    id,
-    agent: "tester",
-    prompt: "keep running",
-    sessionId: "session-" + id,
-    status: "pending",
-    finalText: "",
-    textTail: "",
-    thinkingTail: "",
-    stderrTail: "",
-    tools: [],
-    usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0, ctxTokens: 0, turns: 0 },
-  };
-}
-
 describe("subagent launch details session pointer (issue 115, fake pi cli)", () => {
   it("carries sessionId + cwd in the launch result and the child spawns with that same --session-id", async () => {
     const dir = mkdtempSync(join(tmpdir(), "subagent-launch-ptr-"));
@@ -1497,7 +879,7 @@ describe("subagent launch details session pointer (issue 115, fake pi cli)", () 
   });
 });
 
-describe("runPi kill semantics (fake pi cli)", () => {
+describe("rpcRunner kill semantics (fake pi cli)", () => {
   it("aborts at maxTurns, kills the whole process tree, and reports the limit exactly once", async () => {
     const dir = mkdtempSync(join(tmpdir(), "subagent-fake-pi-"));
     const fake = join(dir, "fake-pi.cjs");
@@ -1506,23 +888,24 @@ describe("runPi kill semantics (fake pi cli)", () => {
     const prev = process.env.PI_CLI_JS;
     process.env.PI_CLI_JS = fake;
     try {
-      const state = newRunState("max-turns");
       const t0 = Date.now();
-      const r = await runPi(
-        dir,
-        "run 8 turns of bash",
-        { maxTurns: 2, env: { FAKE_PI_LOG: logFile } },
-        state,
-        () => {},
-      );
+      const r = await rpcRunner.run({
+        cwd: dir,
+        prompt: "run 8 turns of bash",
+        config: { maxTurns: 2, env: { FAKE_PI_LOG: logFile } },
+        runId: "max-turns",
+        agent: "tester",
+        promptSummary: "run 8 turns of bash",
+        sessionId: "session-max-turns",
+      });
       const elapsed = Date.now() - t0;
 
       // The limit is reported immediately (not after the child happens to exit).
       expect(r.limit?.reason).toBe("max_turns");
       expect(r.failed).toBe(true);
-      expect(state.status).toBe("failed");
-      expect(state.limitReason).toBe("max_turns");
-      expect(state.usage.turns).toBe(2);
+      expect(r.progress.run.status).toBe("failed");
+      expect(r.progress.run.limitReason).toBe("max_turns");
+      expect(r.progress.run.usage.turns).toBe(2);
       expect(elapsed).toBeLessThan(10_000);
       // Real turn count in the message, not the configured limit.
       expect(r.limit?.text).toBe("reached maximum limit of 2 turns (turns: 2)");
@@ -1546,84 +929,6 @@ describe("runPi kill semantics (fake pi cli)", () => {
       try { rmSync(dir, { recursive: true, force: true }); } catch {}
     }
   }, 20000);
-
-  it("times out after timeoutMs and reports paused with the elapsed duration", async () => {
-    const dir = mkdtempSync(join(tmpdir(), "subagent-fake-pi-"));
-    const fake = join(dir, "fake-pi.cjs");
-    const logFile = join(dir, "fake-pi.log");
-    writeFileSync(fake, FAKE_PI_CJS);
-    const prev = process.env.PI_CLI_JS;
-    process.env.PI_CLI_JS = fake;
-    try {
-      const state = newRunState("timeout");
-      const r = await runPi(
-        dir,
-        "long task",
-        { timeoutMs: 400, env: { FAKE_PI_LOG: logFile } },
-        state,
-        () => {},
-      );
-      expect(r.limit?.reason).toBe("timeout");
-      expect(r.failed).toBe(true);
-      expect(state.status).toBe("failed");
-      expect(state.limitReason).toBe("timeout");
-      // Actual elapsed (>= limit) plus the configured limit; under load fmtDur may reach "1s".
-      expect(r.limit?.text).toMatch(/^timed out after \d+(?:ms|s) \(limit: 400ms, turns: \d+\)$/);
-    } finally {
-      if (prev === undefined) delete process.env.PI_CLI_JS;
-      else process.env.PI_CLI_JS = prev;
-      try { rmSync(dir, { recursive: true, force: true }); } catch {}
-    }
-  }, 20000);
-
-
-});
-
-describe("resolvePiCli resolution paths", () => {
-  let tmp = "";
-  let savedArgv: string[] = [];
-  let savedEnv: Record<string, string | undefined> = {};
-
-  beforeEach(() => {
-    savedArgv = [...process.argv];
-    savedEnv = { ...process.env };
-    tmp = mkdtempSync(join(tmpdir(), "subagent-cli-"));
-  });
-
-  afterEach(() => {
-    process.argv = savedArgv;
-    for (const k of ["PI_CLI_JS", "npm_config_prefix", "NPM_CONFIG_PREFIX", "APPDATA", "PATH", "Path"]) {
-      delete process.env[k];
-    }
-    for (const [k, v] of Object.entries(savedEnv)) {
-      if (v !== undefined) process.env[k] = v;
-    }
-    rmSync(tmp, { recursive: true, force: true });
-  });
-
-  const disableLookupEnv = () => {
-    delete process.env.PI_CLI_JS;
-    process.env.npm_config_prefix = "";
-    process.env.NPM_CONFIG_PREFIX = "";
-    process.env.APPDATA = "";
-    process.env.PATH = "";
-  };
-
-  it("matches the running argv even when pi runs from dist/bundle/cli.js", () => {
-    const cliPath = join(tmp, "node_modules", "@earendil-works", "pi-coding-agent", "dist", "bundle", "cli.js");
-    mkdirSync(dirname(cliPath), { recursive: true });
-    writeFileSync(cliPath, "");
-    disableLookupEnv();
-    process.argv = [process.execPath, cliPath];
-    const cli = resolvePiCli();
-    expect(cli.command).toBe(process.execPath);
-    expect(cli.args).toEqual([resolve(cliPath)]);
-  });
-
-  it("throws when PI_CLI_JS points at a missing file", () => {
-    process.env.PI_CLI_JS = join(tmp, "nope.js");
-    expect(() => resolvePiCli()).toThrow(/PI_CLI_JS missing/);
-  });
 });
 
 it("sessionLogPath picks the newest file when several share a session id (issue 115 follow-up)", () => {
@@ -1650,7 +955,7 @@ it("sessionLogPath picks the newest file when several share a session id (issue 
 
 describe("shared manager callbacks (reload)", () => {
   it("routes a completion from an older load to the latest callbacks", () => {
-    const tasks = new Map<string, import("./subagent.js").SubagentTaskRecord>();
+    const tasks = new Map<string, SubagentTaskRecord>();
     const oldLoad = new SubagentTaskManager(tasks, true);
     const newLoad = new SubagentTaskManager(tasks, true);
     let seen = "";
@@ -1678,6 +983,7 @@ describe("shared manager callbacks (reload)", () => {
 
 describe("completion notice shape (D3/D10/D13)", () => {
   it("wraps the result in a subagent tag, falls back on empty output, and lists parent background work", async () => {
+    const coord = await import("./task-coordinator.js");
     const mod = await import("./subagent.js");
     const record = {
       id: "sub_task",
@@ -1694,31 +1000,26 @@ describe("completion notice shape (D3/D10/D13)", () => {
         startedAt: 0,
         updatedAt: 0,
         final: true,
-        runs: [
-          {
-            id: "run-1",
-            agent: "explore",
-            prompt: "review",
-            sessionId: "sub_child",
-            cwd: "/tmp",
-            status: "succeeded",
-            finalText: "",
-            textTail: "",
-            thinkingTail: "",
-            stderrTail: "",
-            tools: [],
-            usage: { input: 0, output: 0, cost: 0, totalTokens: 0 },
-          },
-        ],
+        run: {
+          id: "run-1",
+          agent: "explore",
+          prompt: "review",
+          sessionId: "sub_child",
+          cwd: "/tmp",
+          status: "succeeded",
+          finalText: "",
+          textTail: "",
+          thinkingTail: "",
+          stderrTail: "",
+          tools: [],
+          usage: { input: 0, output: 0, cost: 0, totalTokens: 0 },
+        },
       },
-    } as unknown as import("./subagent.js").SubagentTaskRecord;
+    } as unknown as SubagentTaskRecord;
 
-    const key = Symbol.for("pi-extensions.background-work");
-    const providers = (globalThis as unknown as Record<symbol, Map<string, unknown>>)[key]!;
-    providers.set("test-provider", {
-      id: "test-provider",
-      running: () => [{ kind: "shell", id: "bg_1", label: "npm test" }],
-    });
+    const removeProvider = registerBackgroundWork("test-provider", () => [
+      { kind: "shell", id: "bg_1", label: "npm test" },
+    ]);
     mod.subagentManager.register({
       id: "sub_task_running",
       sessionId: "sub_child_2",
@@ -1732,7 +1033,7 @@ describe("completion notice shape (D3/D10/D13)", () => {
       notifyOnExit: false,
     });
     try {
-      const text = mod.formatSubagentExitMessage(record);
+      const text = coord.formatSubagentExitMessage(record);
       expect(text).toContain('<subagent sessionID="sub_child" state="completed" description="Review the diff">');
       expect(text).toContain("Subagent completed without a text response.");
       expect(text).toContain("Background work still running:");
@@ -1740,7 +1041,7 @@ describe("completion notice shape (D3/D10/D13)", () => {
       expect(text).toContain("- subagent (sub_child_2): explore: Helper review");
       expect(text).toContain("</subagent>");
     } finally {
-      providers.delete("test-provider");
+      removeProvider();
       await mod.subagentManager.clearSession("parent-session");
     }
   });

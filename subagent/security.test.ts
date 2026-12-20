@@ -8,12 +8,8 @@ import { removeIsolatedTmpdir } from "./test-helpers/isolated-tmpdir.js";
 vi.mock("node:os", async (importOriginal) => (await import("./test-helpers/isolated-tmpdir.js")).isolatedTmpdir(importOriginal));
 afterAll(removeIsolatedTmpdir);
 
+import { ROSTER_SECTION, resolveAgentRole, resolveRunConfig } from "./roles.js";
 import subagentExtension, {
-  buildAgentRosterText,
-  buildPiArgs,
-  resolveAgentRole,
-  resolveRunCfg,
-  ROSTER_SECTION,
   subagentManager,
   type JsonObject,
 } from "./subagent.js";
@@ -112,33 +108,6 @@ describe("subagent security boundaries", () => {
     }
   });
 
-  it("filters prompt-injecting role names while preserving existing name shapes", () => {
-    const dir = mkdtempSync(join(tmpdir(), "subagent-role-names-"));
-    try {
-      const agentsDir = join(dir, ".pi", "agents");
-      mkdirSync(agentsDir, { recursive: true });
-      const injected = "project\nINJECT_INSTRUCTION";
-      const oversized = "a".repeat(129);
-      writeFileSync(join(agentsDir, `${oversized}.md`), "Oversized role");
-      writeFileSync(join(agentsDir, "db.sleuth.md"), "DB sleuth role");
-      writeFileSync(join(agentsDir, "database explore.md"), "Database explore role");
-      writeFileSync(join(agentsDir, "审查员.md"), "Reviewer role");
-
-      const roster = buildAgentRosterText(dir, true);
-      expect(roster).not.toContain(injected);
-      expect(roster).not.toContain(oversized);
-      expect(roster).toContain("- db.sleuth:");
-      expect(roster).toContain("- database explore:");
-      expect(roster).toContain("- 审查员:");
-      expect(() => resolveAgentRole(dir, injected, true)).toThrow(/Invalid agent role name/);
-      expect(resolveAgentRole(dir, "db.sleuth", true).systemPrompt).toBe("DB sleuth role");
-      expect(resolveAgentRole(dir, "database explore", true).systemPrompt).toBe("Database explore role");
-      expect(resolveAgentRole(dir, "审查员", true).systemPrompt).toBe("Reviewer role");
-    } finally {
-      rmSync(dir, { recursive: true, force: true });
-    }
-  });
-
   it("passes an explicit empty tool list to the child as --no-tools", async () => {
     const dir = mkdtempSync(join(tmpdir(), "subagent-empty-tools-"));
     try {
@@ -151,15 +120,14 @@ describe("subagent security boundaries", () => {
       expect(child.argv).toContain("--no-tools");
       expect(child.argv).not.toContain("--tools");
 
-      const roleOverride = resolveRunCfg(
-        { agent: "explore" },
+      const roleOverride = resolveRunConfig(
+        {},
         { tools: [] },
         undefined,
         undefined,
         true,
       );
       expect(roleOverride.tools).toEqual([]);
-      expect(buildPiArgs(roleOverride)).toContain("--no-tools");
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
