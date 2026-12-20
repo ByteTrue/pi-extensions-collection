@@ -1,5 +1,6 @@
 import { spawn } from "node:child_process";
-import { mkdtempSync, readFileSync, realpathSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, realpathSync } from "node:fs";
+import { rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -15,6 +16,28 @@ type RpcResponse = {
   success?: boolean;
   data?: { disposition?: string };
 };
+
+const RETRYABLE_RM_CODES = new Set(["EBUSY", "ENOTEMPTY", "EPERM"]);
+
+/**
+ * Removes a temporary child-process directory, yielding between retries so
+ * Windows can finish releasing the exited process's cwd handle or AV locks.
+ */
+async function removeTempDir(dir: string, timeoutMs = 5_000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  let delayMs = 50;
+  for (;;) {
+    try {
+      await rm(dir, { recursive: true, force: true });
+      return;
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (!code || !RETRYABLE_RM_CODES.has(code) || Date.now() >= deadline) throw error;
+      await new Promise((resolve) => setTimeout(resolve, delayMs));
+      delayMs = Math.min(delayMs * 2, 250);
+    }
+  }
+}
 
 describe("installed Pi RPC contract", () => {
   it("correlates command ids and accepts native steer without calling a model", async () => {
@@ -63,10 +86,21 @@ describe("installed Pi RPC contract", () => {
       child.stdin.end();
       await expect(exited).resolves.toBe(0);
     } finally {
-      if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
-      rmSync(dir, { recursive: true, force: true });
+      if (child.exitCode === null && child.signalCode === null) {
+        child.kill("SIGKILL");
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        await Promise.race([
+          exited.catch(() => undefined),
+          new Promise<void>((resolve) => {
+            timer = setTimeout(resolve, 2_000);
+            timer.unref?.();
+          }),
+        ]);
+        if (timer) clearTimeout(timer);
+      }
+      await removeTempDir(dir);
     }
-  }, 15_000);
+  }, 20_000);
 });
 
 describe("real child stdio RPC runner contract (ADR 0001)", () => {
@@ -109,9 +143,11 @@ describe("real child stdio RPC runner contract (ADR 0001)", () => {
       resolveCli: () => ({ command: process.execPath, args: [fake] }),
       activeChildren: new Map(),
     });
+    const controller = new AbortController();
+    let runPromise: Promise<unknown> | undefined;
     try {
       let control!: SubagentRunControl;
-      const runPromise = runner.run({
+      const pendingRun = runner.run({
         cwd: dir,
         prompt: "start",
         config: { sessionId: "sub_contract01", env: { PI_SUBAGENT_CHILD: "0" } },
@@ -119,8 +155,10 @@ describe("real child stdio RPC runner contract (ADR 0001)", () => {
         agent: "explore",
         promptSummary: "start",
         sessionId: "sub_contract01",
+        signal: controller.signal,
         onControl: (c) => { control = c; },
       });
+      runPromise = pendingRun;
       await vi.waitFor(() => {
         const raw = readFileSync(logPath, "utf8");
         expect(JSON.parse(raw).uiResponses).toHaveLength(1);
@@ -128,7 +166,7 @@ describe("real child stdio RPC runner contract (ADR 0001)", () => {
 
       const disposition = await control.steer("focus on stdio");
       expect(disposition).toBe("delivered");
-      const result = await runPromise;
+      const result = await pendingRun;
       expect(result).toMatchObject({ output: "steered result", failed: false });
       const recorded = JSON.parse(readFileSync(logPath, "utf8")) as {
         commands: Array<{ type: string; message?: string }>;
@@ -142,7 +180,9 @@ describe("real child stdio RPC runner contract (ADR 0001)", () => {
       expect(recorded.commands[1]?.message).toMatch(/^\[subagent-steer:steer-\d+\]\nfocus on stdio$/);
       expect(recorded.stdinEnded).toBe(true);
     } finally {
-      rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+      controller.abort();
+      await runPromise?.catch(() => undefined);
+      await removeTempDir(dir);
     }
-  }, 15_000);
+  }, 20_000);
 });
