@@ -34,7 +34,11 @@ describe("resolveAgentDir", () => {
   it("expands leading tilde to homedir without reading env", () => {
     expect(resolveAgentDir(undefined, "~")).toBe(resolve(homedir()));
     expect(resolveAgentDir(undefined, "~/custom-agent")).toBe(resolve(join(homedir(), "custom-agent")));
-    expect(resolveAgentDir(undefined, "~\\custom-agent")).toBe(resolve(join(homedir(), "custom-agent")));
+    expect(resolveAgentDir(undefined, "~\\custom-agent")).toBe(
+      process.platform === "win32"
+        ? resolve(join(homedir(), "custom-agent"))
+        : resolve(`${homedir()}\\custom-agent`),
+    );
   });
 
   it("resolves relative paths against the supplied cwd and preserves absolute paths", () => {
