@@ -14,7 +14,7 @@ import {
   type ProcessSupervisor,
   type TreeTerminationHandle,
 } from "../shared/process-supervision.js";
-import { DEFAULT_STALL_TIMEOUT_MS, splitModelThinking, type PiRunConfig } from "./roles.js";
+import { DEFAULT_STALL_TIMEOUT_MS, formatDuration, splitModelThinking, type PiRunConfig } from "./roles.js";
 
 // ── Public types ──────────────────────────────────────────────────────
 export type RunStatus = "pending" | "running" | "succeeded" | "failed" | "cancelled";
@@ -192,11 +192,11 @@ const activeSubagentChildren = registerProcessExitRegistry<number | undefined>(
 let toolCallCounter = 0;
 
 // ── Internal helpers ──────────────────────────────────────────────────
-function isObj(v: unknown): v is JsonObject {
+export function isObj(v: unknown): v is JsonObject {
   return typeof v === "object" && v !== null && !Array.isArray(v);
 }
 
-function str(v: unknown): string | null {
+export function str(v: unknown): string | null {
   return typeof v === "string" && v.trim() ? v.trim() : null;
 }
 
@@ -204,18 +204,11 @@ function num(v: unknown): number {
   return typeof v === "number" && Number.isFinite(v) ? v : 0;
 }
 
-function oneLine(v: unknown, max = 80): string {
+export function oneLine(v: unknown, max = 80): string {
   return String(v || "...")
     .replace(/\s+/g, " ")
     .trim()
     .slice(0, max);
-}
-
-function fmtDur(ms: number): string {
-  if (ms < 1000) return `${ms}ms`;
-  const s = Math.floor(ms / 1000);
-  if (s < 60) return `${s}s`;
-  return `${Math.floor(s / 60)}m${s % 60}s`;
 }
 
 function appendTail(cur: string, next: string, max: number): string {
@@ -284,7 +277,7 @@ function createRunState(request: RpcRunRequest): RunState {
   };
 }
 
-function cloneProgress(d: ProgressDetails): ProgressDetails {
+export function cloneProgress(d: ProgressDetails): ProgressDetails {
   return {
     ...d,
     run: {
@@ -908,9 +901,9 @@ export function createRpcRunner(options: RpcRunnerOptions = {}): RpcRunner {
         const elapsedMs = Math.max(0, (state.finishedAt ?? Date.now()) - (state.startedAt ?? 0));
         const text =
           reason === "timeout"
-            ? `timed out after ${fmtDur(elapsedMs)} (limit: ${timeoutMs === undefined ? "unset" : fmtDur(timeoutMs)}, turns: ${state.usage.turns})`
+            ? `timed out after ${formatDuration(elapsedMs)} (limit: ${timeoutMs === undefined ? "unset" : formatDuration(timeoutMs)}, turns: ${state.usage.turns})`
             : reason === "stall"
-              ? `stalled: no progress for ${fmtDur(stallTimeoutMs)} (turns: ${state.usage.turns})`
+              ? `stalled: no progress for ${formatDuration(stallTimeoutMs)} (turns: ${state.usage.turns})`
               : `reached maximum limit of ${maxTurns ?? 0} turns (turns: ${state.usage.turns})`;
         return { output: finalize(state, fallbackOutput()), failed: true, limit: { reason, text } };
       };

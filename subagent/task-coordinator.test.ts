@@ -681,4 +681,60 @@ describe("task-coordinator Isolated Worktree coherence", () => {
     await expect(coordinator.continueTask(unsettled, "go", opts)).rejects.toThrow(/never settled/);
     await expect(coordinator.continueTask(vanished, "go", opts)).rejects.toThrow(/already gone/);
   });
+
+  it("isolates tracked worktree repos per coordinator so pruning one does not clear another", async () => {
+    const repoA = makeRepo();
+    const repoB = makeRepo();
+    tempDirs.push(repoA, repoB);
+    const worktreeRoot = makeTempDir("tc-wt-iso-");
+    const setup = () => {
+      let agentDirRef = "";
+      const created = makeCoordinator({
+        worktreeRoot,
+        run: async (request) => {
+          const runCwd = request.config.cwd ?? request.cwd;
+          writeSessionTranscript(agentDirRef, runCwd, request.sessionId);
+          return { output: "ok", failed: false, progress: makeProgress(request, false) };
+        },
+      });
+      agentDirRef = created.agentDir;
+      return created;
+    };
+    const a = setup();
+    const b = setup();
+
+    const launchA = await a.coordinator.launch({
+      cwd: repoA,
+      parentSessionId: "parent-a",
+      hasExplicitSessionId: true,
+      projectTrusted: false,
+      codemodeActive: false,
+      input: { task: "Read A", agent: "explore", description: "Repo A", isolation: "worktree" },
+    });
+    const launchB = await b.coordinator.launch({
+      cwd: repoB,
+      parentSessionId: "parent-b",
+      hasExplicitSessionId: true,
+      projectTrusted: false,
+      codemodeActive: false,
+      input: { task: "Read B", agent: "explore", description: "Repo B", isolation: "worktree" },
+    });
+    await a.coordinator.manager.get((launchA.details as { id: string }).id)!.done;
+    await b.coordinator.manager.get((launchB.details as { id: string }).id)!.done;
+
+    const staleA = join(worktreeRoot, "stale-a");
+    const staleB = join(worktreeRoot, "stale-b");
+    gitSync(repoA, "worktree", "add", "--detach", staleA, "HEAD");
+    gitSync(repoB, "worktree", "add", "--detach", staleB, "HEAD");
+    rmSync(staleA, { recursive: true, force: true });
+    rmSync(staleB, { recursive: true, force: true });
+
+    await a.coordinator.pruneWorktrees();
+
+    expect(gitSync(repoA, "worktree", "list", "--porcelain")).not.toContain("stale-a");
+    expect(gitSync(repoB, "worktree", "list", "--porcelain")).toContain("stale-b");
+
+    await b.coordinator.pruneWorktrees();
+    expect(gitSync(repoB, "worktree", "list", "--porcelain")).not.toContain("stale-b");
+  });
 });

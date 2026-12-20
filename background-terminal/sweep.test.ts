@@ -1,27 +1,18 @@
-import { mkdirSync, rmSync, utimesSync, writeFileSync, existsSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterAll, afterEach, describe, expect, it, vi } from "vitest";
-import { manager, sweepOrphanLogs } from "./background-terminal.js";
-import { removeIsolatedTmpdir } from "./test-helpers.js";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { createBackgroundTerminalRuntime, type BackgroundTerminalRuntime } from "./runtime.js";
 
-vi.mock("node:os", async (importOriginal) => (await import("./test-helpers.js")).isolatedTmpdir(importOriginal));
-afterAll(removeIsolatedTmpdir);
-
-// The sweep runs against a real directory on disk; the files it deletes there ARE the orphans this
-// feature exists to clean, so exercising the real path is the point. That directory is this file's own
-// (isolatedTmpdir), so a parallel test file can never delete these fixtures.
-const DIR = join(tmpdir(), "background-terminal");
-const created: string[] = [];
-
-function track(path: string): string {
-  created.push(path);
-  return path;
-}
+// The sweep runs against a real per-test directory injected through storageDir; the files it
+// deletes there ARE the orphans this feature exists to clean, so exercising the real path is the
+// point without mocking node:os or touching the shared temp directory.
+let dir: string;
+let runtime: BackgroundTerminalRuntime;
 
 function makeLog(name: string, mtimeDaysAgo = 0): string {
-  mkdirSync(DIR, { recursive: true });
-  const path = track(join(DIR, name));
+  mkdirSync(dir, { recursive: true });
+  const path = join(dir, name);
   writeFileSync(path, "x");
   if (mtimeDaysAgo > 0) {
     const stale = new Date(Date.now() - mtimeDaysAgo * 24 * 60 * 60 * 1000);
@@ -30,10 +21,14 @@ function makeLog(name: string, mtimeDaysAgo = 0): string {
   return path;
 }
 
-afterEach(() => {
-  for (const path of created.splice(0)) {
-    rmSync(path, { force: true, recursive: true });
-  }
+beforeEach(() => {
+  dir = mkdtempSync(join(tmpdir(), "bt-sweep-"));
+  runtime = createBackgroundTerminalRuntime({ storageDir: dir });
+});
+
+afterEach(async () => {
+  await runtime.manager.clearSession("sweep-live-session");
+  rmSync(dir, { force: true, recursive: true });
 });
 
 describe("sweepOrphanLogs", () => {
@@ -41,33 +36,31 @@ describe("sweepOrphanLogs", () => {
     const oldPath = makeLog("bg_old1234.log", 8);
     const freshPath = makeLog("bg_fresh5678.log");
 
-    sweepOrphanLogs();
+    runtime.sweepOrphanLogs();
 
     expect(existsSync(oldPath)).toBe(false);
     expect(existsSync(freshPath)).toBe(true);
   });
 
   it("skips output files owned by live tasks in this process, even when their mtime is stale", async () => {
-    mkdirSync(DIR, { recursive: true });
-    const task = manager.start("sleep 60", process.cwd(), "sweep-live-session");
-    track(task.outputPath);
+    mkdirSync(dir, { recursive: true });
+    const task = runtime.manager.start("sleep 60", process.cwd(), "sweep-live-session");
     const stale = new Date(Date.now() - 8 * 24 * 60 * 60 * 1000);
     utimesSync(task.outputPath, stale, stale);
 
-    sweepOrphanLogs();
+    runtime.sweepOrphanLogs();
 
     expect(existsSync(task.outputPath)).toBe(true);
-    manager.kill(task.id, "sweep-live-session");
-    await manager.clearSession("sweep-live-session");
+    runtime.manager.kill(task.id, "sweep-live-session");
   });
 
   it("keeps a stale log while another live Pi owns its journal", () => {
     const id = "bg_abcdefabcdefabcd";
-    const journalPath = track(join(DIR, `${id}.journal.json`));
+    const journalPath = join(dir, `${id}.journal.json`);
     writeFileSync(journalPath, JSON.stringify({ taskId: id, ownerPid: process.pid, startedAt: Date.now() }));
     const outputPath = makeLog(`${id}.log`, 8);
 
-    sweepOrphanLogs();
+    runtime.sweepOrphanLogs();
 
     expect(existsSync(outputPath)).toBe(true);
   });
@@ -75,17 +68,17 @@ describe("sweepOrphanLogs", () => {
   it("ignores files that do not match the bg_*.log pattern", () => {
     const stranger = makeLog("not-a-bg-file.log", 2);
 
-    sweepOrphanLogs();
+    runtime.sweepOrphanLogs();
 
     expect(existsSync(stranger)).toBe(true);
   });
 
   it("is fail-soft: an unremovable entry (e.g. a directory named like a log) never propagates", () => {
-    const awkward = track(join(DIR, "bg_dirlike.log"));
+    const awkward = join(dir, "bg_dirlike.log");
     mkdirSync(awkward, { recursive: true });
     const stale = new Date(Date.now() - 8 * 24 * 60 * 60 * 1000);
     utimesSync(awkward, stale, stale);
 
-    expect(() => sweepOrphanLogs()).not.toThrow();
+    expect(() => runtime.sweepOrphanLogs()).not.toThrow();
   });
 });

@@ -260,6 +260,35 @@ interface DiscoveredRole {
   builtinPath?: string;
 }
 
+function resolveRoleCandidate(
+  builtin: ScannedRoleFile | undefined,
+  overrides: readonly ScannedRoleFile[],
+): Omit<DiscoveredRole, "name"> | undefined {
+  const builtinText = builtin ? readRoleFileIfPresent(builtin.path, builtin.isSymlink) : undefined;
+  const baseConfig = builtinText !== undefined ? parseAgentText(builtinText) : undefined;
+
+  for (const candidate of overrides) {
+    const text = readRoleFileIfPresent(candidate.path, candidate.isSymlink);
+    if (text !== undefined) {
+      return {
+        config: mergeRoleConfigs(baseConfig, parseAgentText(text)),
+        sourcePath: candidate.path,
+        isBuiltin: baseConfig !== undefined,
+        builtinPath: baseConfig !== undefined ? builtin?.path : undefined,
+      };
+    }
+  }
+  if (baseConfig !== undefined && builtin) {
+    return {
+      config: baseConfig,
+      sourcePath: builtin.path,
+      isBuiltin: true,
+      builtinPath: builtin.path,
+    };
+  }
+  return undefined;
+}
+
 /**
  * Scans role directories once and reads/parses each winning role document (plus its
  * built-in base template when present) at most once per pass.
@@ -288,36 +317,8 @@ function discoverRoles(
   const names = Array.from(new Set([...builtinFiles.keys(), ...overrideFiles.keys()])).sort();
   const discovered: DiscoveredRole[] = [];
   for (const name of names) {
-    const builtin = builtinFiles.get(name);
-    const builtinText = builtin ? readRoleFileIfPresent(builtin.path, builtin.isSymlink) : undefined;
-    const baseConfig = builtinText !== undefined ? parseAgentText(builtinText) : undefined;
-
-    let winningOverride: { path: string; config: AgentConfig } | undefined;
-    for (const candidate of overrideFiles.get(name) ?? []) {
-      const text = readRoleFileIfPresent(candidate.path, candidate.isSymlink);
-      if (text !== undefined) {
-        winningOverride = { path: candidate.path, config: parseAgentText(text) };
-        break;
-      }
-    }
-
-    if (winningOverride) {
-      discovered.push({
-        name,
-        config: mergeRoleConfigs(baseConfig, winningOverride.config),
-        sourcePath: winningOverride.path,
-        isBuiltin: baseConfig !== undefined,
-        builtinPath: baseConfig !== undefined ? builtin?.path : undefined,
-      });
-    } else if (baseConfig !== undefined && builtin) {
-      discovered.push({
-        name,
-        config: baseConfig,
-        sourcePath: builtin.path,
-        isBuiltin: true,
-        builtinPath: builtin.path,
-      });
-    }
+    const resolved = resolveRoleCandidate(builtinFiles.get(name), overrideFiles.get(name) ?? []);
+    if (resolved) discovered.push({ name, ...resolved });
   }
   return discovered;
 }
@@ -347,23 +348,12 @@ export function findAgentDefinition(
   const sanitized = agentName.trim().toLowerCase();
   const baseName = sanitized.endsWith(".md") ? sanitized : `${sanitized}.md`;
   const { builtinDir, overrideDirs } = resolveRoleDirs(cwd, projectTrusted, options);
-  const builtinPath = join(builtinDir, baseName);
-  const builtinText = readRoleFileIfPresent(builtinPath);
-  const baseConfig = builtinText !== undefined ? parseAgentText(builtinText) : undefined;
-
-  for (const dir of overrideDirs) {
-    const candidatePath = join(dir, baseName);
-    const text = readRoleFileIfPresent(candidatePath);
-    if (text !== undefined) {
-      return {
-        config: mergeRoleConfigs(baseConfig, parseAgentText(text)),
-        found: true,
-        sourcePath: candidatePath,
-      };
-    }
-  }
-  if (baseConfig !== undefined) {
-    return { config: baseConfig, found: true, sourcePath: builtinPath };
+  const resolved = resolveRoleCandidate(
+    { path: join(builtinDir, baseName), isSymlink: true },
+    overrideDirs.map((dir) => ({ path: join(dir, baseName), isSymlink: true })),
+  );
+  if (resolved) {
+    return { config: resolved.config, found: true, sourcePath: resolved.sourcePath };
   }
   return { config: {}, found: false };
 }
@@ -405,7 +395,7 @@ export function buildSubagentPrompt(task: string, agentDef: AgentConfig): string
   return task;
 }
 
-function formatDuration(ms: number): string {
+export function formatDuration(ms: number): string {
   if (ms < 1000) return `${ms}ms`;
   const s = Math.floor(ms / 1000);
   if (s < 60) return `${s}s`;

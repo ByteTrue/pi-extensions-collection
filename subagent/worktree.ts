@@ -36,9 +36,32 @@ export interface WorktreeInfo {
   baseSha: string;
 }
 
+/** Tracks repositories whose worktree administrative entries need pruning on shutdown. */
+export interface WorktreeRepoTracker {
+  track(repo: string): void;
+  prune(): Promise<void>;
+}
+
+/** Creates an isolated worktree repository tracker so pruning one instance never clears another. */
+export function createWorktreeRepoTracker(): WorktreeRepoTracker {
+  const repos = new Set<string>();
+  return {
+    track(repo: string): void {
+      repos.add(repo);
+    },
+    async prune(): Promise<void> {
+      const snapshot = Array.from(repos);
+      repos.clear();
+      for (const repo of snapshot) await pruneWorktrees(repo);
+    },
+  };
+}
+
 /** Optional root override for **Isolated Worktree** directories and markers; defaults dynamically to `tmpdir()`. */
 export interface WorktreeRootOptions {
   worktreeRoot?: string;
+  /** Optional per-coordinator repository tracker; defaults to the process default tracker. */
+  repoTracker?: WorktreeRepoTracker;
 }
 
 function resolveWorktreeRoot(rootOrOptions?: string | WorktreeRootOptions): string {
@@ -46,18 +69,16 @@ function resolveWorktreeRoot(rootOrOptions?: string | WorktreeRootOptions): stri
   return rootOrOptions?.worktreeRoot ?? tmpdir();
 }
 
-const trackedWorktreeRepos = new Set<string>();
+const defaultWorktreeRepoTracker = createWorktreeRepoTracker();
 
 /** Records a repository for active shutdown pruning (`pruneTrackedWorktrees`). */
 export function trackWorktreeRepo(repo: string): void {
-  trackedWorktreeRepos.add(repo);
+  defaultWorktreeRepoTracker.track(repo);
 }
 
-/** Prunes stale worktree administrative entries for all repositories tracked in this process. */
+/** Prunes stale worktree administrative entries for all repositories tracked in the default tracker. */
 export async function pruneTrackedWorktrees(): Promise<void> {
-  const repos = Array.from(trackedWorktreeRepos);
-  trackedWorktreeRepos.clear();
-  for (const repo of repos) await pruneWorktrees(repo);
+  await defaultWorktreeRepoTracker.prune();
 }
 
 /**
@@ -99,7 +120,7 @@ export async function createWorktree(
   }
   // Track in memory for shutdown pruning and persist a marker so a later sweep can
   // prune entries whose directory is already gone.
-  trackWorktreeRepo(cwd);
+  (options?.repoTracker ?? defaultWorktreeRepoTracker).track(cwd);
   rememberWorktreeRepo(cwd, root);
   const admin = linkedWorktreeAdminDir(path);
   if (admin) {

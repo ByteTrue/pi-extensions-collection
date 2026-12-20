@@ -19,7 +19,6 @@ const KILL_POLL_MS = 20;
 const DEFAULT_NOTIFICATION_TAIL_LINES = 50;
 const DEFAULT_BACKGROUND_REAPERS_KEY = Symbol.for("pi-background-terminal.orphan-reapers");
 const DEFAULT_SUBAGENT_REAPERS_KEY = Symbol.for("pi-subagent.orphan-reapers");
-const finalizedRunDirs = new Set<string>();
 
 export interface BackgroundJournalRecord {
   taskId: string;
@@ -432,6 +431,7 @@ export function registerProcessExitRegistry<V>(
 
 export function createProcessSupervisor(options: ProcessSupervisorOptions = {}): ProcessSupervisor {
   const os = options.os ?? defaultProcessOs;
+  const finalizedRunDirs = new Set<string>();
   const resolveBackgroundDir = () => options.backgroundDir ?? backgroundTaskDir(options.stateRoot);
   const resolveSubagentDir = () => options.subagentDir ?? subagentOrphanDir(options.stateRoot);
 
@@ -911,13 +911,14 @@ export function createProcessSupervisor(options: ProcessSupervisorOptions = {}):
         if (!scanRunDirs) continue;
         const path = join(orphanDir, name);
         const cacheKey = `${orphanDir}:${name}`;
-        if (finalizedRunDirs.has(cacheKey)) continue;
         try {
           if (os.probe(Number(runOwner[1])) !== "dead") continue;
           const info = statSync(path);
           if (!info.isDirectory()) continue;
-          reapOptions.onFinalizeRunDir?.(path);
-          finalizedRunDirs.add(cacheKey);
+          if (reapOptions.onFinalizeRunDir && !finalizedRunDirs.has(cacheKey)) {
+            reapOptions.onFinalizeRunDir(path);
+            finalizedRunDirs.add(cacheKey);
+          }
           if (os.now() - info.mtimeMs > maxAgeMs) {
             rmSync(path, { recursive: true, force: true });
             finalizedRunDirs.delete(cacheKey);

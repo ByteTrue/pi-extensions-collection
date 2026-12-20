@@ -6,8 +6,8 @@ import { removeIsolatedTmpdir } from "./test-helpers/isolated-tmpdir.js";
 
 vi.mock("node:os", async (importOriginal) => (await import("./test-helpers/isolated-tmpdir.js")).isolatedTmpdir(importOriginal));
 
+import { subagentOrphanDir } from "../shared/process-supervision.js";
 import subagentExtension, { runSubagentCommand, subagentManager, type JsonObject, type PiToolResult } from "./subagent.js";
-import { SUBAGENT_ORPHAN_DIR } from "./task-coordinator.js";
 
 type CommandContext = Parameters<typeof runSubagentCommand>[0];
 
@@ -288,7 +288,7 @@ describe("subagent steering", () => {
 
     // A run that the previous Pi process left behind: its owner died, the reaper marked it
     // interrupted, and the in-memory task record is gone.
-    const runDir = mkdtempSync(join(SUBAGENT_ORPHAN_DIR, "run-12345-"));
+    const runDir = mkdtempSync(join(subagentOrphanDir(), "run-12345-"));
     dirs.push(runDir);
     const cwd = mkdtempSync(join(tmpdir(), "steer-rehydrate-cwd-"));
     dirs.push(cwd);
@@ -334,7 +334,7 @@ describe("subagent steering", () => {
     const agentDir = mkdtempSync(join(tmpdir(), "steer-rehydrate-guard-agent-"));
     dirs.push(agentDir);
     process.env.PI_CODING_AGENT_DIR = agentDir;
-    const runDir = mkdtempSync(join(SUBAGENT_ORPHAN_DIR, "run-12346-"));
+    const runDir = mkdtempSync(join(subagentOrphanDir(), "run-12346-"));
     dirs.push(runDir);
     writeFileSync(join(runDir, "status.json"), JSON.stringify({ state: "running", steps: [{ agent: "explore", status: "running" }] }));
     writeFileSync(join(runDir, "continuation.json"), JSON.stringify({ taskId: "sub_live00000001", parentSessionId: "steer-rehydrate-guard", sessionId: "sub_abcdefabcdef", description: "live", cwd: runDir }));

@@ -811,6 +811,33 @@ describe("subagent Process Journal and run-directory supervision", () => {
     expect(existsSync(aliveRun)).toBe(true);
     expect(existsSync(agedRun)).toBe(false);
   });
+
+  it("does not let an earlier call without onFinalizeRunDir suppress a later one or leak finalizedRunDirs across supervisors", async () => {
+    const root = makeRoot();
+    const fake = createFakeOs({ platform: "linux", now: 1_700_000_020_000 });
+    const supA = createProcessSupervisor({ stateRoot: root, os: fake.os });
+    const supB = createProcessSupervisor({ stateRoot: root, os: fake.os });
+    const subDir = supA.subagentDir();
+    mkdirSync(subDir, { recursive: true });
+
+    const deadRun = join(subDir, "run-811-ABC123");
+    mkdirSync(deadRun);
+    fake.setProbe(811, "dead");
+
+    const finalizedA: string[] = [];
+    const finalizedB: string[] = [];
+
+    // First call omits onFinalizeRunDir; must not mark the dir finalized.
+    await supA.reapSubagents();
+    await supA.reapSubagents({ onFinalizeRunDir: (dir) => finalizedA.push(dir) });
+    // Subsequent call on the same supervisor stays deduplicated.
+    await supA.reapSubagents({ onFinalizeRunDir: (dir) => finalizedA.push(dir) });
+    // A second isolated supervisor has its own finalizedRunDirs cache.
+    await supB.reapSubagents({ onFinalizeRunDir: (dir) => finalizedB.push(dir) });
+
+    expect(finalizedA).toEqual([deadRun]);
+    expect(finalizedB).toEqual([deadRun]);
+  });
 });
 
 describe("terminateTree escalation", () => {
