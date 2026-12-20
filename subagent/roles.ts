@@ -46,9 +46,9 @@ export interface PiRunConfig {
   /** Session display name, derived from the call's description. */
   name?: string;
   sessionId?: string;
-  resumeSession?: string;
+  continueSession?: string;
   /** Verified transcript path; only the extension entry may supply it. */
-  resumeSessionFile?: string;
+  continueSessionFile?: string;
   timeoutMs?: number;
   maxTurns?: number;
   /** Stall watchdog window in ms; 0 disables it. */
@@ -540,7 +540,7 @@ export function resolveRunConfig(
       ? ["codemode", ...rawTools]
       : rawTools;
   const cwd = item.cwd ? resolve(item.cwd) : undefined;
-  const resumeSession = nonEmptyTrimmed(item.continueSession);
+  const continueSession = nonEmptyTrimmed(item.continueSession);
   const sessionId = item.id ? nonEmptyTrimmed(item.id) : undefined;
   const maxTurns = parsePositiveInt(item.maxTurns) ?? parsePositiveInt(agentCfg.maxTurns);
   const rawTimeoutMs = parsePositiveInt(item.timeoutMs) ?? parsePositiveInt(agentCfg.timeoutMs);
@@ -558,7 +558,7 @@ export function resolveRunConfig(
     cwd,
     name: item.continueSession ? undefined : item.description,
     sessionId,
-    resumeSession,
+    continueSession,
     timeoutMs,
     maxTurns,
     stallTimeoutMs,

@@ -633,11 +633,11 @@ export function acquireSubagentSession(
   agentDir: string,
   sessionId: string,
   parentSessionId: string,
-  resume: boolean,
+  isContinuation: boolean,
   /** The child's original cwd when the continuation runs somewhere else; ownership and the transcript stay there. */
-  resumeFromCwd?: string,
+  continueFromCwd?: string,
 ): { release: () => void; sessionFile?: string } {
-  assertSessionIdShape(sessionId, resume ? "continueSession" : "id");
+  assertSessionIdShape(sessionId, isContinuation ? "continueSession" : "id");
   const dir = join(agentDir, "subagent-sessions");
   if (!ensurePrivateDir(dir))
     throw new Error("Cannot create private subagent session state: " + dir);
@@ -665,7 +665,7 @@ export function acquireSubagentSession(
     } catch {}
   };
   try {
-    if (!resume) {
+    if (!isContinuation) {
       writeFileSync(
         ownerPath,
         JSON.stringify({ parentSessionId, cwd: resolve(cwd) }),
@@ -684,7 +684,7 @@ export function acquireSubagentSession(
     if (!isObj(owner) || owner.parentSessionId !== parentSessionId) {
       throw new Error("Cannot resume a child belonging to another parent session.");
     }
-    const originalCwd = resumeFromCwd ?? cwd;
+    const originalCwd = continueFromCwd ?? cwd;
     if (owner.cwd !== resolve(originalCwd))
       throw new Error("Resume must use the child's original cwd: " + String(owner.cwd));
     const sessionFile = sessionLogPath({ cwd: originalCwd, sessionId, agentDir });
@@ -1354,7 +1354,7 @@ export function createTaskCoordinator(
           ? resolve(cwd, item.cwd)
           : undefined;
 
-    const resumeFromCwd = continuationOf?.transcriptCwd;
+    const continueFromCwd = continuationOf?.transcriptCwd;
     let lease: ReturnType<typeof acquireSubagentSession>;
     try {
       lease = acquireSubagentSession(
@@ -1363,7 +1363,7 @@ export function createTaskCoordinator(
         childSessionId,
         parentSessionId,
         Boolean(item.continueSession),
-        resumeFromCwd,
+        continueFromCwd,
       );
     } catch (error) {
       const leftover = worktree
@@ -1408,7 +1408,7 @@ export function createTaskCoordinator(
       };
       record.transcriptCwd = childCwd;
     }
-    if (resumeFromCwd) record.transcriptCwd = resumeFromCwd;
+    if (continueFromCwd) record.transcriptCwd = continueFromCwd;
 
     const settleWorktree = async (): Promise<WorktreeCleanupResult | undefined> => {
       if (!worktree || !record.worktree || record.worktree.settled) return undefined;
@@ -1442,7 +1442,7 @@ export function createTaskCoordinator(
       inheritedModel,
       codemodeActive,
     );
-    runCfg.resumeSessionFile = lease.sessionFile;
+    runCfg.continueSessionFile = lease.sessionFile;
     const prompt = item.continueSession
       ? roles.buildSubagentPrompt(effectiveTask, agentCfg)
       : [

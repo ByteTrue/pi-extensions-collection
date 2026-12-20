@@ -500,7 +500,7 @@ describe("task-coordinator steer, continuation, and interrupted rehydration", ()
     expect(calls).toHaveLength(2);
     expect(calls[1]!.config.tools).toEqual(["read"]);
     expect(calls[1]!.config.maxTurns).toBe(4);
-    expect(calls[1]!.config.resumeSessionFile).toMatch(new RegExp(`_${childSessionId}\\.jsonl$`));
+    expect(calls[1]!.config.continueSessionFile).toMatch(new RegExp(`_${childSessionId}\\.jsonl$`));
   });
 
   it("rehydrates only matching interrupted runs owned by the parent and agentDir", async () => {

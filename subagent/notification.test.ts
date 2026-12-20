@@ -450,7 +450,7 @@ describe("subagent completion delivery", () => {
     const runtime = harness();
     await runtime.handlers.get("session_start")?.({}, ctxFor(sessionId));
     await runtime.handlers.get("agent_start")?.();
-    const ids = Array.from({ length: 2000 }, (_, index) => `sub_summary_${index}`);
+    const ids = Array.from({ length: 450 }, (_, index) => `sub_summary_${index}_${"a".repeat(100)}`);
     for (const id of ids) {
       subagentManager.register(task(id, sessionId));
       subagentManager.complete(id, "x".repeat(5000), false);

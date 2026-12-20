@@ -213,12 +213,12 @@ describe("continuation session validation (BYTE-6 #18)", () => {
       rpcRunner.run({
         cwd: agentDir,
         prompt: "test",
-        config: { resumeSession: "bad;rm -rf /" },
+        config: { continueSession: "bad;rm -rf /" },
         runId: "explore",
         agent: "explore",
         promptSummary: "test",
         sessionId: "sub_bad",
       }),
-    ).rejects.toThrow(/resume session/i);
+    ).rejects.toThrow(/continuation session/i);
   });
 });

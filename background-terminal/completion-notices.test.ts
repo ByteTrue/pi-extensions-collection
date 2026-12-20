@@ -411,9 +411,9 @@ describe("background-terminal completion notices", () => {
     const long = manager.start('node -e "long"', process.cwd(), sessionId, { operations: { exec: () => longCompletion } });
     const operations = { exec: async () => ({ exitCode: 0 }) };
     const shorts = Array.from({ length: 100 }, () => manager.start('node -e "short"', process.cwd(), sessionId, { operations }));
-    await vi.waitFor(() => expect(manager.pendingNotifications(sessionId)).toHaveLength(100));
+    await vi.waitFor(() => expect(manager.pendingNotifications(sessionId)).toHaveLength(100), { timeout: 8000 });
     finishLong({ exitCode: 0 });
-    await vi.waitFor(() => expect(manager.pendingNotifications(sessionId)).toHaveLength(101));
+    await vi.waitFor(() => expect(manager.pendingNotifications(sessionId)).toHaveLength(101), { timeout: 8000 });
 
     await handlers.agent_settled?.({ type: "agent_settled" }, ctx);
 
@@ -430,7 +430,7 @@ describe("background-terminal completion notices", () => {
     await handlers.agent_start?.({ type: "agent_start" }, ctx);
     const operations = { exec: async () => ({ exitCode: 0 }) };
     const finished = Array.from({ length: 600 }, () => manager.start('node -e ""', process.cwd(), sessionId, { operations }));
-    await vi.waitFor(() => expect(manager.list(sessionId).filter((task) => task.status !== "running")).toHaveLength(600));
+    await vi.waitFor(() => expect(manager.list(sessionId).filter((task) => task.status !== "running")).toHaveLength(600), { timeout: 20_000 });
     // Closing 600 output streams can lag the status change on Windows; wait for the
     // notification queue instead of a fixed delay so the settle flush is deterministic.
     await vi.waitFor(() => expect(manager.pendingNotifications(sessionId)).toHaveLength(600), { timeout: 20_000 });

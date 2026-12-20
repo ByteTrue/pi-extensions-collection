@@ -137,8 +137,8 @@ describe("rpc-runner launch contract", () => {
     const { runner, rpc } = makeHarness();
 
     await expect(
-      runner.run(makeRequest({ config: { resumeSession: "bad;rm -rf /" } })),
-    ).rejects.toThrow(/resume session/i);
+      runner.run(makeRequest({ config: { continueSession: "bad;rm -rf /" } })),
+    ).rejects.toThrow(/continuation session/i);
     await expect(
       runner.run(makeRequest({ config: { sessionId: "bad id" } })),
     ).rejects.toThrow(/session id/i);
@@ -173,7 +173,7 @@ describe("rpc-runner launch contract", () => {
     expect(result.progress.run.status).toBe("succeeded");
 
     const resumePromise = runner.run(makeRequest({
-      config: { resumeSession: "sub_123", resumeSessionFile: "/tmp/file.jsonl", thinking: "high", tools: [] },
+      config: { continueSession: "sub_123", continueSessionFile: "/tmp/file.jsonl", thinking: "high", tools: [] },
     }));
     const resumed = rpc.latest();
     expect(resumed.spec.args).toEqual([

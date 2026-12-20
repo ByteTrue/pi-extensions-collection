@@ -537,6 +537,6 @@ describe("resolveRunConfig", () => {
 
     const continued = resolveRunConfig({ description: "continued child", continueSession: "sub_123" }, {});
     expect(continued.name).toBeUndefined();
-    expect(continued.resumeSession).toBe("sub_123");
+    expect(continued.continueSession).toBe("sub_123");
   });
 });

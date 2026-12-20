@@ -366,11 +366,11 @@ function buildPiArgs(cfg: PiRunConfig): string[] {
   if (cfg.name) args.push("--name", cfg.name);
   // Defense in depth for the argv boundary: normalizeTask already gates tool input;
   // this guards any other caller.
-  if (cfg.resumeSession) {
-    if (!SESSION_ID_PATTERN.test(cfg.resumeSession)) {
-      throw new Error("Invalid resume session id: refusing to pass it to the child process.");
+  if (cfg.continueSession) {
+    if (!SESSION_ID_PATTERN.test(cfg.continueSession)) {
+      throw new Error("Invalid continuation session id: refusing to pass it to the child process.");
     }
-    args.push("--session", cfg.resumeSessionFile ?? cfg.resumeSession);
+    args.push("--session", cfg.continueSessionFile ?? cfg.continueSession);
   } else if (cfg.sessionId) {
     if (!SESSION_ID_PATTERN.test(cfg.sessionId)) {
       throw new Error("Invalid session id: refusing to pass it to the child process.");
@@ -611,7 +611,7 @@ export function createRpcRunner(options: RpcRunnerOptions = {}): RpcRunner {
       const journal =
         cli.pid === undefined
           ? undefined
-          : supervisor.writeSubagentJournal(state.sessionId, cli.pid, cfg.resumeSessionFile);
+          : supervisor.writeSubagentJournal(state.sessionId, cli.pid, cfg.continueSessionFile);
       if (cli.pid !== undefined) activeChildren.set(cli.pid, journal?.childStartMs);
       const unregisterChild = () => {
         if (cli.pid !== undefined) activeChildren.delete(cli.pid);

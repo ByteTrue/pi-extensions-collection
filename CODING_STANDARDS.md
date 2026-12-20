@@ -37,9 +37,13 @@ Make every swallowed error reachable from a test: a path that catches, ignores o
 
 Never let two test files share a directory under the OS temp directory. Vitest runs test files in parallel workers, so one file's cleanup or sweep deletes another file's fixtures. Prefer injecting a per-test `mkdtempSync(join(tmpdir(), …))` root directly (`storageDir`, `orphanDir`, `agentDir`, `worktreeRoot`, `resultRoot`, or `supervisor` via `createBackgroundTerminalRuntime`, `BackgroundManager`, `createTaskCoordinator`, `createRpcRunner`, `createProcessSupervisor`, and the worktree helpers). Reserve `isolatedTmpdir()` (in `background-terminal/test-helpers.ts` and `subagent/test-helpers/isolated-tmpdir.ts`) with `afterAll(removeIsolatedTmpdir)` for tests that intentionally exercise default OS temp paths or default extension entry points; `scripts/check-tmpdir-isolation.test.mjs` enforces that boundary.
 
+Assert on full command output by reading `task.outputPath` rather than the truncated `.tail` preview, because environment-dependent values such as `PATH` grow under nested `npm test` runs.
+
 ## Reviewing asynchronous and persisted state
 
 For changes to asynchronous work or persisted state, trace the ordinary path and the relevant interruptions: failed writes, retry, process restart, and switching away from a session and back. Check what the owning session actually receives, what other sessions must not receive, and whether replay loses or duplicates a result. A flag or a file alone does not prove delivery.
+
+Every `create*()` factory owns its own caches and tracking collections; reserve module-level collections strictly for production `/reload` keys.
 
 ## Contract and README co-update
 
