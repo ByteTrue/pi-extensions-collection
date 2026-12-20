@@ -2,13 +2,10 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { validateToolArguments, type ToolCall } from "@earendil-works/pi-ai";
-import { afterAll, afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it } from "vitest";
 import registerBackgroundTerminal from "./background-terminal.js";
 import { createBackgroundTerminalRuntime } from "./runtime.js";
-import { createExtensionHarness, removeIsolatedTmpdir } from "./test-helpers.js";
-
-vi.mock("node:os", async (importOriginal) => (await import("./test-helpers.js")).isolatedTmpdir(importOriginal));
-afterAll(removeIsolatedTmpdir);
+import { createExtensionHarness } from "./test-helpers.js";
 
 const dirs: string[] = [];
 afterEach(() => {

@@ -2,13 +2,10 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
-import { afterAll, afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import registerBackgroundTerminal from "./background-terminal.js";
 import { createBackgroundTerminalRuntime, type BackgroundTerminalRuntime } from "./runtime.js";
-import { createExtensionHarness, removeIsolatedTmpdir } from "./test-helpers.js";
-
-vi.mock("node:os", async (importOriginal) => (await import("./test-helpers.js")).isolatedTmpdir(importOriginal));
-afterAll(removeIsolatedTmpdir);
+import { createExtensionHarness } from "./test-helpers.js";
 
 const SESSION_ID = "background-command-test-session";
 

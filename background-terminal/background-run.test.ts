@@ -2,18 +2,14 @@ import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
-import { afterAll, afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import registerBackgroundTerminal from "./background-terminal.js";
 import { createBackgroundTerminalRuntime, type BackgroundTerminalRuntime } from "./runtime.js";
 import {
   call,
   createExtensionHarness,
   extensionCtxFor,
-  removeIsolatedTmpdir,
 } from "./test-helpers.js";
-
-vi.mock("node:os", async (importOriginal) => (await import("./test-helpers.js")).isolatedTmpdir(importOriginal));
-afterAll(removeIsolatedTmpdir);
 
 const SESSION = "background-run-session";
 
