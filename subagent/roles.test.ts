@@ -368,6 +368,18 @@ describe("Subagent Role parsing, discovery, and override merging", () => {
     }
   });
 
+  it("tells /subagent-config's agent to answer without tools when idle and to touch only the named fields", async () => {
+    const messages: string[] = [];
+    const pi = { sendUserMessage: (content: string) => messages.push(content) };
+    const opts: RoleSearchOptions = { agentDir: fx.agentDir, builtinDir: fx.builtinDir, userAgentsDir: join(fx.cwd, "no-user-agents") };
+    await runSubagentConfigCommand(pi, "", { cwd: fx.cwd, isProjectTrusted: () => false }, opts);
+
+    expect(messages).toHaveLength(1);
+    expect(messages[0]).toContain("do not call any tool");
+    expect(messages[0]).toContain("Change only the fields the user named");
+    expect(messages[0]).not.toContain("User request:");
+  });
+
   it("keeps /subagent-config thinking labels and resolveRunConfig aligned across suffixes and invalid levels", () => {
     writeRole(fx.builtinDir, "suffixed", "---\nmodel: vendor/fast:HIGH\n---\n");
     writeRole(fx.builtinDir, "invalid-level", "---\nmodel: vendor/other\nthinking: bogus\n---\n");
