@@ -945,9 +945,22 @@ export function createRpcRunner(options: RpcRunnerOptions = {}): RpcRunner {
           const id = str(evt.id);
           const pending = id ? pendingCommands.get(id) : undefined;
           if (pending && id) {
+            const active = activeSteer?.id === id ? activeSteer : undefined;
+            if (active && evt.success !== true) {
+              failSteer(new Error(str(evt.error) ?? "Pi rejected the steering message."));
+              return;
+            }
             pendingCommands.delete(id);
             if (pending.timer) clearTimeout(pending.timer);
             pending.resolve(evt);
+            if (active) {
+              const disposition = isObj(evt.data) ? str(evt.data.disposition) : undefined;
+              if (disposition === "handled") finishSteer("handled");
+              else {
+                active.accepted = true;
+                if (active.delivered) finishSteer("delivered");
+              }
+            }
           }
           return;
         }

@@ -76,6 +76,13 @@ export async function runSubagentCommand(
     ctx.ui?.notify?.(`No subagent task found with id "${id}".`, "warning");
     return undefined;
   };
+  const visibleTasks = () => {
+    for (const task of coordinator.listInterruptedTasks(sessionId, undefined, parentSessionFile)) {
+      const existing = subagentManager.get(task.id);
+      if (!existing) subagentManager.register(task);
+    }
+    return subagentManager.list().filter((task) => ownsTask(task, sessionId, parentSessionFile));
+  };
   const trimmed = args.trim();
   if (trimmed) {
     const steerMatch = /^steer\s+(\S+)(?:\s+([\s\S]+))?$/i.exec(trimmed);
@@ -130,9 +137,7 @@ export async function runSubagentCommand(
   if (!ctx.hasUI) return;
 
   while (inOriginalSession()) {
-    const tasks = subagentManager
-      .list()
-      .filter((task) => ownsTask(task, sessionId, parentSessionFile));
+    const tasks = visibleTasks();
     if (tasks.length === 0) {
       ctx.ui.notify(
         "No subagent tasks in current session. (Use /subagent-config to configure roles.)",

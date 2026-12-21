@@ -1,10 +1,17 @@
 import assert from "node:assert/strict";
-import { describe, it } from "vitest";
+import { mkdirSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterAll, describe, it, vi } from "vitest";
 import type { ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
-import {
-  runSubagentCommand,
-  subagentManager,
-} from "./subagent.js";
+import { subagentOrphanDir } from "../shared/process-supervision.js";
+import { removeIsolatedTmpdir } from "./test-helpers/isolated-tmpdir.js";
+import { runSubagentCommand, subagentManager } from "./subagent.js";
+
+vi.mock("node:os", async (importOriginal) =>
+  (await import("./test-helpers/isolated-tmpdir.js")).isolatedTmpdir(importOriginal),
+);
+afterAll(removeIsolatedTmpdir);
 
 describe("/subagent command", () => {
   it("/subagent browses tasks, shows status/output, and supports stopping a running task", async () => {
@@ -106,6 +113,61 @@ describe("/subagent command", () => {
       assert.ok(notifications.some((message) => message.includes("No subagent tasks in current session")));
     } finally {
       await subagentManager.clearSession(sessionId);
+    }
+  });
+
+  it("shows interrupted runs in the owning session browser after a restart", async () => {
+    const sessionId = "cmd-recovered-session";
+    const parentSessionFile = join(tmpdir(), "owner.jsonl");
+    const taskId = "sub_recovered_task_1";
+    const root = tmpdir();
+    const orphanDir = subagentOrphanDir(root);
+    const runDir = join(orphanDir, "run-12345-AbCd12");
+    mkdirSync(runDir, { recursive: true });
+    writeFileSync(
+      join(runDir, "continuation.json"),
+      JSON.stringify({
+        taskId,
+        sessionId: "sub_child_recovered_1",
+        parentSessionId: sessionId,
+        parentSessionFile,
+        cwd: root,
+        description: "Interrupted task",
+        agent: "explore",
+        startedAt: Date.now() - 60_000,
+      }),
+    );
+    writeFileSync(
+      join(runDir, "status.json"),
+      JSON.stringify({ state: "failed", partial: true, limitReason: "interrupted", endedAt: Date.now() }),
+    );
+    vi.stubEnv("PI_CODING_AGENT_DIR", root);
+
+    const optionsByCall: string[][] = [];
+    const ctx = (file: string) =>
+      ({
+        hasUI: true,
+        sessionManager: { getSessionId: () => sessionId, getSessionFile: () => file },
+        ui: {
+          notify: () => undefined,
+          select: async (_title: string, options: string[]) => {
+            optionsByCall.push(options);
+            return "Back";
+          },
+        },
+      }) as unknown as ExtensionCommandContext;
+
+    try {
+      await runSubagentCommand(ctx(parentSessionFile), "");
+      await runSubagentCommand(ctx(join(tmpdir(), "copy.jsonl")), "");
+
+      assert.ok(optionsByCall[0]?.some((option) => option.includes(`[failed] explore: Interrupted task`) && option.includes(taskId)));
+      assert.equal(optionsByCall.length, 1);
+      assert.equal(subagentManager.get(taskId)?.parentSessionFile, parentSessionFile);
+      assert.equal(subagentManager.get(taskId)?.status, "failed");
+    } finally {
+      await subagentManager.clearSession(sessionId, undefined, parentSessionFile);
+      vi.unstubAllEnvs();
     }
   });
 
