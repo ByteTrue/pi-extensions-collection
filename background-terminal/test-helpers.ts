@@ -110,6 +110,7 @@ export const extensionCtxFor = (sessionId: string, setStatus = vi.fn()) => ({
 export interface RegisteredTool {
   name: string;
   description?: string;
+  promptSnippet?: string;
   promptGuidelines?: string[];
   parameters: { properties?: Record<string, unknown>; required?: string[]; additionalProperties?: boolean };
   execute: (
@@ -158,13 +159,13 @@ export function call(
   tool: RegisteredTool,
   params: Record<string, unknown>,
   sessionId: string,
-  extra: { signal?: AbortSignal; mode?: "tui" | "rpc" | "json" | "print" } = {},
+  extra: { signal?: AbortSignal; mode?: "tui" | "rpc" | "json" | "print"; sessionFile?: string } = {},
 ): ReturnType<RegisteredTool["execute"]> {
   return tool.execute("call", params, extra.signal ?? new AbortController().signal, () => {}, {
     cwd: process.cwd(),
     mode: extra.mode ?? "tui",
     isProjectTrusted: () => true,
-    sessionManager: { getSessionId: () => sessionId, getSessionFile: () => null },
+    sessionManager: { getSessionId: () => sessionId, getSessionFile: () => extra.sessionFile },
     model: { provider: "test", id: "test-model" },
     thinkingLevel: "low",
   });

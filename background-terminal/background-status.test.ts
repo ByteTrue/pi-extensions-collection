@@ -63,7 +63,13 @@ describe("background_status tool", () => {
     expect(text).toContain("Use the read tool");
   });
 
-  it("reminds on an unchanged running preview, then shows new output normally", async () => {
+  it("teaches that waiting is a text-only reply in its snippet and description", async () => {
+    const { statusTool } = await createFixture();
+    expect(String(statusTool.promptSnippet)).toContain("End your turn to wait; do not poll.");
+    expect(String(statusTool.description)).toContain("reply with text and no tool call");
+  });
+
+  it("reminds on every running preview, including before output and unchanged repeats", async () => {
     const { runtime, statusTool } = await createFixture();
     let write!: (chunk: Buffer) => unknown;
     const task = runtime.manager.start("fixture", process.cwd(), SESSION_ID, {
@@ -72,14 +78,36 @@ describe("background_status tool", () => {
         signal?.addEventListener("abort", () => reject(new Error("aborted")), { once: true });
       }) },
     });
+    const reminder = "Reply with text and no tool call to end your turn and wait; the exit notice arrives automatically.";
     const preview = async () => (await call(statusTool, { id: task.id }, SESSION_ID)).content[0]!.text;
+    const silent = await preview();
+    expect(silent).toContain("(no output yet, still running)");
+    expect(silent).toContain(reminder);
     write(Buffer.from("initial"));
-    expect(await preview()).toContain("initial");
+    const first = await preview();
+    expect(first).toContain("initial");
+    expect(first).toContain(reminder);
     const repeated = await preview();
-    expect(repeated).toContain("end your turn");
+    expect(repeated).toContain("Preview unchanged.");
+    expect(repeated).toContain(reminder);
     expect(repeated).not.toContain("initial");
     write(Buffer.from(" progress"));
-    expect(await preview()).toContain("initial progress");
+    const updated = await preview();
+    expect(updated).toContain("initial progress");
+    expect(updated).toContain(reminder);
+  });
+
+  it("scopes tool lookups by the session file shape the host reports", async () => {
+    const { runtime, statusTool } = await createFixture();
+    const task = runtime.manager.start("fixture", process.cwd(), SESSION_ID, {
+      parentSessionFile: "owner.jsonl",
+      operations: { exec: () => new Promise(() => {}) },
+    });
+    const owned = await call(statusTool, { id: task.id }, SESSION_ID, { sessionFile: "owner.jsonl" });
+    expect(owned.content[0]?.text).toContain(`[${task.id}] fixture`);
+    await expect(call(statusTool, { id: task.id }, SESSION_ID, { sessionFile: "copy.jsonl" })).rejects.toThrow(
+      /No background task found/,
+    );
   });
 
   it("throws for an unknown task id", async () => {

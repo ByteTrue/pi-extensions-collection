@@ -31,6 +31,16 @@ import {
 
 export { runningBackgroundWork, type BackgroundWorkItem };
 
+function ownsBackgroundTask(
+  task: Pick<BackgroundTask, "parentSessionId" | "parentSessionFile">,
+  sessionId: string,
+  sessionFile?: string,
+): boolean {
+  return sessionFile !== undefined
+    ? task.parentSessionFile === sessionFile
+    : task.parentSessionId === sessionId;
+}
+
 // ---------------------------------------------------------------------------
 // background shell execution
 // ---------------------------------------------------------------------------
@@ -42,7 +52,11 @@ export interface BackgroundExecOptions {
 }
 
 export interface BackgroundOperations {
-  exec: (command: string, cwd: string, options: BackgroundExecOptions) => Promise<{ exitCode: number | null }>;
+  exec: (
+    command: string,
+    cwd: string,
+    options: BackgroundExecOptions,
+  ) => Promise<{ exitCode: number | null }>;
 }
 
 /** Recent-output preview held in memory for background_status; the full output lives in the file. */
@@ -91,7 +105,11 @@ export function prependAgentBinToPath(
 function readAvailable(pipe: Readable | null): Buffer | null {
   if (!pipe) return null;
   const chunks: Buffer[] = [];
-  for (let chunk = pipe.read() as Buffer | string | null; chunk !== null; chunk = pipe.read() as Buffer | string | null) {
+  for (
+    let chunk = pipe.read() as Buffer | string | null;
+    chunk !== null;
+    chunk = pipe.read() as Buffer | string | null
+  ) {
     chunks.push(typeof chunk === "string" ? Buffer.from(chunk) : chunk);
   }
   return chunks.length === 0 ? null : chunks.length === 1 ? chunks[0]! : Buffer.concat(chunks);
@@ -133,7 +151,9 @@ export function createBackgroundBashOperations(
           reject(err);
           return;
         }
-        const pipes = [child.stdout, child.stderr].filter((pipe): pipe is Readable => pipe !== null);
+        const pipes = [child.stdout, child.stderr].filter(
+          (pipe): pipe is Readable => pipe !== null,
+        );
         for (const pipe of pipes) pipe.pause();
 
         const pid = child.pid;
@@ -151,7 +171,9 @@ export function createBackgroundBashOperations(
           };
           try {
             void Promise.resolve(killProcessTree(pid)).then(
-              (ok) => { if (!ok) retry(); },
+              (ok) => {
+                if (!ok) retry();
+              },
               () => retry(),
             );
           } catch {
@@ -175,7 +197,13 @@ export function createBackgroundBashOperations(
         let pipeGraceHandle: ReturnType<typeof setTimeout> | undefined;
 
         const armPipeGrace = () => {
-          if (!exited || settled || writing || pipes.every((pipe) => pipe.readableEnded || pipe.destroyed)) return;
+          if (
+            !exited ||
+            settled ||
+            writing ||
+            pipes.every((pipe) => pipe.readableEnded || pipe.destroyed)
+          )
+            return;
           clearTimeout(pipeGraceHandle);
           pipeGraceHandle = setTimeout(() => {
             for (const pipe of pipes) pipe.destroy();
@@ -199,7 +227,11 @@ export function createBackgroundBashOperations(
 
         const maybeFinish = () => {
           if (settled || writing || !exited) return;
-          if (!sinkError && !aborted && !pipes.every((pipe) => pipe.readableEnded || pipe.destroyed)) {
+          if (
+            !sinkError &&
+            !aborted &&
+            !pipes.every((pipe) => pipe.readableEnded || pipe.destroyed)
+          ) {
             armPipeGrace();
             return;
           }
@@ -208,7 +240,9 @@ export function createBackgroundBashOperations(
           if (sinkError) reject(sinkError);
           else if (aborted) reject(new Error("aborted"));
           else {
-            const sigNum = exitSignal ? osConstants.signals[exitSignal as keyof typeof osConstants.signals] : undefined;
+            const sigNum = exitSignal
+              ? osConstants.signals[exitSignal as keyof typeof osConstants.signals]
+              : undefined;
             resolve({ exitCode: code ?? (exitSignal ? 128 + (sigNum ?? 1) : null) });
           }
         };
@@ -294,7 +328,9 @@ export function createBackgroundBashOperations(
         child.on("error", onChildError);
         child.on("exit", onExit);
         // Avoid reentrant Windows pipe reads on libuv < 1.52: https://github.com/libuv/libuv/pull/4784
-        const onReadable = () => { setImmediate(pump); };
+        const onReadable = () => {
+          setImmediate(pump);
+        };
         for (const pipe of pipes) {
           pipe.on("readable", onReadable);
           pipe.on("end", maybeFinish);
@@ -324,6 +360,8 @@ export interface BackgroundTask {
   command: string;
   cwd: string;
   parentSessionId: string;
+  /** Exact Pi parent transcript owner when the host exposes a session file. */
+  parentSessionFile?: string;
   status: BackgroundStatus;
   exitCode: number | null;
   createdAt: Date;
@@ -349,6 +387,7 @@ export interface InternalBackgroundTask extends BackgroundTask {
 }
 
 export interface StartBackgroundOptions {
+  parentSessionFile?: string;
   /** Shell operations to run the command with; defaults to bash with no custom shellPath. */
   operations?: BackgroundOperations;
   /** Shell path resolved from the live settings when `operations` is not supplied. */
@@ -382,7 +421,9 @@ async function waitForTask(done: Promise<void>): Promise<boolean> {
   try {
     return await Promise.race([
       done.then(() => true),
-      new Promise<boolean>((resolve) => { timer = setTimeout(() => resolve(false), TASK_SETTLE_WAIT_MS); }),
+      new Promise<boolean>((resolve) => {
+        timer = setTimeout(() => resolve(false), TASK_SETTLE_WAIT_MS);
+      }),
     ]);
   } finally {
     clearTimeout(timer);
@@ -396,7 +437,11 @@ async function removeOutput(path: string): Promise<void> {
 }
 
 /** What a reaped task's log holds, read once and bounded by the same cap the writer applies. */
-export function describeOutput(outputPath: string): { lineCount: number; tail: string; missing: boolean } {
+export function describeOutput(outputPath: string): {
+  lineCount: number;
+  tail: string;
+  missing: boolean;
+} {
   return describeOutputLog(outputPath, NOTIFICATION_TAIL_LINES);
 }
 
@@ -408,7 +453,7 @@ function wrapCommand(command: string, pidPath: string): string {
   const windows = process.platform === "win32";
   return [
     windows ? "__pi_bg_pid=$(cat /proc/$$/winpid 2>/dev/null || echo $$)" : "__pi_bg_pid=$$",
-    'printf \'%s\\n\' "$__pi_bg_pid" > ' + shellQuote(pidPath),
+    "printf '%s\\n' \"$__pi_bg_pid\" > " + shellQuote(pidPath),
     windows ? "(\n" + command + '\n)\n__pi_bg_exit=$?\nexit "$__pi_bg_exit"' : command,
   ].join("\n");
 }
@@ -449,11 +494,21 @@ export class BackgroundManager {
    * Starts a command in the background and returns immediately with its task info.
    * Output streams to a file on disk until the command exits or the owning Pi session ends.
    */
-  start(command: string, cwd: string, parentSessionId: string, options?: StartBackgroundOptions): BackgroundTask {
+  start(
+    command: string,
+    cwd: string,
+    parentSessionId: string,
+    options?: StartBackgroundOptions,
+  ): BackgroundTask {
     return this.toPublic(this.spawn(command, cwd, parentSessionId, options));
   }
 
-  private spawn(command: string, cwd: string, parentSessionId: string, options?: StartBackgroundOptions): InternalBackgroundTask {
+  private spawn(
+    command: string,
+    cwd: string,
+    parentSessionId: string,
+    options?: StartBackgroundOptions,
+  ): InternalBackgroundTask {
     const outputDir = ensureOutputDir(this.supervisor.backgroundDir());
     const id = `bg_${randomBytes(8).toString("hex")}`;
     const outputPath = join(outputDir, `${id}.log`);
@@ -469,6 +524,9 @@ export class BackgroundManager {
       command,
       cwd,
       parentSessionId,
+      ...(options?.parentSessionFile !== undefined
+        ? { parentSessionFile: options.parentSessionFile }
+        : {}),
       status: "running",
       exitCode: null,
       createdAt: new Date(),
@@ -503,7 +561,11 @@ export class BackgroundManager {
     const ops =
       options?.operations ??
       this.defaultOperations ??
-      createBackgroundBashOperations((pid) => this.supervisor.killTree(pid), options?.shellPath, recordSpawnedPid);
+      createBackgroundBashOperations(
+        (pid) => this.supervisor.killTree(pid),
+        options?.shellPath,
+        recordSpawnedPid,
+      );
     const outputClosed = finished(fileStream, { cleanup: true }).catch(() => {});
     // The journal lets the next extension load kill a task whose owner Pi was
     // SIGKILLed or crashed (session_shutdown cannot run on those paths).
@@ -515,9 +577,13 @@ export class BackgroundManager {
         outputPath,
         pidPath,
         parentSessionId,
+        parentSessionFile: options?.parentSessionFile,
         cwd,
       });
-      const wrapped = wrapCommand(options?.commandPrefix ? options.commandPrefix + "\n" + command : command, pidPath);
+      const wrapped = wrapCommand(
+        options?.commandPrefix ? options.commandPrefix + "\n" + command : command,
+        pidPath,
+      );
       return ops.exec(wrapped, cwd, {
         signal: controller.signal,
         env: options?.env,
@@ -531,7 +597,12 @@ export class BackgroundManager {
           fileBytes += kept.length;
           if (chunk.length > remaining) {
             fileCapped = true;
-            ready = fileStream.write("\n[output truncated at " + OUTPUT_FILE_CAP_BYTES + " bytes; further bytes dropped, producer kept running]\n") && ready;
+            ready =
+              fileStream.write(
+                "\n[output truncated at " +
+                  OUTPUT_FILE_CAP_BYTES +
+                  " bytes; further bytes dropped, producer kept running]\n",
+              ) && ready;
           }
           if (!ready) return once(fileStream, "drain").then(() => {});
         },
@@ -581,14 +652,17 @@ export class BackgroundManager {
     return task;
   }
 
-  get(id: string, parentSessionId: string): BackgroundTask | null {
+  get(id: string, parentSessionId: string, parentSessionFile?: string): BackgroundTask | null {
     const task = this.tasks.get(id);
-    if (!task || task.retired || task.parentSessionId !== parentSessionId) return null;
+    if (!task || task.retired || !ownsBackgroundTask(task, parentSessionId, parentSessionFile))
+      return null;
     return this.toPublic(task);
   }
 
-  list(parentSessionId: string): BackgroundTask[] {
-    return this.listAll().filter((task) => task.parentSessionId === parentSessionId);
+  list(parentSessionId: string, parentSessionFile?: string): BackgroundTask[] {
+    return this.listAll().filter((task) =>
+      ownsBackgroundTask(task, parentSessionId, parentSessionFile),
+    );
   }
 
   /** All tasks across sessions — used by the orphan sweep to protect live output files. */
@@ -599,9 +673,9 @@ export class BackgroundManager {
       .map((task) => this.toPublic(task));
   }
 
-  kill(id: string, parentSessionId: string): boolean {
+  kill(id: string, parentSessionId: string, parentSessionFile?: string): boolean {
     const task = this.tasks.get(id);
-    if (!task || task.parentSessionId !== parentSessionId) return false;
+    if (!task || !ownsBackgroundTask(task, parentSessionId, parentSessionFile)) return false;
     if (task.status !== "running") return false;
     // A stopped task still reports its outcome; only session cleanup is silent
     // (the session is ending, so there is no recipient).
@@ -609,9 +683,10 @@ export class BackgroundManager {
     return true;
   }
 
-  async stopAndWait(id: string, sessionId: string): Promise<void> {
+  async stopAndWait(id: string, sessionId: string, sessionFile?: string): Promise<void> {
     const task = this.tasks.get(id);
-    if (!task || !this.kill(id, sessionId)) throw new Error("Background command is no longer running in this session.");
+    if (!task || !this.kill(id, sessionId, sessionFile))
+      throw new Error("Background command is no longer running in this session.");
     if (!(await waitForTask(task.done)) || task.status !== "killed") {
       throw new Error("Background command termination could not be confirmed.");
     }
@@ -632,6 +707,7 @@ export class BackgroundManager {
               command: orphan.command,
               cwd: orphan.cwd,
               parentSessionId: orphan.parentSessionId,
+              parentSessionFile: orphan.parentSessionFile,
               status: "killed",
               exitCode: null,
               createdAt: new Date(orphan.startedAt || Date.now()),
@@ -653,9 +729,12 @@ export class BackgroundManager {
     this.pruneSettledHistory();
   }
 
-  pendingNotifications(parentSessionId: string): BackgroundTask[] {
+  pendingNotifications(parentSessionId: string, parentSessionFile?: string): BackgroundTask[] {
     return Array.from(this.tasks.values())
-      .filter((task) => task.parentSessionId === parentSessionId && task.notificationPending)
+      .filter(
+        (task) =>
+          ownsBackgroundTask(task, parentSessionId, parentSessionFile) && task.notificationPending,
+      )
       .map((task) => this.toPublic(task));
   }
 
@@ -667,16 +746,27 @@ export class BackgroundManager {
 
   private pruneSettledHistory(): void {
     const removable = Array.from(this.tasks.values())
-      .filter((task) => !task.retired && task.status !== "running" && task.notified && !task.notificationPending)
-      .sort((a, b) => (a.settledAt ?? a.createdAt.getTime()) - (b.settledAt ?? b.createdAt.getTime()));
+      .filter(
+        (task) =>
+          !task.retired && task.status !== "running" && task.notified && !task.notificationPending,
+      )
+      .sort(
+        (a, b) => (a.settledAt ?? a.createdAt.getTime()) - (b.settledAt ?? b.createdAt.getTime()),
+      );
     for (const task of removable.slice(0, -SETTLED_HISTORY_LIMIT)) {
       task.retired = true;
       task.tail = "";
     }
   }
 
-  async clearSession(parentSessionId: string, preservePending = false): Promise<void> {
-    const tasks = Array.from(this.tasks.values()).filter((task) => task.parentSessionId === parentSessionId);
+  async clearSession(
+    parentSessionId: string,
+    preservePending = false,
+    parentSessionFile?: string,
+  ): Promise<void> {
+    const tasks = Array.from(this.tasks.values()).filter((task) =>
+      ownsBackgroundTask(task, parentSessionId, parentSessionFile),
+    );
 
     for (const task of tasks) {
       task.notifyOnExit = false;
@@ -765,13 +855,13 @@ export interface BackgroundTerminalRuntime {
 
 const globalWorkRegistry: BackgroundWorkRegistry = {
   register: (id, running) => registerGlobalBackgroundWork(id, running),
-  running: (sessionId) => runningBackgroundWork(sessionId),
+  running: (sessionId, sessionFile) => runningBackgroundWork(sessionId, sessionFile),
 };
 
 function bindWorkProvider(registry: BackgroundWorkRegistry, manager: BackgroundManager): void {
-  registry.register("background-terminal", (sessionId) =>
+  registry.register("background-terminal", (sessionId, sessionFile) =>
     manager
-      .list(sessionId)
+      .list(sessionId, sessionFile)
       .filter((task) => task.status === "running")
       .map((task) => ({ kind: "shell", id: task.id, label: task.command })),
   );
@@ -801,14 +891,24 @@ export function createBackgroundTerminalRuntime(
 }
 
 function legacyTasks(): Map<string, InternalBackgroundTask> | undefined {
-  const legacy = (globalThis as unknown as Record<symbol, { tasks?: unknown } | undefined>)[LEGACY_MANAGER_KEY];
-  return legacy?.tasks instanceof Map ? (legacy.tasks as Map<string, InternalBackgroundTask>) : undefined;
+  const legacy = (globalThis as unknown as Record<symbol, { tasks?: unknown } | undefined>)[
+    LEGACY_MANAGER_KEY
+  ];
+  return legacy?.tasks instanceof Map
+    ? (legacy.tasks as Map<string, InternalBackgroundTask>)
+    : undefined;
 }
 
 /** Creates the production runtime backed by the reload-safe global task map, callbacks slot, and work registry. */
 export function createDefaultBackgroundTerminalRuntime(): BackgroundTerminalRuntime {
-  const globalStore = globalThis as unknown as Record<symbol, Map<string, InternalBackgroundTask> | undefined>;
-  const callbackStore = globalThis as unknown as Record<symbol, BackgroundManagerCallbacks | undefined>;
+  const globalStore = globalThis as unknown as Record<
+    symbol,
+    Map<string, InternalBackgroundTask> | undefined
+  >;
+  const callbackStore = globalThis as unknown as Record<
+    symbol,
+    BackgroundManagerCallbacks | undefined
+  >;
   const tasks = (globalStore[MANAGER_TASKS_KEY] ??= legacyTasks() ?? new Map());
   const callbacks = (callbackStore[CALLBACKS_KEY] ??= {});
   return createBackgroundTerminalRuntime({

@@ -101,7 +101,7 @@ describe("subagent completion delivery", () => {
     const expanded = renderNotify(renderer, message, true);
     expect(expanded).toContain("SECOND_LINE");
   });
-  it("reports a dead owner's run once to its parent without a task lookup", async () => {
+  it("does not report a dead owner's run automatically after restart", async () => {
     const orphanDir = subagentOrphanDir();
     mkdirSync(orphanDir, { recursive: true });
     const dir = mkdtempSync(join(orphanDir, "run-99999999-"));
@@ -123,11 +123,7 @@ describe("subagent completion delivery", () => {
     expect(runtime.sent).toHaveLength(0);
     await runtime.handlers.get("session_start")?.({}, ctxFor(parentSessionId));
     await runtime.handlers.get("agent_settled")?.();
-    expect(runtime.sent).toHaveLength(1);
-    expect(runtime.options).toEqual([{ deliverAs: "steer", triggerTurn: true }]);
-    expect(runtime.sent[0]?.content).toContain("Background task failed: **sub_interrupted**");
-    expect(runtime.sent[0]?.content).toContain("interrupted");
-    expect(runtime.sent[0]?.details).toMatchObject({ id: taskId, partial: true, limitReason: "interrupted" });
+    expect(runtime.sent).toHaveLength(0);
     const next = harness();
     await next.handlers.get("session_start")?.({}, ctxFor(parentSessionId));
     await next.handlers.get("agent_settled")?.();
@@ -135,11 +131,9 @@ describe("subagent completion delivery", () => {
     await subagentManager.clearSession(parentSessionId);
   });
 
-  it("retries interrupted notices after storage and send failures without replaying success", async () => {
+  it("does not enqueue interrupted notices until explicit steering", async () => {
     const parentSessionId = "interrupted-retry";
     const profile = mkdtempSync(join(tmpdir(), "retry-"));
-    const store = join(profile, "completion-notices");
-    writeFileSync(store, "not a directory");
     const orphanDir = subagentOrphanDir();
     mkdirSync(orphanDir, { recursive: true });
     const dir = mkdtempSync(join(orphanDir, `run-${process.pid}-`));
@@ -147,29 +141,16 @@ describe("subagent completion delivery", () => {
     writeFileSync(join(dir, "continuation.json"), JSON.stringify({
       taskId: "sub_retry", parentSessionId, sessionId: "sub_retry_child", agentDir: profile,
     }));
-    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
     process.env.PI_CODING_AGENT_DIR = profile;
     try {
-      const first = harness();
-      await first.handlers.get("session_start")?.({}, ctxFor(parentSessionId));
-      await first.handlers.get("agent_settled")?.();
-      expect(warn).toHaveBeenCalledWith(expect.stringContaining("Could not persist interrupted task sub_retry"));
-      expect(first.sent).toHaveLength(0);
-      rmSync(store);
-      first.failNextSend();
-      await first.handlers.get("session_switch")?.({}, ctxFor(parentSessionId));
-      await first.handlers.get("agent_settled")?.();
-      expect(first.options).toHaveLength(1);
-      expect(first.sent).toHaveLength(0);
-      const next = harness();
-      for (let i = 0; i < 2; i++) {
-        await next.handlers.get("session_start")?.({}, ctxFor(parentSessionId));
-        await next.handlers.get("agent_settled")?.();
-      }
-      expect(next.sent).toHaveLength(1);
-      expect(next.sent[0]?.details).toMatchObject({ id: "sub_retry" });
+      const runtime = harness();
+      await runtime.handlers.get("session_start")?.({}, ctxFor(parentSessionId));
+      await runtime.handlers.get("agent_settled")?.();
+      expect(runtime.sent).toHaveLength(0);
+      await runtime.handlers.get("session_switch")?.({}, ctxFor(parentSessionId));
+      await runtime.handlers.get("agent_settled")?.();
+      expect(runtime.sent).toHaveLength(0);
     } finally {
-      warn.mockRestore();
       process.env.PI_CODING_AGENT_DIR = agentDir;
     }
   });
@@ -235,12 +216,40 @@ describe("subagent completion delivery", () => {
     await subagentManager.clearSession(sessionId);
   });
 
+  it("keeps running tasks and queued notices private across a same-ID file switch", async () => {
+    const sid = "subagent-shared-id";
+    const ctx = (file: string) => ({ ...ctxFor(sid), sessionManager: { getSessionId: () => sid, getSessionFile: () => file } });
+    const runtime = harness();
+    await runtime.handlers.get("session_start")?.({}, ctx("owner.jsonl"));
+    await runtime.handlers.get("agent_start")?.();
+    const record = { ...task("sub_private", sid), parentSessionFile: "owner.jsonl" };
+    const running = { ...task("sub_running_private", sid), parentSessionFile: "owner.jsonl" };
+    subagentManager.register(record);
+    subagentManager.register(running);
+    subagentManager.complete(record.id, "private result", false);
+    await runtime.handlers.get("session_switch")?.({}, ctx("copy.jsonl"));
+    await runtime.handlers.get("agent_settled")?.();
+    await runtime.handlers.get("session_shutdown")?.({ reason: "switch" }, ctx("copy.jsonl"));
+    expect(runtime.sent).toEqual([]);
+    expect(running.status).toBe("running");
+    await runtime.handlers.get("session_start")?.({}, ctx("owner.jsonl"));
+    await runtime.handlers.get("agent_settled")?.();
+    expect(runtime.sent).toHaveLength(1);
+    expect(runtime.sent[0]?.content).toContain("private result");
+    await subagentManager.clearSession(sid);
+  });
+
   it("restores only the original parent notice after memory is lost", async () => {
     const sessionId = "subagent-durable-restart";
+    const ctx = (sessionFile: string) => ({
+      ...ctxFor(sessionId),
+      sessionManager: { getSessionId: () => sessionId, getSessionFile: () => sessionFile },
+    });
     const runtime = harness();
-    await runtime.handlers.get("session_start")?.({}, ctxFor(sessionId));
+    await runtime.handlers.get("session_start")?.({}, ctx("owner.jsonl"));
     await runtime.handlers.get("agent_start")?.();
     const record = task("sub_durable_restart", sessionId);
+    record.parentSessionFile = "owner.jsonl";
     record.agent = "explore";
     record.description = "Check durable metadata";
     record.revivedFrom = "sub_previous";
@@ -251,10 +260,10 @@ describe("subagent completion delivery", () => {
     delete state[Symbol.for("@bytetrue/pi-subagent.pending-exits")];
 
     const restored = harness();
-    await restored.handlers.get("session_start")?.({}, ctxFor("different-parent"));
+    await restored.handlers.get("session_start")?.({}, ctx("copy.jsonl"));
     await new Promise((resolve) => setTimeout(resolve, 100));
     expect(restored.sent).toEqual([]);
-    await restored.handlers.get("session_start")?.({}, ctxFor(sessionId));
+    await restored.handlers.get("session_start")?.({}, ctx("owner.jsonl"));
     await vi.waitFor(() => expect(restored.sent).toHaveLength(1));
     expect(restored.sent[0]?.content).toContain("persisted child result");
     expect(restored.sent[0]?.details).toMatchObject({

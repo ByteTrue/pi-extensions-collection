@@ -5,12 +5,11 @@ export interface BackgroundWorkItem {
 }
 
 export interface BackgroundWorkProvider {
-  running(sessionId: string): BackgroundWorkItem[];
+  running(sessionId: string, sessionFile?: string): BackgroundWorkItem[];
 }
 
-export interface BackgroundWorkRegistry {
-  register(id: string, running: (sessionId: string) => BackgroundWorkItem[]): () => void;
-  running(sessionId: string): BackgroundWorkItem[];
+export interface BackgroundWorkRegistry extends BackgroundWorkProvider {
+  register(id: string, running: BackgroundWorkProvider["running"]): () => void;
 }
 
 /** Creates an isolated registry for tests or a caller-provided global Map in production. */
@@ -25,11 +24,11 @@ export function createBackgroundWorkRegistry(
         if (providers.get(id) === provider) providers.delete(id);
       };
     },
-    running(sessionId) {
+    running(sessionId, sessionFile) {
       const items: BackgroundWorkItem[] = [];
       for (const provider of providers.values()) {
         try {
-          items.push(...provider.running(sessionId));
+          items.push(...provider.running(sessionId, sessionFile));
         } catch {
           // One failing provider must not block reporting other active work.
         }
@@ -46,11 +45,11 @@ const defaultRegistry = createBackgroundWorkRegistry((workGlobal[WORK_REGISTRY_K
 
 export function registerBackgroundWork(
   id: string,
-  running: (sessionId: string) => BackgroundWorkItem[],
+  running: BackgroundWorkProvider["running"],
 ): () => void {
   return defaultRegistry.register(id, running);
 }
 
-export function runningBackgroundWork(sessionId: string): BackgroundWorkItem[] {
-  return defaultRegistry.running(sessionId);
+export function runningBackgroundWork(sessionId: string, sessionFile?: string): BackgroundWorkItem[] {
+  return defaultRegistry.running(sessionId, sessionFile);
 }

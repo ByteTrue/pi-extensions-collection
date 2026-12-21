@@ -1,5 +1,9 @@
 import { join } from "node:path";
-import { type ExtensionAPI, type ExtensionCommandContext, type MessageRenderer } from "@earendil-works/pi-coding-agent";
+import {
+  type ExtensionAPI,
+  type ExtensionCommandContext,
+  type MessageRenderer,
+} from "@earendil-works/pi-coding-agent";
 import { Box, Text } from "@earendil-works/pi-tui";
 import { registerBackgroundWork } from "../shared/background-work.js";
 import {
@@ -17,11 +21,13 @@ import {
 import { isObj, oneLine } from "./rpc-runner.js";
 import {
   defaultTaskCoordinator,
+  ownsTask,
   subagentManager,
   type BackgroundSubagentTask,
   type JsonObject,
   type PiExtensionContext,
   type PiToolResult,
+  type SubagentTaskRecord,
   type SubagentInput,
 } from "./task-coordinator.js";
 
@@ -59,6 +65,17 @@ export async function runSubagentCommand(
 ): Promise<void> {
   const explicitSessionId = ctx.sessionManager?.getSessionId?.() ?? options?.fallbackSessionId;
   const sessionId = explicitSessionId ?? "default";
+  const parentSessionFile = ctx.sessionManager?.getSessionFile?.();
+  const inOriginalSession = () =>
+    ctx.sessionManager?.getSessionFile?.() === parentSessionFile &&
+    (parentSessionFile !== undefined ||
+      (ctx.sessionManager?.getSessionId?.() ?? options?.fallbackSessionId) === explicitSessionId);
+  const ownedTask = (id: string) => {
+    const task = subagentManager.get(id);
+    if (task && inOriginalSession() && ownsTask(task, sessionId, parentSessionFile)) return task;
+    ctx.ui?.notify?.(`No subagent task found with id "${id}".`, "warning");
+    return undefined;
+  };
   const trimmed = args.trim();
   if (trimmed) {
     const steerMatch = /^steer\s+(\S+)(?:\s+([\s\S]+))?$/i.exec(trimmed);
@@ -69,10 +86,12 @@ export async function runSubagentCommand(
         const result = await coordinator.steerOrContinue(targetId, message, {
           cwd: ctx.cwd ?? process.cwd(),
           parentSessionId: sessionId,
+          parentSessionFile,
           hasExplicitSessionId: Boolean(explicitSessionId),
           projectTrusted: ctx.isProjectTrusted?.() ?? false,
           inheritedModel: options?.inheritedModel ?? resolveEnvOrContextModel(ctx),
-          inheritedThinking: options?.inheritedThinking ?? process.env.PI_REASONING_LEVEL?.trim() ?? undefined,
+          inheritedThinking:
+            options?.inheritedThinking ?? process.env.PI_REASONING_LEVEL?.trim() ?? undefined,
           codemodeActive: options?.codemodeActive ?? false,
         });
         if (result.kind === "not_found") {
@@ -98,11 +117,8 @@ export async function runSubagentCommand(
     }
     const stopMatch = /^(?:(?:stop|kill)\s+)?(\S+)$/i.exec(trimmed);
     const targetId = stopMatch ? stopMatch[1]! : trimmed;
-    const task = subagentManager.get(targetId);
-    if (!task || task.parentSessionId !== sessionId) {
-      ctx.ui?.notify?.(`No subagent task found with id "${targetId}".`, "warning");
-      return;
-    }
+    const task = ownedTask(targetId);
+    if (!task) return;
     if (task.status !== "running" || !subagentManager.stop(task.id)) {
       ctx.ui?.notify?.(`[${task.id}] is already ${task.status}; nothing to stop.`, "info");
       return;
@@ -113,10 +129,15 @@ export async function runSubagentCommand(
 
   if (!ctx.hasUI) return;
 
-  while (true) {
-    const tasks = subagentManager.list(sessionId);
+  while (inOriginalSession()) {
+    const tasks = subagentManager
+      .list()
+      .filter((task) => ownsTask(task, sessionId, parentSessionFile));
     if (tasks.length === 0) {
-      ctx.ui.notify("No subagent tasks in current session. (Use /subagent-config to configure roles.)", "info");
+      ctx.ui.notify(
+        "No subagent tasks in current session. (Use /subagent-config to configure roles.)",
+        "info",
+      );
       return;
     }
 
@@ -137,7 +158,8 @@ export async function runSubagentCommand(
     if (!picked) continue;
 
     while (true) {
-      const current = subagentManager.get(picked.id) ?? picked;
+      const current = ownedTask(picked.id);
+      if (!current) break;
       const actions = [VIEW_STATUS];
       if (current.status === "running") actions.push(STOP_TASK);
       actions.push(BACK);
@@ -147,24 +169,30 @@ export async function runSubagentCommand(
         actions,
       );
       if (!action || action === BACK) break;
+      const latest = ownedTask(picked.id);
+      if (!latest) break;
 
       if (action === VIEW_STATUS) {
-        const statusText = coordinator.formatTaskStatus(current);
-        const body = current.output.trim()
-          ? `${statusText}\n\n--- Output ---\n${current.output}`
+        const statusText = coordinator.formatTaskStatus(latest);
+        const body = latest.output.trim()
+          ? `${statusText}\n\n--- Output ---\n${latest.output}`
           : statusText;
-        await ctx.ui.editor(`Subagent ${current.id} (${current.agent ?? "subagent"})`, body);
+        await ctx.ui.editor(`Subagent ${latest.id} (${latest.agent ?? "subagent"})`, body);
         continue;
       }
 
       if (action === STOP_TASK) {
         const confirmed = await ctx.ui.confirm(
           "Stop this subagent task?",
-          `${current.id} (${current.agent ?? "subagent"}): ${current.description}`,
+          `${latest.id} (${latest.agent ?? "subagent"}): ${latest.description}`,
         );
         if (!confirmed) continue;
-        if (subagentManager.stop(current.id)) {
-          ctx.ui.notify(`Stopped ${current.id} (${current.agent ?? "subagent"}).`, "info");
+        const confirmedTask = ownedTask(picked.id);
+        if (confirmedTask && subagentManager.stop(confirmedTask.id)) {
+          ctx.ui.notify(
+            `Stopped ${confirmedTask.id} (${confirmedTask.agent ?? "subagent"}).`,
+            "info",
+          );
         }
         break;
       }
@@ -172,10 +200,10 @@ export async function runSubagentCommand(
   }
 }
 
-registerBackgroundWork("subagent", (sessionId) =>
+registerBackgroundWork("subagent", (sessionId, sessionFile) =>
   subagentManager
-    .list(sessionId)
-    .filter((task) => task.status === "running")
+    .list()
+    .filter((task) => task.status === "running" && ownsTask(task, sessionId, sessionFile))
     .map((task) => ({
       kind: "subagent",
       id: task.sessionId ?? task.progress?.run.sessionId ?? task.id,
@@ -209,10 +237,7 @@ export default function subagentExtension(pi: {
     },
     opts?: { deliverAs?: "followUp" | "steer"; triggerTurn?: boolean },
   ) => void;
-  on?: (
-    event: string,
-    handler: (event: unknown, ctx?: PiExtensionContext) => unknown,
-  ) => void;
+  on?: (event: string, handler: (event: unknown, ctx?: PiExtensionContext) => unknown) => void;
   getThinkingLevel?: () => string;
 }): void {
   if (process.env.PI_SUBAGENT_CHILD === "1") return;
@@ -220,14 +245,22 @@ export default function subagentExtension(pi: {
   const renderExit: MessageRenderer = (message, { expanded, outputPad, keyText }, theme) => {
     const content = typeof message.content === "string" ? message.content : "";
     const label = theme.bold(theme.fg("customMessageLabel", `[${message.customType}]`));
-    const rawDetails = message.details as Record<string, unknown> | Record<string, unknown>[] | undefined;
+    const rawDetails = message.details as
+      | Record<string, unknown>
+      | Record<string, unknown>[]
+      | undefined;
     const details = Array.isArray(rawDetails) ? undefined : rawDetails;
     const id = typeof details?.id === "string" ? details.id : undefined;
     const rawStatus = typeof details?.status === "string" ? details.status : undefined;
     const state = rawStatus === "succeeded" ? "completed" : rawStatus;
     const description = typeof details?.description === "string" ? details.description : undefined;
-    const fallback = content.split("\n").find((line) => line.trim() && !line.trimStart().startsWith("<")) ?? "(no output)";
-    const summary = oneLine(id ? `${id}${state ? ` ${state}` : ""}${description ? ` — ${description}` : ""}` : fallback, 120);
+    const fallback =
+      content.split("\n").find((line) => line.trim() && !line.trimStart().startsWith("<")) ??
+      "(no output)";
+    const summary = oneLine(
+      id ? `${id}${state ? ` ${state}` : ""}${description ? ` — ${description}` : ""}` : fallback,
+      120,
+    );
     const text = expanded
       ? `${label}\n${content}`
       : `${label} ${summary} ${theme.fg("dim", `(${keyText("app.tools.expand")} to expand)`)}`;
@@ -240,10 +273,14 @@ export default function subagentExtension(pi: {
   let activeUi: PiExtensionContext["ui"] | undefined;
   let statusTicker: ReturnType<typeof setInterval> | undefined;
 
+  let activeParentSessionFile: string | undefined;
   const updateStatus = () => {
     const sid = completions.sessionId();
     if (!sid) return;
-    const text = coordinator.formatStatus(subagentManager.list(sid));
+    const tasks = subagentManager
+      .list()
+      .filter((task) => ownsTask(task, sid, activeParentSessionFile));
+    const text = coordinator.formatStatus(tasks);
     activeUi?.setStatus?.("subagent", text);
     if (text && !statusTicker) {
       statusTicker = setInterval(() => updateStatus(), 1000);
@@ -256,8 +293,11 @@ export default function subagentExtension(pi: {
 
   const syncContext = (ctx?: PiExtensionContext) => {
     if (ctx?.ui) activeUi = ctx.ui;
-    const sid = ctx?.sessionManager?.getSessionId?.();
-    if (sid) completions.setSessionId(sid);
+    if (ctx?.sessionManager) {
+      const sid = ctx.sessionManager.getSessionId?.();
+      if (sid) completions.setSessionId(sid);
+      activeParentSessionFile = ctx.sessionManager.getSessionFile?.();
+    }
   };
 
   let activeParentModel: string | undefined;
@@ -303,83 +343,114 @@ export default function subagentExtension(pi: {
       const sessionFile = typeof details.sessionFile === "string" ? details.sessionFile : undefined;
       const sessionId = typeof details.sessionId === "string" ? details.sessionId : undefined;
       const cwd = typeof details.cwd === "string" ? details.cwd : undefined;
-      const location = sessionFile ?? (sessionId && cwd ? `${sessionId} (cwd: ${cwd})` : sessionId ?? cwd ?? "unavailable");
+      const location =
+        sessionFile ??
+        (sessionId && cwd ? `${sessionId} (cwd: ${cwd})` : (sessionId ?? cwd ?? "unavailable"));
       const pointer = coordinator.asyncRunPointer(task);
-      return pointer + oneLine(`- ${task.id} — ${state}; session log: ${location}`, Math.max(0, maxLineChars - pointer.length));
+      return (
+        pointer +
+        oneLine(
+          `- ${task.id} — ${state}; session log: ${location}`,
+          Math.max(0, maxLineChars - pointer.length),
+        )
+      );
     },
     wrapContent: (content, tasks) => {
       const first = tasks[0];
-      return (first?.asyncRun ? coordinator.asyncRunNoticeHeader(first, tasks.length) + "\n" : "") + content;
+      return (
+        (first?.asyncRun ? coordinator.asyncRunNoticeHeader(first, tasks.length) + "\n" : "") +
+        content
+      );
     },
     details: (task) => coordinator.toMessageDetails(task),
     summaryDetails: (task) => coordinator.toSummaryDetails(task),
   };
 
-  const reportInterruptions = (sessionId: string) => {
-    for (const task of coordinator.listInterruptedTasks(sessionId)) {
-      completions.persistTask(sessionId, task, {
-        retainReceipt: true,
-        useSummaryDetails: false,
-        onError: (error: unknown) => console.warn(`Could not persist interrupted task ${task.id}: ${error}`),
-      });
-    }
-  };
-
+  const noticeKey = (id: string, file?: string) =>
+    file === undefined ? id : JSON.stringify(["file", file]);
   let recoveredOrphans = false;
-  const completions: ManagedCompletionController<BackgroundSubagentTask> = attachCompletionDelivery<BackgroundSubagentTask>({
-    id: "subagent",
-    storageDir: join(coordinator.resolveAgentDir(), "completion-notices"),
-    pendingKey: { key: Symbol.for("@bytetrue/pi-subagent.pending-exits"), format: "tasks" },
-    format: subagentCompletionFormat,
-    pi,
-    onDelivered: (task) => subagentManager.notificationDelivered?.(task.id),
-    pendingOnSessionStart: (sessionId) => subagentManager.list(sessionId).filter((task) => task.notificationPending),
-    // shortcut: legacy records lack delivery state, so first upgrade may replay an old notice; exactly-once needs a host handoff API.
-    adoptLegacy: () =>
-      subagentManager.list().filter((task) => task.status !== "running" && task.notifyOnExit && task.notificationPending === undefined),
-    onPersistError: (task, error) => console.warn(`Could not persist subagent completion ${task.id}: ${error}`),
-    onFlushError: (error) => console.warn("Could not deliver subagent completions:", error),
-    hooks: {
-      resolveSessionId: (ctx, reason) =>
-        ctx?.sessionManager?.getSessionId?.() ?? completions.sessionId() ?? (reason === "switch" ? null : "default"),
-      onSessionStart: async (_event, ctx) => {
-        trackSessionModel(ctx?.model);
-        syncContext(ctx);
-        updateStatus();
-        await coordinator.recoverOrphans({ scanRunDirs: !recoveredOrphans });
-        if (!recoveredOrphans) {
-          recoveredOrphans = true;
-          const leftovers = await coordinator.sweepWorktrees();
-          if (leftovers.length) {
-            const paths = leftovers.map((item) => item.path).join("\n  ");
-            console.warn(`Found ${leftovers.length} isolated worktree director${leftovers.length === 1 ? "y" : "ies"}. Check for unsaved work before deleting (daily reminder):\n  ${paths}`);
+  const completions: ManagedCompletionController<BackgroundSubagentTask> =
+    attachCompletionDelivery<BackgroundSubagentTask>({
+      id: "subagent",
+      storageDir: join(coordinator.resolveAgentDir(), "completion-notices"),
+      pendingKey: { key: Symbol.for("@bytetrue/pi-subagent.pending-exits"), format: "tasks" },
+      format: subagentCompletionFormat,
+      pi,
+      onDelivered: (task) => subagentManager.notificationDelivered?.(task.id),
+      noticeScope: {
+        current: (id) => noticeKey(id, activeParentSessionFile),
+        task: (task) => noticeKey(task.parentSessionId, task.parentSessionFile),
+      },
+      pendingOnSessionStart: (sessionId) =>
+        subagentManager
+          .list()
+          .filter(
+            (task) =>
+              task.notificationPending && ownsTask(task, sessionId, activeParentSessionFile),
+          ),
+      // shortcut: legacy records lack delivery state, so first upgrade may replay an old notice; exactly-once needs a host handoff API.
+      adoptLegacy: () =>
+        subagentManager
+          .list()
+          .filter(
+            (task) =>
+              task.status !== "running" &&
+              task.notifyOnExit &&
+              task.notificationPending === undefined,
+          ),
+      onPersistError: (task, error) =>
+        console.warn(`Could not persist subagent completion ${task.id}: ${error}`),
+      onFlushError: (error) => console.warn("Could not deliver subagent completions:", error),
+      hooks: {
+        resolveSessionId: (ctx, reason) => {
+          if (ctx?.sessionManager) activeParentSessionFile = ctx.sessionManager.getSessionFile?.();
+          return (
+            ctx?.sessionManager?.getSessionId?.() ??
+            completions.sessionId() ??
+            (reason === "switch" ? null : "default")
+          );
+        },
+        onSessionStart: async (_event, ctx) => {
+          trackSessionModel(ctx?.model);
+          syncContext(ctx);
+          updateStatus();
+          await coordinator.recoverOrphans({ scanRunDirs: !recoveredOrphans });
+          if (!recoveredOrphans) {
+            recoveredOrphans = true;
+            const leftovers = await coordinator.sweepWorktrees();
+            if (leftovers.length) {
+              const paths = leftovers.map((item) => item.path).join("\n  ");
+              console.warn(
+                `Found ${leftovers.length} isolated worktree director${leftovers.length === 1 ? "y" : "ies"}. Check for unsaved work before deleting (daily reminder):\n  ${paths}`,
+              );
+            }
           }
-        }
-        const sessionId = completions.sessionId();
-        if (sessionId) reportInterruptions(sessionId);
-      },
-      onSessionSwitch: (_event, ctx) => {
-        syncContext(ctx);
-        updateStatus();
-        const sessionId = completions.sessionId();
-        if (sessionId) reportInterruptions(sessionId);
-      },
-      onSessionShutdown: async (_event, ctx, info) => {
-        await coordinator.pruneWorktrees();
-        if (statusTicker) {
-          clearInterval(statusTicker);
-          statusTicker = undefined;
-        }
-        if (info?.isReload) {
+        },
+        onSessionSwitch: (_event, ctx) => {
+          syncContext(ctx);
+          updateStatus();
+        },
+        onSessionShutdown: async (_event, ctx, info) => {
+          const closingFile = activeParentSessionFile;
+          await coordinator.pruneWorktrees();
+          if (statusTicker) {
+            clearInterval(statusTicker);
+            statusTicker = undefined;
+          }
+          if (info?.isReload) {
+            activeUi = undefined;
+            return;
+          }
+          (ctx?.ui ?? activeUi)?.setStatus?.("subagent", undefined);
           activeUi = undefined;
-          return;
-        }
-        (ctx?.ui ?? activeUi)?.setStatus?.("subagent", undefined);
-        activeUi = undefined;
-        await subagentManager.clearSession(info?.sessionId ?? "default", () => info?.flush(false));
+          await subagentManager.clearSession(
+            info?.sessionId ?? "default",
+            () => info?.flush(false),
+            closingFile,
+          );
+        },
       },
-    },
-  });
+    });
 
   subagentManager.init(
     (task) => {
@@ -397,6 +468,7 @@ export default function subagentExtension(pi: {
     return {
       cwd: ctx?.cwd ?? process.cwd(),
       parentSessionId: explicitSessionId ?? "default",
+      parentSessionFile: activeParentSessionFile,
       hasExplicitSessionId: Boolean(explicitSessionId),
       projectTrusted: ctx?.isProjectTrusted?.() ?? false,
       inheritedThinking: resolveInheritedThinking(),
@@ -406,7 +478,8 @@ export default function subagentExtension(pi: {
   };
 
   pi.registerCommand?.("subagent", {
-    description: "Browse subagent tasks, steer one with /subagent steer <id> <message>, or stop one with /subagent stop <id>",
+    description:
+      "Browse subagent tasks, steer one with /subagent steer <id> <message>, or stop one with /subagent stop <id>",
     handler: async (args: string, ctx: ExtensionCommandContext) => {
       syncContext(ctx as unknown as PiExtensionContext);
       await runSubagentCommand(ctx, args, {
@@ -420,7 +493,8 @@ export default function subagentExtension(pi: {
   });
 
   pi.registerCommand?.("subagent-config", {
-    description: "Configure built-in roles (explore, general) or create custom subagent role Markdown files",
+    description:
+      "Configure built-in roles (explore, general) or create custom subagent role Markdown files",
     handler: async (args: string, ctx: ExtensionCommandContext) => {
       syncContext(ctx as unknown as PiExtensionContext);
       await runSubagentConfigCommand(
@@ -462,7 +536,8 @@ export default function subagentExtension(pi: {
         },
         cwd: {
           type: "string",
-          description: "Optional working directory, resolved relative to the parent session workspace.",
+          description:
+            "Optional working directory, resolved relative to the parent session workspace.",
         },
         isolation: {
           type: "string",
@@ -494,12 +569,18 @@ export default function subagentExtension(pi: {
     label: "Steer Subagent",
     description:
       "Send a message to one subagent task by id. To a running task it is a Steer Message: Pi incorporates it at the next safe point without interrupting the current tool or restarting the task (a queued receipt means Pi accepted it, not that the model has consumed it). To a task that already settled — completed, failed, or stopped at a role budget or stall limit — it is a Continuation Message: it starts a new run of the same child session with a fresh budget from the role's current frontmatter and returns a new task id linked by revivedFrom.",
-    promptSnippet: "Steer one running subagent task, or continue a settled one with a Continuation Message.",
+    promptSnippet:
+      "Steer one running subagent task, or continue a settled one with a Continuation Message.",
     parameters: {
       type: "object",
       properties: {
         id: { type: "string", description: "Task id from the subagent call." },
-        message: { type: "string", minLength: 1, description: "Guidance to incorporate at the next safe point; for a settled task, the continuation request (e.g. 'Continue remaining work')." },
+        message: {
+          type: "string",
+          minLength: 1,
+          description:
+            "Guidance to incorporate at the next safe point; for a settled task, the continuation request (e.g. 'Continue remaining work').",
+        },
       },
       required: ["id", "message"],
       additionalProperties: false,
@@ -564,9 +645,11 @@ export default function subagentExtension(pi: {
       _onUpdate?: (r: PiToolResult) => void,
       ctx?: PiExtensionContext,
     ) => {
+      const session = sessionContextFor(ctx);
       const task = coordinator.findSessionTask(
         String(input?.id ?? "").trim(),
-        sessionContextFor(ctx).parentSessionId,
+        session.parentSessionId,
+        session.parentSessionFile,
       );
       if (!task) {
         throw new Error(`No subagent task found with id "${input?.id}".`);
@@ -604,9 +687,11 @@ export default function subagentExtension(pi: {
       _onUpdate?: (r: PiToolResult) => void,
       ctx?: PiExtensionContext,
     ) => {
+      const session = sessionContextFor(ctx);
       const task = coordinator.findSessionTask(
         String(input?.id ?? "").trim(),
-        sessionContextFor(ctx).parentSessionId,
+        session.parentSessionId,
+        session.parentSessionFile,
       );
       if (!task) {
         throw new Error(`No subagent task found with id "${input?.id}".`);
@@ -640,11 +725,16 @@ export default function subagentExtension(pi: {
     syncContext(ctx);
     trackSessionModel(ctx?.model);
     const sections = isObj(event)
-      ? ((event as { systemPromptOptions?: { sections?: Record<string, string> } }).systemPromptOptions?.sections)
+      ? (event as { systemPromptOptions?: { sections?: Record<string, string> } })
+          .systemPromptOptions?.sections
       : undefined;
     if (!sections) return;
-    const activeRoster = buildAgentRosterText(ctx?.cwd ?? process.cwd(), ctx?.isProjectTrusted?.() ?? false);
-    if (activeRoster) sections[ROSTER_SECTION] = `Available subagent roles for this session:\n${activeRoster}`;
+    const activeRoster = buildAgentRosterText(
+      ctx?.cwd ?? process.cwd(),
+      ctx?.isProjectTrusted?.() ?? false,
+    );
+    if (activeRoster)
+      sections[ROSTER_SECTION] = `Available subagent roles for this session:\n${activeRoster}`;
     else delete sections[ROSTER_SECTION];
   });
 

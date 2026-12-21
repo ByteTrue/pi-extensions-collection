@@ -1,4 +1,12 @@
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  utimesSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -29,9 +37,9 @@ describe("prependAgentBinToPath", () => {
   it("handles empty or missing PATH and deduplicates an existing entry", () => {
     expect(prependAgentBinToPath({}, "/agent/bin").PATH).toBe("/agent/bin");
     expect(prependAgentBinToPath({ PATH: "" }, "/agent/bin").PATH).toBe("/agent/bin");
-    expect(prependAgentBinToPath({ PATH: `/usr/bin${delimiter}/agent/bin` }, "/agent/bin").PATH).toBe(
-      `/usr/bin${delimiter}/agent/bin`,
-    );
+    expect(
+      prependAgentBinToPath({ PATH: `/usr/bin${delimiter}/agent/bin` }, "/agent/bin").PATH,
+    ).toBe(`/usr/bin${delimiter}/agent/bin`);
     // Substring match alone does not count as already present.
     expect(prependAgentBinToPath({ PATH: "/agent/bin2" }, "/agent/bin").PATH).toBe(
       `/agent/bin${delimiter}/agent/bin2`,
@@ -71,7 +79,10 @@ describe("createBackgroundTerminalRuntime", () => {
       workRegistry: workB,
       callbacks: { onExit: (task) => exitsB.push(task.id) },
       operations: {
-        exec: () => new Promise((resolve) => { finishB = resolve; }),
+        exec: () =>
+          new Promise((resolve) => {
+            finishB = resolve;
+          }),
       },
     });
 
@@ -94,6 +105,33 @@ describe("createBackgroundTerminalRuntime", () => {
     expect(workB.running("sess")).toEqual([]);
   });
 
+  it("scopes task access and Background Work to the parent session file", async () => {
+    const dir = makeTempDir();
+    const work = createBackgroundWorkRegistry();
+    const runtime = createBackgroundTerminalRuntime({
+      storageDir: dir,
+      workRegistry: work,
+      operations: {
+        exec: (_cmd, _cwd, { signal }) =>
+          new Promise((resolve) => {
+            signal?.addEventListener("abort", () => resolve({ exitCode: null }), { once: true });
+          }),
+      },
+    });
+    const owned = runtime.manager.start("echo private", process.cwd(), "same-id", {
+      parentSessionFile: "owner.jsonl",
+    });
+
+    expect(readFileSync(join(dir, `${owned.id}.journal.json`), "utf8")).toContain('"parentSessionFile":"owner.jsonl"');
+    expect(runtime.manager.get(owned.id, "same-id", "copy.jsonl")).toBeNull();
+    expect(runtime.manager.list("same-id", "copy.jsonl")).toEqual([]);
+    expect(runtime.manager.kill(owned.id, "same-id", "copy.jsonl")).toBe(false);
+    expect(work.running("same-id", "copy.jsonl")).toEqual([]);
+    expect(work.running("same-id", "owner.jsonl")).toMatchObject([{ id: owned.id, kind: "shell" }]);
+
+    await runtime.manager.clearSession("same-id", false, "owner.jsonl");
+  });
+
   it("sweeps and reaps only within its injected storageDir", async () => {
     const dirA = makeTempDir();
     const dirB = makeTempDir();
@@ -113,16 +151,19 @@ describe("createBackgroundTerminalRuntime", () => {
     const orphanJournal = join(dirA, `${id}.journal.json`);
     writeFileSync(orphanLog, "orphan output\n");
     writeFileSync(orphanPid, "");
-    writeFileSync(orphanJournal, JSON.stringify({
-      taskId: id,
-      ownerPid: 999_999,
-      command: "echo orphan",
-      outputPath: orphanLog,
-      pidPath: orphanPid,
-      startedAt: Date.now() - 60_000,
-      parentSessionId: "sess-orphan",
-      cwd: process.cwd(),
-    }));
+    writeFileSync(
+      orphanJournal,
+      JSON.stringify({
+        taskId: id,
+        ownerPid: 999_999,
+        command: "echo orphan",
+        outputPath: orphanLog,
+        pidPath: orphanPid,
+        startedAt: Date.now() - 60_000,
+        parentSessionId: "sess-orphan",
+        cwd: process.cwd(),
+      }),
+    );
 
     const runtimeA = createBackgroundTerminalRuntime({ storageDir: dirA });
     const seen: string[] = [];

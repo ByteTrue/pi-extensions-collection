@@ -63,6 +63,10 @@ export const reapOrphans = (onOrphan?: (task: BackgroundTask) => boolean): Promi
 
 const PENDING_EXITS_KEY = Symbol.for("@bytetrue/pi-background-terminal.pending-exits.v2");
 
+function backgroundNoticeKey(sessionId: string, sessionFile?: string): string {
+  return sessionFile === undefined ? sessionId : JSON.stringify(["file", sessionFile]);
+}
+
 export interface RegisterBackgroundTerminalOptions {
   runtime?: BackgroundTerminalRuntime;
   storageDir?: string;
@@ -95,12 +99,19 @@ function registerBackgroundRunTool(pi: ExtensionAPI, taskManager: BackgroundMana
       "Use background_run for work that should run hands-off — builds, test suites, dev servers, watch mode — anything you can leave running while you do other things",
       "When you need a command's output to decide your next step, use bash — it blocks and returns the output",
       "After background_run returns, the command is already running: continue with other work or end your turn. Its exit arrives as a new message that starts your next turn — that notification is how you wait. If nothing else is ready, end your turn instead of repeatedly checking background_status or reading the log",
+      "To wait on background work, reply with text and no tool call — that ends the turn. Text alongside a background_status call does not end the turn. Ending the turn does not end the task; the exit notice wakes you in a new turn",
       "Background tasks have no lifetime cap; stop one with background_kill when it is no longer needed, and Pi kills every task when the session exits",
       "For a long-running command you do not need to block on, use background_run instead of tying up bash",
     ],
-    parameters: Type.Object({
-      command: Type.String({ minLength: 1, description: "The shell command to run in the background" }),
-    }, { additionalProperties: false }),
+    parameters: Type.Object(
+      {
+        command: Type.String({
+          minLength: 1,
+          description: "The shell command to run in the background",
+        }),
+      },
+      { additionalProperties: false },
+    ),
     async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
       const unknown = Object.keys(params ?? {}).filter((key) => key !== "command");
       if (unknown.includes("timeout")) {
@@ -120,6 +131,7 @@ function registerBackgroundRunTool(pi: ExtensionAPI, taskManager: BackgroundMana
         cached = { key, settings: resolveShellOptions(ctx.cwd, ctx.isProjectTrusted()) };
       }
       const task = taskManager.start(params.command, ctx.cwd, ctx.sessionManager.getSessionId(), {
+        parentSessionFile: ctx.sessionManager.getSessionFile?.(),
         shellPath: cached.settings.shellPath,
         env: sessionEnv(ctx),
         commandPrefix: cached.settings.commandPrefix,
@@ -143,7 +155,10 @@ function registerBackgroundRunTool(pi: ExtensionAPI, taskManager: BackgroundMana
   });
 }
 
-function resolveShellOptions(cwd: string, trusted: boolean): { commandPrefix?: string; shellPath?: string } {
+function resolveShellOptions(
+  cwd: string,
+  trusted: boolean,
+): { commandPrefix?: string; shellPath?: string } {
   // The built-in shell tools run with the user's shellPath / shellCommandPrefix settings;
   // the extension API does not expose the live SettingsManager, so read the same files
   // through SettingsManager itself, honoring the project-trust decision. A broken settings
@@ -188,19 +203,32 @@ function registerBackgroundStatusTool(pi: ExtensionAPI, taskManager: BackgroundM
     name: "background_status",
     label: "Background Task Status",
     description:
-      "Check a background task by id. Returns status, exit code, output-file path, line count, and recent output. Use once for a progress check. Unchanged running previews are abbreviated. End your turn to await the exit notice.",
-    promptSnippet: "Check one background task.",
-    parameters: Type.Object({
-      id: Type.String({ minLength: 1, description: "Task id from background_run." }),
-    }, { additionalProperties: false }),
+      "Check a background task by id. Returns status, exit code, output-file path, line count, and recent output. Use once for a progress check. Unchanged running previews are abbreviated. To wait, reply with text and no tool call; the exit notice arrives automatically and wakes you in a new turn.",
+    promptSnippet: "Check one background task. End your turn to wait; do not poll.",
+    parameters: Type.Object(
+      {
+        id: Type.String({ minLength: 1, description: "Task id from background_run." }),
+      },
+      { additionalProperties: false },
+    ),
     async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
       const parentSessionId = ctx.sessionManager.getSessionId();
-      const task = taskManager.get(params.id, parentSessionId);
+      const task = taskManager.get(
+        params.id,
+        parentSessionId,
+        ctx.sessionManager.getSessionFile?.(),
+      );
       if (!task) throw new Error(`No background task found with id "${params.id}".`);
 
-      const unchanged = task.status === "running" && lastPreview?.id === task.id &&
-        lastPreview.lineCount === task.lineCount && lastPreview.tail === task.tail;
-      lastPreview = task.status === "running" ? { id: task.id, lineCount: task.lineCount, tail: task.tail } : undefined;
+      const unchanged =
+        task.status === "running" &&
+        lastPreview?.id === task.id &&
+        lastPreview.lineCount === task.lineCount &&
+        lastPreview.tail === task.tail;
+      lastPreview =
+        task.status === "running"
+          ? { id: task.id, lineCount: task.lineCount, tail: task.tail }
+          : undefined;
       const text = [
         formatSummary(task),
         `Output file: ${task.outputPath}`,
@@ -213,10 +241,17 @@ function registerBackgroundStatusTool(pi: ExtensionAPI, taskManager: BackgroundM
   });
 }
 
+const RUNNING_WAIT_REMINDER =
+  "Still running. Reply with text and no tool call to end your turn and wait; the exit notice arrives automatically.";
+
 function formatPreview(task: BackgroundTask, unchanged: boolean): string {
-  if (unchanged) return "Preview unchanged. Continue other work or end your turn; the exit notice arrives automatically.";
   if (task.status === "running") {
-    return task.tail ? `Output so far (still running):\n${stripTerminal(task.tail)}` : "(no output yet, still running)";
+    const preview = unchanged
+      ? "Preview unchanged."
+      : task.tail
+        ? `Output so far (still running):\n${stripTerminal(task.tail)}`
+        : "(no output yet, still running)";
+    return `${preview}\n${RUNNING_WAIT_REMINDER}`;
   }
   const preview = task.tail ? `Recent output:\n${stripTerminal(task.tail)}` : "(no output)";
   return preview + "\nUse the read tool on the output file path above to see the full output.";
@@ -236,25 +271,31 @@ function registerBackgroundKillTool(pi: ExtensionAPI, taskManager: BackgroundMan
     description:
       "Stop a running background task by id. Pi terminates the process and waits up to five seconds for it to exit, so the call can block briefly; the result reports whether the stop was confirmed, and an unconfirmed stop is an error that leaves the task tracked. A task that already finished is reported as already done rather than stopped. Use it when a build, dev server or watch process is no longer wanted, and leave a task running when you still need its output, because the exit notice carries that output. The id comes from background_run or background_status.",
     promptSnippet: "Stop one background task.",
-    parameters: Type.Object({
-      id: Type.String({ minLength: 1, description: "Task id from background_run." }),
-    }, { additionalProperties: false }),
+    parameters: Type.Object(
+      {
+        id: Type.String({ minLength: 1, description: "Task id from background_run." }),
+      },
+      { additionalProperties: false },
+    ),
     async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
       const parentSessionId = ctx.sessionManager.getSessionId();
-      const task = taskManager.get(params.id, parentSessionId);
+      const parentSessionFile = ctx.sessionManager.getSessionFile?.();
+      const task = taskManager.get(params.id, parentSessionId, parentSessionFile);
       if (!task) throw new Error(`No background task found with id "${params.id}".`);
       if (task.status !== "running") {
         return {
-          content: [{ type: "text", text: `[${task.id}] is already ${task.status}; nothing to stop.` }],
+          content: [
+            { type: "text", text: `[${task.id}] is already ${task.status}; nothing to stop.` },
+          ],
           details: task,
         };
       }
 
-      await taskManager.stopAndWait(params.id, parentSessionId);
+      await taskManager.stopAndWait(params.id, parentSessionId, parentSessionFile);
 
       return {
         content: [{ type: "text", text: `Stopped ${task.id} (${task.command}).` }],
-        details: taskManager.get(params.id, parentSessionId) ?? task,
+        details: taskManager.get(params.id, parentSessionId, parentSessionFile) ?? task,
       };
     },
   });
@@ -268,19 +309,26 @@ const BACK = "Back";
 const VIEW_OUTPUT = "View output";
 const KILL = "Kill";
 
-async function runBackgroundCommand(taskManager: BackgroundManager, ctx: ExtensionCommandContext, args = ""): Promise<void> {
-  const sessionId = ctx.sessionManager.getSessionId();
+async function runBackgroundCommand(
+  taskManager: BackgroundManager,
+  ctx: ExtensionCommandContext,
+  args = "",
+): Promise<void> {
+  const parentSessionId = ctx.sessionManager.getSessionId();
+  const parentSessionFile = ctx.sessionManager.getSessionFile?.();
   const trimmed = args.trim();
   if (trimmed) {
     const stopMatch = /^(?:(?:stop|kill)\s+)?(\S+)$/.exec(trimmed);
     const taskId = stopMatch ? stopMatch[1]! : trimmed;
-    await taskManager.stopAndWait(taskId, sessionId);
+    await taskManager.stopAndWait(taskId, parentSessionId, parentSessionFile);
     return;
   }
   if (!ctx.hasUI || ctx.mode === "rpc") return;
 
   while (true) {
-    const tasks = taskManager.list(sessionId).filter((task) => task.status === "running");
+    const tasks = taskManager
+      .list(parentSessionId, parentSessionFile)
+      .filter((task) => task.status === "running");
     if (tasks.length === 0) {
       ctx.ui.notify("No running background commands.", "info");
       return;
@@ -292,11 +340,18 @@ async function runBackgroundCommand(taskManager: BackgroundManager, ctx: Extensi
 
     const task = tasks[taskOptions.indexOf(selected)];
     if (!task) continue;
-    await runTaskMenu(taskManager, ctx, task, sessionId);
+    const currentSessionId = ctx.sessionManager.getSessionId();
+    const currentSessionFile = ctx.sessionManager.getSessionFile?.();
+    if (!taskManager.get(task.id, currentSessionId, currentSessionFile)) return;
+    await runTaskMenu(taskManager, ctx, task);
   }
 }
 
-function registerBackgroundCommand(pi: ExtensionAPI, taskManager: BackgroundManager, onRefresh?: () => void): void {
+function registerBackgroundCommand(
+  pi: ExtensionAPI,
+  taskManager: BackgroundManager,
+  onRefresh?: () => void,
+): void {
   pi.registerCommand("background", {
     description: "Browse running background commands, view their output, or stop one",
     handler: async (args, ctx) => {
@@ -310,27 +365,40 @@ async function runTaskMenu(
   taskManager: BackgroundManager,
   ctx: ExtensionCommandContext,
   task: BackgroundTask,
-  sessionId: string,
 ): Promise<void> {
   while (true) {
-    const current = taskManager.get(task.id, sessionId) ?? task;
+    const currentSessionId = ctx.sessionManager.getSessionId();
+    const currentSessionFile = ctx.sessionManager.getSessionFile?.();
+    const current = taskManager.get(task.id, currentSessionId, currentSessionFile);
+    if (!current) return;
     const actions = [VIEW_OUTPUT];
     if (current.status === "running") actions.push(KILL);
     actions.push(BACK);
 
     const action = await ctx.ui.select(`${current.command} — ${current.status}`, actions);
+    const latestSessionId = ctx.sessionManager.getSessionId();
+    const latestSessionFile = ctx.sessionManager.getSessionFile?.();
+    if (!taskManager.get(task.id, latestSessionId, latestSessionFile)) return;
     if (!action || action === BACK) return;
 
     if (action === VIEW_OUTPUT) {
-      await showOutput(ctx, current);
+      const latest = taskManager.get(
+        task.id,
+        ctx.sessionManager.getSessionId(),
+        ctx.sessionManager.getSessionFile?.(),
+      );
+      if (!latest) return;
+      await showOutput(ctx, latest);
       continue;
     }
 
     if (action === KILL) {
       const confirmed = await ctx.ui.confirm("Stop this background command?", current.command);
-      if (!confirmed) continue;
+      const ownerSessionId = ctx.sessionManager.getSessionId();
+      const ownerSessionFile = ctx.sessionManager.getSessionFile?.();
+      if (!confirmed || !taskManager.get(task.id, ownerSessionId, ownerSessionFile)) continue;
       try {
-        await taskManager.stopAndWait(current.id, sessionId);
+        await taskManager.stopAndWait(current.id, ownerSessionId, ownerSessionFile);
         ctx.ui.notify("Background command stopped.", "info");
       } catch (error) {
         ctx.ui.notify(error instanceof Error ? error.message : String(error), "warning");
@@ -347,7 +415,10 @@ async function showOutput(ctx: ExtensionCommandContext, task: BackgroundTask): P
     `Recent output (last ${NOTIFICATION_TAIL_LINES} lines, up to ${TAIL_PREVIEW_CHARS} characters):`,
     formatNotificationOutput(task),
   ].join("\n\n");
-  await ctx.ui.editor(`Output preview — ${truncateLine(task.command.replace(/\s+/g, " ").trim(), 100).text}`, output);
+  await ctx.ui.editor(
+    `Output preview — ${truncateLine(task.command.replace(/\s+/g, " ").trim(), 100).text}`,
+    output,
+  );
 }
 
 function formatTaskOption(task: BackgroundTask): string {
@@ -364,7 +435,8 @@ export default function registerBackgroundTerminal(
   options?: RegisterBackgroundTerminalOptions,
 ): void {
   const runtime = options
-    ? (options.runtime ?? createBackgroundTerminalRuntime({
+    ? (options.runtime ??
+      createBackgroundTerminalRuntime({
         storageDir: options.storageDir,
         operations: options.operations,
         supervisor: options.supervisor,
@@ -374,44 +446,58 @@ export default function registerBackgroundTerminal(
   const completionStorageDir = options
     ? (options.completionStorageDir ?? join(runtime.storageDir(), "completion-notices"))
     : join(getAgentDir(), "completion-notices");
-  const completionHub = options ? (options.completionHub ?? createCompletionDeliveryHub()) : undefined;
+  const completionHub = options
+    ? (options.completionHub ?? createCompletionDeliveryHub())
+    : undefined;
   const pendingKey = options ? options.pendingKey : PENDING_EXITS_KEY;
 
-  pi.registerMessageRenderer("background-exit", (message, { expanded, outputPad, keyText }, theme) => {
-    const content = typeof message.content === "string" ? message.content : "";
-    const label = theme.bold(theme.fg("customMessageLabel", `[${message.customType}]`));
-    const details = message.details as Partial<BackgroundTask> | Partial<BackgroundTask>[] | undefined;
-    const detail = Array.isArray(details) ? undefined : details;
-    const state = detail && notificationState(detail);
-    const fallback = content.split("\n").find((line) => line.trim() && !line.trimStart().startsWith("<")) ?? "(no output)";
-    const summary = truncateLine(
-      detail?.id
-        ? `${detail.id}${state ? ` ${state}` : ""}${detail.command ? ` — ${detail.command}` : ""}`
-        : fallback,
-      120,
-    ).text;
-    const text = expanded
-      ? `${label}\n${content}`
-      : `${label} ${summary} ${theme.fg("dim", `(${keyText("app.tools.expand")} to expand)`)}`;
-    const box = new Box(outputPad, 1, (value) => theme.bg("customMessageBg", value));
-    box.addChild(new Text(text, 0, 0));
-    return box;
-  });
+  pi.registerMessageRenderer(
+    "background-exit",
+    (message, { expanded, outputPad, keyText }, theme) => {
+      const content = typeof message.content === "string" ? message.content : "";
+      const label = theme.bold(theme.fg("customMessageLabel", `[${message.customType}]`));
+      const details = message.details as
+        | Partial<BackgroundTask>
+        | Partial<BackgroundTask>[]
+        | undefined;
+      const detail = Array.isArray(details) ? undefined : details;
+      const state = detail && notificationState(detail);
+      const fallback =
+        content.split("\n").find((line) => line.trim() && !line.trimStart().startsWith("<")) ??
+        "(no output)";
+      const summary = truncateLine(
+        detail?.id
+          ? `${detail.id}${state ? ` ${state}` : ""}${detail.command ? ` — ${detail.command}` : ""}`
+          : fallback,
+        120,
+      ).text;
+      const text = expanded
+        ? `${label}\n${content}`
+        : `${label} ${summary} ${theme.fg("dim", `(${keyText("app.tools.expand")} to expand)`)}`;
+      const box = new Box(outputPad, 1, (value) => theme.bg("customMessageBg", value));
+      box.addChild(new Text(text, 0, 0));
+      return box;
+    },
+  );
 
   let updateStatus: (() => void) | undefined;
-  const bindStatusUpdater = (ctx: ExtensionContext, sessionId: string) => {
+  const bindStatusUpdater = (ctx: ExtensionContext, sessionId: string, sessionFile?: string) => {
     updateStatus = () => {
       if (ctx.mode === "rpc") {
-        const tasks = runtime.manager.list(sessionId).map(({ id, command, status, createdAt }) => ({
-          id,
-          command,
-          status,
-          createdAt,
-        }));
+        const tasks = runtime.manager
+          .list(sessionId, sessionFile)
+          .map(({ id, command, status, createdAt }) => ({
+            id,
+            command,
+            status,
+            createdAt,
+          }));
         ctx.ui.setStatus("background-terminal", JSON.stringify(tasks));
         return;
       }
-      const running = runtime.manager.list(sessionId).filter((task) => task.status === "running").length;
+      const running = runtime.manager
+        .list(sessionId, sessionFile)
+        .filter((task) => task.status === "running").length;
       ctx.ui.setStatus("background-terminal", running === 0 ? undefined : `bg:${running}`);
     };
     updateStatus();
@@ -420,6 +506,7 @@ export default function registerBackgroundTerminal(
   let lastPage: string | undefined;
   let remindTask: string | undefined;
 
+  let activeSessionFile: string | undefined;
   const completions = attachCompletionDelivery<BackgroundTask>({
     id: "background-terminal",
     storageDir: completionStorageDir,
@@ -429,8 +516,14 @@ export default function registerBackgroundTerminal(
     // ExtensionAPI.on overloads omit the legacy "session_switch" event name that tests/hosts still emit.
     pi: pi as unknown as CompletionLifecycleEventTarget,
     onDelivered: (task) => runtime.manager.notificationDelivered(task.id),
-    pendingOnSessionStart: (sessionId) => runtime.manager.pendingNotifications(sessionId),
-    onPersistError: (task, error) => console.warn(`Could not persist background completion ${task.id}: ${error}`),
+    noticeScope: {
+      current: (sessionId) => backgroundNoticeKey(sessionId, activeSessionFile),
+      task: (task) => backgroundNoticeKey(task.parentSessionId, task.parentSessionFile),
+    },
+    pendingOnSessionStart: (sessionId) =>
+      runtime.manager.pendingNotifications(sessionId, activeSessionFile),
+    onPersistError: (task, error) =>
+      console.warn(`Could not persist background completion ${task.id}: ${error}`),
     onFlushError: (error) => console.warn("Could not deliver background completions:", error),
     hooks: {
       onAgentStart: () => {
@@ -443,12 +536,14 @@ export default function registerBackgroundTerminal(
         // its command died. Run on every session start, not just the first: a previous pass may
         // have skipped a journal whose owner was still alive (for example a Subagent child that
         // was killed later in the same startup), and a failed kill keeps its journal for a retry.
+        activeSessionFile = ctx.sessionManager.getSessionFile?.();
         await runtime.reapOrphans((task) => completions.enqueue(task));
         runtime.sweepOrphanLogs();
-        bindStatusUpdater(ctx, ctx.sessionManager.getSessionId());
+        bindStatusUpdater(ctx, ctx.sessionManager.getSessionId(), activeSessionFile);
       },
       onSessionSwitch: (_event, ctx) => {
-        bindStatusUpdater(ctx, ctx.sessionManager.getSessionId());
+        activeSessionFile = ctx.sessionManager.getSessionFile?.();
+        bindStatusUpdater(ctx, ctx.sessionManager.getSessionId(), activeSessionFile);
       },
       onSessionShutdown: async (_event, ctx, info) => {
         // "reload" re-fires session_shutdown/session_start on the SAME session (extensions and config
@@ -460,7 +555,8 @@ export default function registerBackgroundTerminal(
         const sessionId = ctx.sessionManager.getSessionId();
         ctx.ui.setStatus("background-terminal", undefined);
         updateStatus = undefined;
-        await runtime.manager.clearSession(sessionId, true);
+        const closingSessionFile = ctx.sessionManager.getSessionFile?.();
+        await runtime.manager.clearSession(sessionId, true, closingSessionFile);
       },
     },
   });
@@ -488,7 +584,11 @@ export default function registerBackgroundTerminal(
     if (typeof path !== "string") return;
     const id = basename(path, ".log");
     if (!id.startsWith("bg_")) return;
-    const task = runtime.manager.get(id, ctx.sessionManager.getSessionId());
+    const task = runtime.manager.get(
+      id,
+      ctx.sessionManager.getSessionId(),
+      ctx.sessionManager.getSessionFile?.(),
+    );
     if (task?.status !== "running" || resolve(ctx.cwd, path) !== task.outputPath) return;
     const page = JSON.stringify([id, offset ?? 1, limit]);
     if (lastPage === page) remindTask = id;
@@ -497,16 +597,34 @@ export default function registerBackgroundTerminal(
   pi.on("context", (event, ctx) => {
     const id = remindTask;
     remindTask = undefined;
-    if (!id || runtime.manager.get(id, ctx.sessionManager.getSessionId())?.status !== "running") return;
-    return { messages: [...event.messages, {
-      role: "custom" as const, customType: "background-wait", display: false, timestamp: Date.now(),
-      content: `Repeated log read for ${id}. Its exit will arrive automatically. Continue other work or end your turn.`,
-    }] };
+    if (
+      !id ||
+      runtime.manager.get(
+        id,
+        ctx.sessionManager.getSessionId(),
+        ctx.sessionManager.getSessionFile?.(),
+      )?.status !== "running"
+    )
+      return;
+    return {
+      messages: [
+        ...event.messages,
+        {
+          role: "custom" as const,
+          customType: "background-wait",
+          display: false,
+          timestamp: Date.now(),
+          content: `Repeated log read for ${id}. Its exit will arrive automatically. Continue other work or end your turn.`,
+        },
+      ],
+    };
   });
 }
 
-function notificationState(task: Pick<Partial<BackgroundTask>, "status" | "error">): string | undefined {
-  return task.status === "exited" ? task.error ? "failed" : "completed" : task.status;
+function notificationState(
+  task: Pick<Partial<BackgroundTask>, "status" | "error">,
+): string | undefined {
+  return task.status === "exited" ? (task.error ? "failed" : "completed") : task.status;
 }
 
 function formatExitMessage(task: BackgroundTask): string {
@@ -541,7 +659,8 @@ const backgroundCompletionFormat: CompletionFormatAdapter<BackgroundTask> = {
   fullSeparator: "\n\n",
   fullHeader: (batch) => `${batch.length} background tasks finished:\n\n`,
   formatFull: formatExitMessage,
-  summaryHeader: (batch) => `${batch.length} background tasks finished; output summarized to bound this notice:`,
+  summaryHeader: (batch) =>
+    `${batch.length} background tasks finished; output summarized to bound this notice:`,
   formatSummaryLine: (task, maxLineChars) => {
     const error = task.error ? `; Error: ${truncateLine(task.error, 200).text}` : "";
     const raw = `- ${task.id}: ${notificationState(task)}; Output: ${task.outputPath}${error}`;
@@ -577,7 +696,9 @@ const BASH_TIMEOUT_STATUS_PATTERN =
 const BASH_TIMEOUT_HINT =
   "If this is a dev server, watcher, or long-running command, use background_run instead of retrying bash with a larger timeout.";
 
-function appendBashTimeoutHint(content: ToolResultEvent["content"]): ToolResultEventResult | undefined {
+function appendBashTimeoutHint(
+  content: ToolResultEvent["content"],
+): ToolResultEventResult | undefined {
   let lastTextIndex = -1;
   for (let index = content.length - 1; index >= 0; index--) {
     if (content[index]?.type === "text") {

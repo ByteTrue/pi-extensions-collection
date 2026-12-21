@@ -553,7 +553,7 @@ export function registerGoal(pi: ExtensionAPI): void {
   });
 
   pi.on("agent_before_settle", async (event, ctx) => {
-    const work = runningBackgroundWork(ctx.sessionManager.getSessionId());
+    const work = runningBackgroundWork(ctx.sessionManager.getSessionId(), ctx.sessionManager.getSessionFile?.());
     const decision = settleDecision(goal, {
       outcome: event.outcome,
       isContinuation: runIsContinuation,
