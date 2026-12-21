@@ -972,13 +972,16 @@ export function createRpcRunner(options: RpcRunnerOptions = {}): RpcRunner {
         }
         if (evt.type === "agent_settled") {
           agentSettledSeen = true;
+          // A matching user message proves delivery even when the RPC response is still in flight.
+          if (activeSteer?.delivered) finishSteer("delivered");
+          else
+            failSteer(
+              new Error(
+                "Subagent settled before Pi acknowledged the steering message; send a Continuation Message with subagent_steer instead.",
+              ),
+            );
           // The child settled: no further progress is expected, so silence is not a stall.
           disarmStall();
-          failSteer(
-            new Error(
-              "Subagent settled before Pi acknowledged the steering message; send a Continuation Message with subagent_steer instead.",
-            ),
-          );
           closeStdin();
         }
         if (evt.type === "message_end" && isObj(evt.message)) {
