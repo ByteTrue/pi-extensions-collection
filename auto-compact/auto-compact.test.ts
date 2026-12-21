@@ -4,7 +4,11 @@ import autoCompactDefault, { COMPACT_AT_TOKENS, registerAutoCompact, shouldCompa
 
 type Usage = { tokens: number | null; contextWindow: number };
 type CompactCall = { onComplete?: () => void; onError?: (error: Error) => void };
-type HarnessOptions = { idle?: boolean };
+type HarnessOptions = { idle?: boolean; onCompact?: (call: CompactCall) => void };
+
+function afterDelay(action: () => void): void {
+	setTimeout(action, 5);
+}
 
 function harness(usage?: Usage, options?: HarnessOptions) {
 	const handlers: Record<string, (event: unknown, ctx: unknown) => unknown> = {};
@@ -20,6 +24,7 @@ function harness(usage?: Usage, options?: HarnessOptions) {
 		getContextUsage: () => usage,
 		compact: (call: CompactCall) => {
 			compactCalls.push(call);
+			options?.onCompact?.(call);
 		},
 	};
 	return { handlers, compactCalls, ctx };
@@ -48,15 +53,17 @@ describe("shouldCompact", () => {
 describe("input", () => {
 	it("compacts once usage passes the threshold on an idle large-window model and awaits completion", async () => {
 		let settled = false;
-		const { handlers, compactCalls, ctx } = harness({ tokens: COMPACT_AT_TOKENS + 5_000, contextWindow: 1_000_000 });
-		const orig = ctx.compact;
-		ctx.compact = (opts: CompactCall) => {
-			orig(opts);
-			setTimeout(() => {
-				settled = true;
-				opts.onComplete?.();
-			}, 5);
-		};
+		const { handlers, compactCalls, ctx } = harness(
+			{ tokens: COMPACT_AT_TOKENS + 5_000, contextWindow: 1_000_000 },
+			{
+				onCompact: (call) => {
+					afterDelay(() => {
+						settled = true;
+						call.onComplete?.();
+					});
+				},
+			},
+		);
 		await handlers["input"]?.({}, ctx);
 		expect(compactCalls).toHaveLength(1);
 		expect(settled).toBe(true);
@@ -88,10 +95,10 @@ describe("input", () => {
 			errors.push(String(line));
 		});
 		try {
-			const { handlers, ctx } = harness({ tokens: COMPACT_AT_TOKENS + 5_000, contextWindow: 1_000_000 });
-			ctx.compact = (opts: CompactCall) => {
-				setTimeout(() => opts.onError?.(new Error("provider refused")), 5);
-			};
+			const { handlers, ctx } = harness(
+				{ tokens: COMPACT_AT_TOKENS + 5_000, contextWindow: 1_000_000 },
+				{ onCompact: (call) => afterDelay(() => call.onError?.(new Error("provider refused"))) },
+			);
 
 			await expect(handlers["input"]?.({}, ctx)).resolves.toBeUndefined();
 			expect(errors.join("\n")).toContain("compaction failed: provider refused");
@@ -116,7 +123,7 @@ describe("input", () => {
 });
 
 describe("module surface", () => {
-	it("default export registers only input", () => {
+	it("default export registers only input, so custom-turn and automatic-continuation runs cannot trigger it", () => {
 		const handlers: Record<string, unknown> = {};
 		const pi = {
 			on: (event: string, handler: unknown) => {
