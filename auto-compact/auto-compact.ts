@@ -3,8 +3,10 @@
 // One rule for Pi: a model whose context window is larger than 400k tokens
 // compacts once the context passes 400k, instead of Pi's default
 // "window - reserveTokens". Models with a smaller window are not touched; Pi's
-// own policy applies there. Compaction itself stays Pi's own: synchronous, on
-// the current model.
+// own policy applies there. The check runs on the next idle user input, before
+// that prompt enters the context: a session that simply stops after a long
+// reply does not pay for a summary nobody will use. Compaction itself stays
+// Pi's own: synchronous, on the current model.
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 
 /** Compact once the context passes this many tokens — but only for models whose
@@ -21,12 +23,15 @@ export function shouldCompact(usage: { tokens: number | null; contextWindow: num
 }
 
 export function registerAutoCompact(pi: ExtensionAPI): void {
-	pi.on("agent_settled", async (event, ctx) => {
-		if (event.aborted) return;
+	pi.on("input", async (event, ctx) => {
+		// A steer/follow-up arrives mid-run; compacting would abort that run.
+		if (event.streamingBehavior) return;
+		if (!ctx.isIdle()) return;
 		const usage = ctx.getContextUsage();
 		if (!usage || !shouldCompact(usage)) return;
 		// ctx.compact() is fire-and-forget inside Pi; awaiting its callbacks keeps
-		// non-interactive runs (--print, RPC) alive until the summary is written.
+		// the arriving prompt (and non-interactive --print/RPC runs) waiting until
+		// the summary is written.
 		await new Promise<void>((resolve) => {
 			ctx.compact({
 				onComplete: () => resolve(),

@@ -4,8 +4,9 @@ import autoCompactDefault, { COMPACT_AT_TOKENS, registerAutoCompact, shouldCompa
 
 type Usage = { tokens: number | null; contextWindow: number };
 type CompactCall = { onComplete?: () => void; onError?: (error: Error) => void };
+type HarnessOptions = { idle?: boolean };
 
-function harness(usage?: Usage) {
+function harness(usage?: Usage, options?: HarnessOptions) {
 	const handlers: Record<string, (event: unknown, ctx: unknown) => unknown> = {};
 	const compactCalls: CompactCall[] = [];
 	const pi = {
@@ -15,6 +16,7 @@ function harness(usage?: Usage) {
 	} as unknown as ExtensionAPI;
 	registerAutoCompact(pi);
 	const ctx = {
+		isIdle: () => options?.idle ?? true,
 		getContextUsage: () => usage,
 		compact: (call: CompactCall) => {
 			compactCalls.push(call);
@@ -43,8 +45,8 @@ describe("shouldCompact", () => {
 	});
 });
 
-describe("agent_settled", () => {
-	it("compacts once usage passes the threshold on a large-window model and awaits completion", async () => {
+describe("input", () => {
+	it("compacts once usage passes the threshold on an idle large-window model and awaits completion", async () => {
 		let settled = false;
 		const { handlers, compactCalls, ctx } = harness({ tokens: COMPACT_AT_TOKENS + 5_000, contextWindow: 1_000_000 });
 		const orig = ctx.compact;
@@ -55,15 +57,32 @@ describe("agent_settled", () => {
 				opts.onComplete?.();
 			}, 5);
 		};
-		await handlers["agent_settled"]?.({}, ctx);
+		await handlers["input"]?.({}, ctx);
 		expect(compactCalls).toHaveLength(1);
 		expect(settled).toBe(true);
 		expect(typeof compactCalls[0]?.onError).toBe("function");
 	});
 
-	it("finishes the run when the host reports a compaction failure", async () => {
-		// ctx.compact is fire-and-forget; without resolving on the error callback a --print or RPC
-		// run would wait for a summary that will never be written.
+	it("does not compact for mid-stream steering or follow-up input", async () => {
+		for (const streamingBehavior of ["steer", "followUp"]) {
+			const { handlers, compactCalls, ctx } = harness({ tokens: COMPACT_AT_TOKENS + 5_000, contextWindow: 1_000_000 });
+			await handlers["input"]?.({ streamingBehavior }, ctx);
+			expect(compactCalls).toHaveLength(0);
+		}
+	});
+
+	it("does not compact while the session is not idle", async () => {
+		const { handlers, compactCalls, ctx } = harness(
+			{ tokens: COMPACT_AT_TOKENS + 5_000, contextWindow: 1_000_000 },
+			{ idle: false },
+		);
+		await handlers["input"]?.({}, ctx);
+		expect(compactCalls).toHaveLength(0);
+	});
+
+	it("lets the prompt continue when the host reports a compaction failure", async () => {
+		// ctx.compact is fire-and-forget; without resolving on the error callback the arriving
+		// prompt (and a --print or RPC run) would wait for a summary that will never be written.
 		const errors: string[] = [];
 		const spy = vi.spyOn(console, "error").mockImplementation((line: unknown) => {
 			errors.push(String(line));
@@ -74,41 +93,30 @@ describe("agent_settled", () => {
 				setTimeout(() => opts.onError?.(new Error("provider refused")), 5);
 			};
 
-			await expect(handlers["agent_settled"]?.({}, ctx)).resolves.toBeUndefined();
+			await expect(handlers["input"]?.({}, ctx)).resolves.toBeUndefined();
 			expect(errors.join("\n")).toContain("compaction failed: provider refused");
 		} finally {
 			spy.mockRestore();
 		}
 	});
 
-	it("does not compact after an aborted run", async () => {
-		const { handlers, compactCalls, ctx } = harness({ tokens: COMPACT_AT_TOKENS + 5_000, contextWindow: 1_000_000 });
-		const original = ctx.compact;
-		ctx.compact = (opts: CompactCall) => {
-			original(opts);
-			opts.onComplete?.();
-		};
-		await handlers["agent_settled"]?.({ aborted: true }, ctx);
-		expect(compactCalls).toHaveLength(0);
-	});
-
 	it("does not compact below the threshold, on small windows, or without usage", () => {
 		const below = harness({ tokens: 1_000, contextWindow: 1_000_000 });
-		below.handlers["agent_settled"]?.({}, below.ctx);
+		below.handlers["input"]?.({}, below.ctx);
 		expect(below.compactCalls).toHaveLength(0);
 
 		const small = harness({ tokens: COMPACT_AT_TOKENS + 5_000, contextWindow: 200_000 });
-		small.handlers["agent_settled"]?.({}, small.ctx);
+		small.handlers["input"]?.({}, small.ctx);
 		expect(small.compactCalls).toHaveLength(0);
 
 		const none = harness();
-		none.handlers["agent_settled"]?.({}, none.ctx);
+		none.handlers["input"]?.({}, none.ctx);
 		expect(none.compactCalls).toHaveLength(0);
 	});
 });
 
 describe("module surface", () => {
-	it("default export registers only agent_settled", () => {
+	it("default export registers only input", () => {
 		const handlers: Record<string, unknown> = {};
 		const pi = {
 			on: (event: string, handler: unknown) => {
@@ -116,6 +124,6 @@ describe("module surface", () => {
 			},
 		} as unknown as ExtensionAPI;
 		autoCompactDefault(pi);
-		expect(Object.keys(handlers)).toEqual(["agent_settled"]);
+		expect(Object.keys(handlers)).toEqual(["input"]);
 	});
 });
