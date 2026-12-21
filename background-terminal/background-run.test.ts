@@ -61,6 +61,9 @@ describe("background_run tool", () => {
     const guidelines = (runTool.promptGuidelines ?? []).join("\n");
     expect(description).not.toMatch(/\btimeout\b|timed-out/i);
     expect(guidelines).not.toMatch(/\btimeout\b|renew a long-running/i);
+    expect(guidelines).toContain("reply with text and no tool call — that ends the turn");
+    expect(guidelines).toContain("Text alongside a background_status call does not end the turn");
+    expect(guidelines).toContain("Ending the turn does not end the task; the exit notice wakes you in a new turn");
   });
 
   it("returns a task id immediately and never blocks, even for a long command", { timeout: 10_000 }, async () => {

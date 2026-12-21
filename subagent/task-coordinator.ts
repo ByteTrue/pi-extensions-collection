@@ -11,10 +11,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import {
-  runningBackgroundWork,
-  type BackgroundWorkItem,
-} from "../shared/background-work.js";
+import { runningBackgroundWork, type BackgroundWorkItem } from "../shared/background-work.js";
 import { DEFAULT_COMPLETION_BATCH_CAP_CHARS } from "../shared/completion-delivery.js";
 import {
   createProcessSupervisor,
@@ -141,6 +138,8 @@ export interface SubagentTaskRecord {
   sessionId?: string;
   cwd?: string;
   parentSessionId: string;
+  /** Stable Pi session file used to authorize explicit recovery after a process restart. */
+  parentSessionFile?: string;
   description: string;
   agent?: string;
   status: "running" | "succeeded" | "failed" | "cancelled";
@@ -167,6 +166,16 @@ export interface SubagentTaskRecord {
 }
 
 export type BackgroundSubagentTask = SubagentTaskRecord;
+
+export function ownsTask(
+  owner: { parentSessionId?: unknown; parentSessionFile?: unknown },
+  sessionId: string,
+  sessionFile?: string,
+): boolean {
+  return sessionFile !== undefined
+    ? owner.parentSessionFile === sessionFile
+    : owner.parentSessionId === sessionId;
+}
 
 export interface TaskMetadataProjection {
   id: string;
@@ -206,13 +215,14 @@ export interface SubagentTaskCoordinatorOptions {
   /** Tracker for repos needing shutdown pruning; defaults to an isolated per-coordinator tracker. */
   worktreeRepoTracker?: WorktreeRepoTracker;
   /** Override for Background Work query in completion notices; defaults to shared runningBackgroundWork. */
-  getRunningBackgroundWork?: (sessionId: string) => BackgroundWorkItem[];
+  getRunningBackgroundWork?: (sessionId: string, sessionFile?: string) => BackgroundWorkItem[];
 }
 
 export interface LaunchSubagentRequest {
   input: SubagentInput;
   cwd: string;
   parentSessionId: string;
+  parentSessionFile?: string;
   hasExplicitSessionId: boolean;
   projectTrusted: boolean;
   inheritedThinking?: string;
@@ -281,13 +291,21 @@ export interface SubagentTaskCoordinator {
     message: string,
     options: SteerOrContinueOptions,
   ): Promise<SteerOrContinueResult>;
-  findSessionTask(id: string, parentSessionId: string): SubagentTaskRecord | undefined;
+  findSessionTask(
+    id: string,
+    parentSessionId: string,
+    parentSessionFile?: string,
+  ): SubagentTaskRecord | undefined;
   rehydrateTask(
     id: string,
     parentSessionId: string,
     orphanDirOverride?: string,
   ): SubagentTaskRecord | undefined;
-  listInterruptedTasks(parentSessionId: string, orphanDirOverride?: string): SubagentTaskRecord[];
+  listInterruptedTasks(
+    parentSessionId: string,
+    orphanDirOverride?: string,
+    parentSessionFile?: string,
+  ): SubagentTaskRecord[];
   recoverOrphans(options?: { scanRunDirs?: boolean; orphanDir?: string }): Promise<void>;
   sweepWorktrees(): Promise<OrphanedWorktree[]>;
   pruneWorktrees(): Promise<void>;
@@ -312,10 +330,7 @@ const globalStore = globalThis as unknown as Record<
   symbol,
   Map<string, SubagentTaskRecord> | undefined
 >;
-const callbacksGlobal = globalThis as unknown as Record<
-  symbol,
-  ManagerCallbacks | undefined
->;
+const callbacksGlobal = globalThis as unknown as Record<symbol, ManagerCallbacks | undefined>;
 const sharedCallbacks: ManagerCallbacks = (callbacksGlobal[CALLBACKS_KEY] ??= {});
 
 // ── Shared utilities ──────────────────────────────────────────────────
@@ -472,22 +487,13 @@ function assertSessionIdShape(value: string, field: "continueSession" | "id"): v
   }
 }
 
-const TOOL_PARAMETERS = [
-  "task",
-  "agent",
-  "description",
-  "cwd",
-  "isolation",
-];
+const TOOL_PARAMETERS = ["task", "agent", "description", "cwd", "isolation"];
 const BUDGET_PARAMETERS = ["maxTurns", "timeoutMs", "stallTimeoutMs"] as const;
 const KNOWN_INPUT_FIELDS = new Set([...TOOL_PARAMETERS, "continueSession", "id"]);
 
 export function normalizeTask(input: SubagentInput): SubagentTaskItem {
   const task = String(input.task || "").trim();
-  if (!task)
-    throw new Error(
-      "No task specified. Provide 'task' with the prompt to execute.",
-    );
+  if (!task) throw new Error("No task specified. Provide 'task' with the prompt to execute.");
   const agent = (str(input.agent) ?? "").trim();
   if (!agent)
     throw new Error(
@@ -495,9 +501,7 @@ export function normalizeTask(input: SubagentInput): SubagentTaskItem {
     );
   const description = (str(input.description) ?? "").trim();
   if (!description)
-    throw new Error(
-      "'description' is required: pass a short 3-5 word label for the task.",
-    );
+    throw new Error("'description' is required: pass a short 3-5 word label for the task.");
   const unknown = Object.keys(input).filter((key) => !KNOWN_INPUT_FIELDS.has(key));
   if (unknown.length > 0) {
     if (unknown.includes("resume")) {
@@ -522,7 +526,7 @@ export function normalizeTask(input: SubagentInput): SubagentTaskItem {
     }
     if (unknown.includes("tools")) {
       throw new Error(
-        '"tools" is not a parameter of this tool: tool access is defined by the role\'s Markdown frontmatter. Choose a role from the roster (\'explore\' for read-only search, \'general\' for full tools, or a custom role) and omit "tools".',
+        "\"tools\" is not a parameter of this tool: tool access is defined by the role's Markdown frontmatter. Choose a role from the roster ('explore' for read-only search, 'general' for full tools, or a custom role) and omit \"tools\".",
       );
     }
     throw new Error(
@@ -617,6 +621,7 @@ export function acquireSubagentSession(
   isContinuation: boolean,
   /** The child's original cwd when the continuation runs somewhere else; ownership and the transcript stay there. */
   continueFromCwd?: string,
+  parentSessionFile?: string,
 ): { release: () => void; sessionFile?: string } {
   assertSessionIdShape(sessionId, isContinuation ? "continueSession" : "id");
   const dir = join(agentDir, "subagent-sessions");
@@ -649,7 +654,7 @@ export function acquireSubagentSession(
     if (!isContinuation) {
       writeFileSync(
         ownerPath,
-        JSON.stringify({ parentSessionId, cwd: resolve(cwd) }),
+        JSON.stringify({ parentSessionId, parentSessionFile, cwd: resolve(cwd) }),
         { flag: "wx", mode: 0o600 },
       );
       return { release };
@@ -662,15 +667,14 @@ export function acquireSubagentSession(
         "Cannot verify ownership of this child session. Older untracked sessions must be read as history; start a new child.",
       );
     }
-    if (!isObj(owner) || owner.parentSessionId !== parentSessionId) {
+    if (!isObj(owner) || !ownsTask(owner, parentSessionId, parentSessionFile)) {
       throw new Error("Cannot resume a child belonging to another parent session.");
     }
     const originalCwd = continueFromCwd ?? cwd;
     if (owner.cwd !== resolve(originalCwd))
       throw new Error("Resume must use the child's original cwd: " + String(owner.cwd));
     const sessionFile = sessionLogPath({ cwd: originalCwd, sessionId, agentDir });
-    if (!sessionFile)
-      throw new Error("The owned child session has no transcript to resume.");
+    if (!sessionFile) throw new Error("The owned child session has no transcript to resume.");
     return { release, sessionFile };
   } catch (error) {
     release();
@@ -731,8 +735,7 @@ export class SubagentTaskManager {
     }
     const text = message.trim();
     if (!text) throw new Error("Steering message must not be empty.");
-    if (!task.control)
-      throw new Error(`Subagent task "${id}" has no active RPC control channel.`);
+    if (!task.control) throw new Error(`Subagent task "${id}" has no active RPC control channel.`);
     const wrapped = [
       "Mid-run steering from the parent orchestrator:",
       "",
@@ -802,12 +805,9 @@ export class SubagentTaskManager {
     const removable = Array.from(this.tasks.values())
       .filter(
         (task) =>
-          task.status !== "running" &&
-          (!task.notifyOnExit || task.notificationPending === false),
+          task.status !== "running" && (!task.notifyOnExit || task.notificationPending === false),
       )
-      .sort(
-        (a, b) => (a.finishedAt ?? a.startedAt) - (b.finishedAt ?? b.startedAt),
-      );
+      .sort((a, b) => (a.finishedAt ?? a.startedAt) - (b.finishedAt ?? b.startedAt));
     for (const task of removable.slice(0, -SETTLED_HISTORY_LIMIT)) {
       this.tasks.delete(task.id);
     }
@@ -821,15 +821,17 @@ export class SubagentTaskManager {
 
   getRunningCount(parentSessionId?: string): number {
     return Array.from(this.tasks.values()).filter(
-      (t) =>
-        (!parentSessionId || t.parentSessionId === parentSessionId) &&
-        t.status === "running",
+      (t) => (!parentSessionId || t.parentSessionId === parentSessionId) && t.status === "running",
     ).length;
   }
 
-  async clearSession(parentSessionId: string, onDrained?: () => void): Promise<void> {
-    const sessionTasks = Array.from(this.tasks.values()).filter(
-      (t) => t.parentSessionId === parentSessionId,
+  async clearSession(
+    parentSessionId: string,
+    onDrained?: () => void,
+    parentSessionFile?: string,
+  ): Promise<void> {
+    const sessionTasks = Array.from(this.tasks.values()).filter((t) =>
+      ownsTask(t, parentSessionId, parentSessionFile),
     );
     for (const t of sessionTasks) {
       if (!onDrained) t.notifyOnExit = false;
@@ -916,6 +918,7 @@ export function toMessageDetails(
     done: _done,
     notifyOnExit: _notifyOnExit,
     notificationPending: _notificationPending,
+    parentSessionFile: _parentSessionFile,
     progress: _progress,
     asyncRun: _asyncRun,
     ...safe
@@ -927,10 +930,7 @@ export function toMessageDetails(
   };
 }
 
-export function toSummaryDetails(
-  task: ProjectableTask,
-  agentDir?: string,
-): TaskMetadataProjection {
+export function toSummaryDetails(task: ProjectableTask, agentDir?: string): TaskMetadataProjection {
   return projectTaskMetadata(task, { agentDir });
 }
 
@@ -943,10 +943,7 @@ export function formatSubagentStatus(
   const sorted = [...running].sort((a, b) => a.startedAt - b.startedAt);
   const parts = sorted
     .slice(0, 3)
-    .map(
-      (t) =>
-        `${t.agent ?? "subagent"} ${formatDuration(Math.max(0, now - t.startedAt))}`,
-    );
+    .map((t) => `${t.agent ?? "subagent"} ${formatDuration(Math.max(0, now - t.startedAt))}`);
   const rest = running.length - parts.length;
   if (rest > 0) parts.push(`+${rest} more`);
   return `sub:${running.length} · ${parts.join(" · ")}`;
@@ -958,9 +955,7 @@ export function formatSubagentTaskStatus(
   agentDir?: string,
 ): string {
   const meta = projectTaskMetadata(task, { agentDir });
-  const elapsed = formatDuration(
-    Math.max(0, (task.finishedAt ?? now) - task.startedAt),
-  );
+  const elapsed = formatDuration(Math.max(0, (task.finishedAt ?? now) - task.startedAt));
   const status = task.limitReason ? limitedTaskStatus(task) : meta.status;
   const lines = [
     `[${meta.id}] ${meta.agent ?? "subagent"} · ${status} · ${elapsed}`,
@@ -984,8 +979,7 @@ export function formatSubagentTaskStatus(
   if (recent.length) {
     lines.push("Recent tools:");
     for (const t of recent) {
-      const icon =
-        t.status === "running" ? "▸" : t.status === "failed" ? "✗" : "✓";
+      const icon = t.status === "running" ? "▸" : t.status === "failed" ? "✗" : "✓";
       lines.push(`  ${icon} ${toolBrief(t)}`);
     }
   }
@@ -997,7 +991,7 @@ export function formatSubagentExitMessage(
   task: BackgroundSubagentTask,
   options?: {
     agentDir?: string;
-    getRunningBackgroundWork?: (sessionId: string) => BackgroundWorkItem[];
+    getRunningBackgroundWork?: (sessionId: string, sessionFile?: string) => BackgroundWorkItem[];
   },
 ): string {
   const meta = projectTaskMetadata(task, { agentDir: options?.agentDir });
@@ -1007,20 +1001,17 @@ export function formatSubagentExitMessage(
   ];
   const work = (options?.getRunningBackgroundWork ?? runningBackgroundWork)(
     task.parentSessionId,
+    task.parentSessionFile,
   );
   if (work.length > 0) {
     body.push(
       [
         "Background work still running:",
-        ...work.map(
-          (item) => `- ${item.kind} (${item.id}): ${oneLine(item.label, 100)}`,
-        ),
+        ...work.map((item) => `- ${item.kind} (${item.id}): ${oneLine(item.label, 100)}`),
       ].join("\n"),
     );
   }
-  body.push(
-    "Background tasks started by the child, if any, stop when its process exits.",
-  );
+  body.push("Background tasks started by the child, if any, stop when its process exits.");
   if (meta.sessionFile) {
     body.push(
       `Session log (full model behaviour history):\n- ${task.progress?.run.agent ?? meta.agent ?? "subagent"}: ${meta.sessionFile}`,
@@ -1034,6 +1025,7 @@ export function formatSubagentExitMessage(
 type ContinuationRecord = Pick<
   SubagentTaskRecord,
   | "parentSessionId"
+  | "parentSessionFile"
   | "sessionId"
   | "cwd"
   | "description"
@@ -1090,10 +1082,7 @@ export function createTaskCoordinator(
   const getRunningWork = options.getRunningBackgroundWork ?? runningBackgroundWork;
   const activeStatusRetries = new Set<string>();
 
-  const projectMetadata: SubagentTaskCoordinator["projectMetadata"] = (
-    task,
-    projectOptions,
-  ) =>
+  const projectMetadata: SubagentTaskCoordinator["projectMetadata"] = (task, projectOptions) =>
     projectTaskMetadata(task, {
       agentDir: options.agentDir,
       sessionFile: projectOptions?.sessionFile,
@@ -1150,9 +1139,7 @@ export function createTaskCoordinator(
     return (
       [
         "Retention-managed async directory: " + task.asyncRun.dir,
-        ...(file &&
-        !/[\r\n]/.test(file) &&
-        file.length < DEFAULT_COMPLETION_BATCH_CAP_CHARS / 2
+        ...(file && !/[\r\n]/.test(file) && file.length < DEFAULT_COMPLETION_BATCH_CAP_CHARS / 2
           ? ["Session file: " + file]
           : []),
       ].join("\n") + "\n"
@@ -1169,6 +1156,7 @@ export function createTaskCoordinator(
       taskId: task.id,
       agentDir: resolveTaskAgentDir(task.transcriptCwd ?? task.cwd),
       parentSessionId: task.parentSessionId,
+      parentSessionFile: task.parentSessionFile,
       sessionId: task.sessionId,
       cwd: task.cwd,
       description: task.description,
@@ -1184,6 +1172,7 @@ export function createTaskCoordinator(
     parentSessionId: string,
     orphanDir: string,
     taskId?: string,
+    parentSessionFile?: string,
   ): Generator<SubagentTaskRecord> {
     let entries: string[];
     try {
@@ -1198,7 +1187,8 @@ export function createTaskCoordinator(
       const sidecar = readJsonFile(continuationRecordPath(runDir)) as
         | Partial<ContinuationRecord>
         | undefined;
-      if (!sidecar || sidecar.parentSessionId !== parentSessionId) continue;
+      if (!sidecar || typeof sidecar.parentSessionId !== "string") continue;
+      if (!ownsTask(sidecar, parentSessionId, parentSessionFile)) continue;
       if (sidecar.agentDir && sidecar.agentDir !== activeAgentDir) continue;
       const id = sidecar.taskId;
       if (
@@ -1216,28 +1206,28 @@ export function createTaskCoordinator(
         continue;
       }
       const status = readJsonFile(join(runDir, "status.json"));
-      if (status?.state !== "failed" || status.limitReason !== "interrupted") continue;
+      const interrupted = status?.state === "failed" && status.limitReason === "interrupted";
+      const stopped = status?.state === "stopped";
+      if (!interrupted && !stopped) continue;
       const record: SubagentTaskRecord = {
         id,
-        parentSessionId,
+        parentSessionId: sidecar.parentSessionId,
+        parentSessionFile:
+          typeof sidecar.parentSessionFile === "string" ? sidecar.parentSessionFile : undefined,
         sessionId: sidecar.sessionId,
         cwd: typeof sidecar.cwd === "string" ? sidecar.cwd : undefined,
         description:
-          typeof sidecar.description === "string"
-            ? sidecar.description
-            : "Interrupted task",
+          typeof sidecar.description === "string" ? sidecar.description : "Interrupted task",
         agent: typeof sidecar.agent === "string" ? sidecar.agent : undefined,
-        status: "failed",
+        status: stopped ? "cancelled" : "failed",
         output: "",
-        startedAt:
-          typeof sidecar.startedAt === "number" ? sidecar.startedAt : Date.now(),
+        startedAt: typeof sidecar.startedAt === "number" ? sidecar.startedAt : Date.now(),
         finishedAt: typeof status.endedAt === "number" ? status.endedAt : undefined,
         controller: new AbortController(),
         notifyOnExit: true,
         notificationPending: false,
         done: Promise.resolve(),
-        limitReason: "interrupted",
-        partial: true,
+        ...(interrupted ? { limitReason: "interrupted" as const, partial: true } : {}),
         worktree:
           isObj(sidecar.worktree) &&
           typeof sidecar.worktree.repoCwd === "string" &&
@@ -1252,7 +1242,8 @@ export function createTaskCoordinator(
           typeof sidecar.transcriptCwd === "string" ? sidecar.transcriptCwd : undefined,
         asyncRun: { dir: runDir, settled: true },
       };
-      record.output = limitNotice(record, "interrupted when the parent process exited");
+      if (interrupted)
+        record.output = limitNotice(record, "interrupted when the parent process exited");
       yield record;
     }
   }
@@ -1261,11 +1252,13 @@ export function createTaskCoordinator(
     id: string,
     parentSessionId: string,
     orphanDirOverride?: string,
+    parentSessionFile?: string,
   ): SubagentTaskRecord | undefined => {
     for (const record of interruptedTasks(
       parentSessionId,
       orphanDirOverride ?? resolveOrphanDir(),
       id,
+      parentSessionFile,
     )) {
       manager.register(record);
       return record;
@@ -1276,10 +1269,12 @@ export function createTaskCoordinator(
   const findSessionTask = (
     id: string,
     parentSessionId: string,
+    parentSessionFile?: string,
   ): SubagentTaskRecord | undefined => {
     if (!id) return undefined;
-    const task = manager.get(id) ?? rehydrateTask(id, parentSessionId);
-    return task && task.parentSessionId === parentSessionId ? task : undefined;
+    const task =
+      manager.get(id) ?? rehydrateTask(id, parentSessionId, undefined, parentSessionFile);
+    return task && ownsTask(task, parentSessionId, parentSessionFile) ? task : undefined;
   };
 
   const launch = async (request: LaunchSubagentRequest): Promise<PiToolResult> => {
@@ -1292,6 +1287,7 @@ export function createTaskCoordinator(
       inheritedModel,
       codemodeActive,
       continuationOf,
+      parentSessionFile,
     } = request;
 
     const cleanInput: SubagentInput = { ...request.input };
@@ -1321,11 +1317,7 @@ export function createTaskCoordinator(
         ? `${isolationNote(launchCwd, childCwd)}\n\n${item.task}`
         : item.task;
     const effectiveCwd =
-      worktree && !item.continueSession
-        ? childCwd
-        : item.cwd
-          ? resolve(cwd, item.cwd)
-          : undefined;
+      worktree && !item.continueSession ? childCwd : item.cwd ? resolve(cwd, item.cwd) : undefined;
 
     const continueFromCwd = continuationOf?.transcriptCwd;
     let lease: ReturnType<typeof acquireSubagentSession>;
@@ -1337,11 +1329,10 @@ export function createTaskCoordinator(
         parentSessionId,
         Boolean(item.continueSession),
         continueFromCwd,
+        parentSessionFile,
       );
     } catch (error) {
-      const leftover = worktree
-        ? await discardWorktree(launchCwd, worktree.path)
-        : undefined;
+      const leftover = worktree ? await discardWorktree(launchCwd, worktree.path) : undefined;
       const reason = error instanceof Error ? error.message : String(error);
       throw leftover && worktree
         ? new Error(
@@ -1355,6 +1346,7 @@ export function createTaskCoordinator(
       id: taskId,
       sessionId: childSessionId,
       parentSessionId,
+      parentSessionFile,
       description: describeTask(item),
       agent: item.agent,
       status: "running",
@@ -1441,9 +1433,7 @@ export function createTaskCoordinator(
         const cleanup = await settleWorktree();
         manager.complete(
           taskId,
-          cleanup
-            ? `${res.output}\n\n${describeWorktreeOutcome(cleanup)}`
-            : res.output,
+          cleanup ? `${res.output}\n\n${describeWorktreeOutcome(cleanup)}` : res.output,
           res.failed,
           controller.signal.aborted,
           res.limit,
@@ -1532,7 +1522,11 @@ export function createTaskCoordinator(
     message: string,
     steerOptions: SteerOrContinueOptions,
   ): Promise<SteerOrContinueResult> => {
-    const task = findSessionTask(id.trim(), steerOptions.parentSessionId);
+    const task = findSessionTask(
+      id.trim(),
+      steerOptions.parentSessionId,
+      steerOptions.parentSessionFile,
+    );
     if (!task) return { kind: "not_found" };
     const text = message.trim();
     if (!text) return { kind: "empty_message", task };
@@ -1567,12 +1561,12 @@ export function createTaskCoordinator(
     toMessageDetails: (task) => toMessageDetails(task, options.agentDir),
     toSummaryDetails: (task) => toSummaryDetails(task, options.agentDir),
     formatStatus: formatSubagentStatus,
-    formatTaskStatus: (task, now) =>
-      formatSubagentTaskStatus(task, now, options.agentDir),
+    formatTaskStatus: (task, now) => formatSubagentTaskStatus(task, now, options.agentDir),
     formatExitMessage: (task) =>
       formatSubagentExitMessage(task, {
         agentDir: options.agentDir,
-        getRunningBackgroundWork: getRunningWork,
+        getRunningBackgroundWork: (sessionId, sessionFile) =>
+          getRunningWork(sessionId, sessionFile),
       }),
     formatSummaryState: (task) =>
       task.limitReason
@@ -1588,9 +1582,14 @@ export function createTaskCoordinator(
     steerOrContinue,
     findSessionTask,
     rehydrateTask,
-    listInterruptedTasks: (parentSessionId, orphanDirOverride) =>
+    listInterruptedTasks: (parentSessionId, orphanDirOverride, parentSessionFile) =>
       Array.from(
-        interruptedTasks(parentSessionId, orphanDirOverride ?? resolveOrphanDir()),
+        interruptedTasks(
+          parentSessionId,
+          orphanDirOverride ?? resolveOrphanDir(),
+          undefined,
+          parentSessionFile,
+        ),
       ),
     recoverOrphans: (recoverOptions) =>
       createProcessSupervisor({
@@ -1599,8 +1598,7 @@ export function createTaskCoordinator(
         scanRunDirs: recoverOptions?.scanRunDirs,
         onFinalizeRunDir: finalizeInterruptedRun,
       }),
-    sweepWorktrees: () =>
-      sweepOrphanedWorktrees({ worktreeRoot: resolveWorktreeRoot() }),
+    sweepWorktrees: () => sweepOrphanedWorktrees({ worktreeRoot: resolveWorktreeRoot() }),
     pruneWorktrees: () => worktreeRepoTracker.prune(),
   };
 }

@@ -384,6 +384,7 @@ describe("background Process Journal supervision", () => {
       outputPath: join(bgDir, `${id}.log`),
       pidPath: join(bgDir, `${id}.pid`),
       parentSessionId: "sess-1",
+      parentSessionFile: "/sessions/owner.jsonl",
       cwd: "/repo",
     });
 
@@ -395,6 +396,7 @@ describe("background Process Journal supervision", () => {
       startedAt: 1_700_000_120_000,
       command: "echo hi",
       parentSessionId: "sess-1",
+      parentSessionFile: "/sessions/owner.jsonl",
       cwd: "/repo",
     });
 

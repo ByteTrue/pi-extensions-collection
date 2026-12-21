@@ -945,9 +945,22 @@ export function createRpcRunner(options: RpcRunnerOptions = {}): RpcRunner {
           const id = str(evt.id);
           const pending = id ? pendingCommands.get(id) : undefined;
           if (pending && id) {
+            const active = activeSteer?.id === id ? activeSteer : undefined;
+            if (active && evt.success !== true) {
+              failSteer(new Error(str(evt.error) ?? "Pi rejected the steering message."));
+              return;
+            }
             pendingCommands.delete(id);
             if (pending.timer) clearTimeout(pending.timer);
             pending.resolve(evt);
+            if (active) {
+              const disposition = isObj(evt.data) ? str(evt.data.disposition) : undefined;
+              if (disposition === "handled") finishSteer("handled");
+              else {
+                active.accepted = true;
+                if (active.delivered) finishSteer("delivered");
+              }
+            }
           }
           return;
         }
@@ -959,13 +972,16 @@ export function createRpcRunner(options: RpcRunnerOptions = {}): RpcRunner {
         }
         if (evt.type === "agent_settled") {
           agentSettledSeen = true;
+          // A matching user message proves delivery even when the RPC response is still in flight.
+          if (activeSteer?.delivered) finishSteer("delivered");
+          else
+            failSteer(
+              new Error(
+                "Subagent settled before Pi acknowledged the steering message; send a Continuation Message with subagent_steer instead.",
+              ),
+            );
           // The child settled: no further progress is expected, so silence is not a stall.
           disarmStall();
-          failSteer(
-            new Error(
-              "Subagent settled before Pi acknowledged the steering message; send a Continuation Message with subagent_steer instead.",
-            ),
-          );
           closeStdin();
         }
         if (evt.type === "message_end" && isObj(evt.message)) {

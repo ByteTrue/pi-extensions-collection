@@ -47,6 +47,21 @@ describe("child session ownership", () => {
     }
   });
 
+  it("checks the exact file on the child lease even for a direct continuation", () => {
+    const { dir, agentDir, id, file } = fixture();
+    try {
+      const owner = join(dir, "owner.jsonl");
+      acquireSubagentSession(dir, agentDir, id, "same", false, undefined, owner).release();
+      writeFileSync(file, "{}\n");
+      expect(() => acquireSubagentSession(dir, agentDir, id, "same", true, undefined, join(dir, "copy.jsonl"))).toThrow(/another parent/);
+      const resumed = acquireSubagentSession(dir, agentDir, id, "new", true, undefined, owner);
+      expect(resumed.sessionFile).toBe(file);
+      resumed.release();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it("rejects untracked history and missing transcripts without leaving a lock", () => {
     const { dir, agentDir, id, file, lock } = fixture();
     try {

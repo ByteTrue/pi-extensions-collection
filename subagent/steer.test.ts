@@ -34,7 +34,7 @@ type Tool = JsonObject & {
     input: unknown,
     signal?: AbortSignal,
     onUpdate?: (result: PiToolResult) => void,
-    ctx?: { cwd?: string; sessionManager?: { getSessionId: () => string } },
+    ctx?: { cwd?: string; sessionManager?: { getSessionId: () => string; getSessionFile?: () => string | undefined } },
   ) => Promise<PiToolResult>;
 };
 
@@ -288,7 +288,13 @@ describe("subagent steering", () => {
     dirs.push(agentDir);
     process.env.PI_CODING_AGENT_DIR = agentDir;
     const parentSessionId = "steer-rehydrate-parent";
+    const resumedParentSessionId = "steer-rehydrate-parent-after-restart";
+    const parentSessionDir = mkdtempSync(join(tmpdir(), "steer-rehydrate-session-"));
+    dirs.push(parentSessionDir);
+    const parentSessionFile = join(parentSessionDir, "current.jsonl");
+    const otherParentSessionFile = join(parentSessionDir, "other.jsonl");
     sessions.add(parentSessionId);
+    sessions.add(resumedParentSessionId);
 
     // A run that the previous Pi process left behind: its owner died, the reaper marked it
     // interrupted, and the in-memory task record is gone.
@@ -300,9 +306,9 @@ describe("subagent steering", () => {
     const interruptedId = "sub_1234567890ab";
     const sessionFile = join(agentDir, "sessions", "x", "2026-12-08T00-00-00-000Z_" + childSessionId + ".jsonl");
     writeFileSync(join(runDir, "status.json"), JSON.stringify({ state: "failed", partial: true, limitReason: "interrupted", pid: 999_999_999, startedAt: "2026-12-08T00:00:00.000Z", endedAt: "2026-12-08T00:30:00.000Z", steps: [{ agent: "explore", status: "failed", sessionFile }] }));
-    writeFileSync(join(runDir, "continuation.json"), JSON.stringify({ taskId: interruptedId, parentSessionId, agent: "explore", description: "interrupted work", cwd, sessionId: childSessionId, budget: { maxTurns: 3 }, tools: ["read"], startedAt: "2026-12-08T00:00:00.000Z" }));
+    writeFileSync(join(runDir, "continuation.json"), JSON.stringify({ taskId: interruptedId, parentSessionId, parentSessionFile, agent: "explore", description: "interrupted work", cwd, sessionId: childSessionId, budget: { maxTurns: 3 }, tools: ["read"], startedAt: "2026-12-08T00:00:00.000Z" }));
     mkdirSync(join(agentDir, "subagent-sessions"), { recursive: true });
-    writeFileSync(join(agentDir, "subagent-sessions", childSessionId + ".json"), JSON.stringify({ parentSessionId, cwd }));
+    writeFileSync(join(agentDir, "subagent-sessions", childSessionId + ".json"), JSON.stringify({ parentSessionId, parentSessionFile, cwd }));
     const sessionDir = join(agentDir, "sessions", "--" + resolve(cwd).replace(/^[/\\]/, "").replace(/[/\\:]/g, "-") + "--");
     mkdirSync(sessionDir, { recursive: true });
     writeFileSync(join(sessionDir, "2026-12-08T00-00-00-000Z_" + childSessionId + ".jsonl"), "{}\n");
@@ -315,7 +321,23 @@ describe("subagent steering", () => {
     process.env.PI_CLI_JS = join(dir, "fake-pi.cjs");
     process.env.FAKE_PI_LOG = logFile;
     const tools = registerTools();
-    const ctx = { cwd: dir, sessionManager: { getSessionId: () => parentSessionId } };
+    const ctx = { cwd: dir, sessionManager: { getSessionId: () => resumedParentSessionId, getSessionFile: () => parentSessionFile } };
+
+    const otherFileCtx = {
+      cwd: dir,
+      sessionManager: {
+        getSessionId: () => parentSessionId,
+        getSessionFile: () => otherParentSessionFile,
+      },
+    };
+    for (const name of ["subagent_status", "subagent_stop", "subagent_steer"] as const) {
+      const input = name === "subagent_steer"
+        ? { id: interruptedId, message: "Continue remaining work" }
+        : { id: interruptedId };
+      await expect(
+        tools.get(name)!.execute("other-parent-file", input, undefined, undefined, otherFileCtx),
+      ).rejects.toThrow(`No subagent task found with id "${interruptedId}"`);
+    }
     expect(subagentManager.get(interruptedId)).toBeUndefined();
 
     const result = await tools.get("subagent_steer")!.execute("steer-1", { id: interruptedId, message: "Continue remaining work" }, undefined, undefined, ctx);
@@ -351,6 +373,9 @@ describe("subagent steering", () => {
 
     // Another parent session cannot continue it either, even once the reaper marked it interrupted.
     writeFileSync(join(runDir, "status.json"), JSON.stringify({ state: "failed", partial: true, limitReason: "interrupted", steps: [{ agent: "explore", status: "failed" }] }));
+    const fileCtx = { ...ctx, sessionManager: { ...ctx.sessionManager, getSessionFile: () => join(runDir, "owner.jsonl") } };
+    await expect(tools.get("subagent_status")!.execute("legacy", { id: "sub_live00000001" }, undefined, undefined, fileCtx)).rejects.toThrow('No subagent task found with id "sub_live00000001"');
+    expect(subagentManager.get("sub_live00000001")).toBeUndefined();
     await expect(tools.get("subagent_steer")!.execute("steer-2", { id: "sub_live00000001", message: "Continue remaining work" }, undefined, undefined, { ...ctx, sessionManager: { getSessionId: () => "other-parent" } })).rejects.toThrow('No subagent task found with id "sub_live00000001"');
   });
 

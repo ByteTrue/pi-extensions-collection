@@ -1,5 +1,15 @@
 import { createHash, randomUUID } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, statSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  readdirSync,
+  renameSync,
+  statSync,
+  unlinkSync,
+  utimesSync,
+  writeFileSync,
+} from "node:fs";
 import { join, resolve } from "node:path";
 
 export const DEFAULT_COMPLETION_BATCH_CAP_CHARS = 50_000;
@@ -31,6 +41,7 @@ export interface CompletionTaskRef {
 export interface CompletionSource {
   storageDir?: string;
   sessionId: () => string | null;
+  noticeKey?: (sessionId: string) => string;
   pending: (sessionId: string) => Completion[];
   send: CompletionSend;
 }
@@ -101,6 +112,11 @@ export interface ManagedCompletionOptions<T extends CompletionTaskRef> {
   send?: CompletionSend;
   onDelivered?: (task: T) => void;
   pendingOnSessionStart?: (sessionId: string) => readonly T[];
+  /** Scope durable and in-memory notices without splitting the shared turn batch. */
+  noticeScope?: {
+    current: (sessionId: string) => string;
+    task: (task: T) => string;
+  };
   adoptLegacy?: () => readonly T[];
   onPersistError?: (task: T, error: unknown) => void;
   onFlushError?: (error: unknown) => void;
@@ -121,7 +137,11 @@ export interface ManagedCompletionController<T extends CompletionTaskRef> {
   persistTask(
     sessionId: string,
     task: T,
-    options?: { retainReceipt?: boolean; useSummaryDetails?: boolean; onError?: (error: unknown) => void },
+    options?: {
+      retainReceipt?: boolean;
+      useSummaryDetails?: boolean;
+      onError?: (error: unknown) => void;
+    },
   ): boolean;
   flush(triggerTurn?: boolean): void;
   schedule(): void;
@@ -139,7 +159,9 @@ interface DeliveryState {
 
 export interface CompletionDeliveryHub {
   registerSource(id: string, source: CompletionSource): CompletionHandle;
-  attach<T extends CompletionTaskRef>(options: Omit<ManagedCompletionOptions<T>, "hub">): ManagedCompletionController<T>;
+  attach<T extends CompletionTaskRef>(
+    options: Omit<ManagedCompletionOptions<T>, "hub">,
+  ): ManagedCompletionController<T>;
   dispose(): void;
 }
 
@@ -160,14 +182,25 @@ const NOTICE_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000;
 /** A claim older than this belongs to a process that died mid-delivery. */
 const CLAIM_STALE_MS = 10 * 60 * 1000;
 
-const hash = (parts: string[]): string => createHash("sha256").update(JSON.stringify(parts)).digest("hex");
-const prefix = (profile: string, id: string, sessionId: string): string => hash([profile, id, sessionId]) + "-";
+const hash = (parts: string[]): string =>
+  createHash("sha256").update(JSON.stringify(parts)).digest("hex");
+const prefix = (profile: string, id: string, sessionId: string): string =>
+  hash([profile, id, sessionId]) + "-";
 const filename = (notice: Pick<Notice, "profile" | "source" | "sessionId" | "taskId">): string =>
-  prefix(notice.profile, notice.source, notice.sessionId) + hash([notice.profile, notice.source, notice.sessionId, notice.taskId]) + ".json";
-const timerKey = (profile: string | undefined, sessionId: string): string => JSON.stringify([profile ?? null, sessionId]);
-const isRecord = (value: unknown): value is Record<string, unknown> => typeof value === "object" && value !== null;
+  prefix(notice.profile, notice.source, notice.sessionId) +
+  hash([notice.profile, notice.source, notice.sessionId, notice.taskId]) +
+  ".json";
+const timerKey = (profile: string | undefined, sessionId: string): string =>
+  JSON.stringify([profile ?? null, sessionId]);
+const isRecord = (value: unknown): value is Record<string, unknown> =>
+  typeof value === "object" && value !== null;
 
-function readNotice(path: string, profile: string, id?: string, sessionId?: string): Notice | undefined {
+function readNotice(
+  path: string,
+  profile: string,
+  id?: string,
+  sessionId?: string,
+): Notice | undefined {
   if (!existsSync(path)) return undefined;
   const notice = JSON.parse(readFileSync(path, "utf8")) as Notice | null;
   if (
@@ -191,7 +224,12 @@ function readNotice(path: string, profile: string, id?: string, sessionId?: stri
   return notice;
 }
 
-function persistNotice(id: string, source: CompletionSource, sessionId: string, completion: Completion): void {
+function persistNotice(
+  id: string,
+  source: CompletionSource,
+  sessionId: string,
+  completion: Completion,
+): void {
   const profile = source.storageDir;
   const uniqueIds = [...new Set((completion.ids ?? []).filter(Boolean))];
   if (!profile || !sessionId || uniqueIds.length === 0) return;
@@ -246,7 +284,8 @@ function sweepOldNotices(profile: string): void {
       }
       // A claimer that died between claiming and delivering: hand the notice back so the
       // next flush retries it instead of leaving it unowned forever.
-      if (name.endsWith(".claim") && age > CLAIM_STALE_MS) renameSync(path, path.replace(/\.claim$/, ".json"));
+      if (name.endsWith(".claim") && age > CLAIM_STALE_MS)
+        renameSync(path, path.replace(/\.claim$/, ".json"));
     } catch {
       // A read-only store keeps the file; the next flush tries again.
     }
@@ -393,7 +432,8 @@ function resolvePendingStore<T extends CompletionTaskRef>(
       },
     };
   }
-  const config: PendingKeyConfig = typeof pendingKey === "symbol" ? { key: pendingKey, format: "array" } : pendingKey;
+  const config: PendingKeyConfig =
+    typeof pendingKey === "symbol" ? { key: pendingKey, format: "array" } : pendingKey;
   const store = globalThis as unknown as Record<symbol, unknown>;
   const existing = store[config.key];
   if (config.format === "tasks") {
@@ -437,7 +477,8 @@ export function createCompletionDeliveryHub(
   isActive: () => boolean = () => true,
 ): CompletionDeliveryHub {
   const flushing = (state.flushing ??= new Set());
-  const current = (id: string, source: CompletionSource): boolean => isActive() && state.sources.get(id) === source;
+  const current = (id: string, source: CompletionSource): boolean =>
+    isActive() && state.sources.get(id) === source;
 
   const cancel = (profile: string | undefined, sessionId: string): void => {
     const timerId = timerKey(profile, sessionId);
@@ -479,7 +520,13 @@ export function createCompletionDeliveryHub(
       }
     };
     try {
-      const batch: { id: string; source: CompletionSource; completion: Completion; callbacks: (() => void)[]; claims: string[] }[] = [];
+      const batch: {
+        id: string;
+        source: CompletionSource;
+        completion: Completion;
+        callbacks: (() => void)[];
+        claims: string[];
+      }[] = [];
       for (const [id, source] of state.sources) {
         if (source.storageDir !== profile || source.sessionId() !== sessionId) continue;
         const covered = new Map<string, (typeof batch)[number]>();
@@ -489,7 +536,7 @@ export function createCompletionDeliveryHub(
         let notices: Restored[];
         try {
           pending = source.pending(sessionId);
-          notices = restoreNotices(id, source, sessionId);
+          notices = restoreNotices(id, source, source.noticeKey?.(sessionId) ?? sessionId);
           for (const { claim, notice } of notices) claims.set(claim, notice.retainReceipt);
         } catch {
           continue;
@@ -505,7 +552,13 @@ export function createCompletionDeliveryHub(
             first.callbacks.push(completion.delivered);
             continue;
           }
-          const entry = { id, source, completion, callbacks: [completion.delivered], claims: [] as string[] };
+          const entry = {
+            id,
+            source,
+            completion,
+            callbacks: [completion.delivered],
+            claims: [] as string[],
+          };
           batch.push(entry);
           for (const taskId of ids) covered.set(taskId, entry);
         }
@@ -518,7 +571,13 @@ export function createCompletionDeliveryHub(
             first.claims.push(claim);
             continue;
           }
-          const entry = { id, source, completion: { message: notice.message, delivered: () => {} }, callbacks: [], claims: [claim] };
+          const entry = {
+            id,
+            source,
+            completion: { message: notice.message, delivered: () => {} },
+            callbacks: [],
+            claims: [claim],
+          };
           batch.push(entry);
           for (const taskId of coveredIds) {
             if (!covered.has(taskId)) covered.set(taskId, entry);
@@ -559,7 +618,8 @@ export function createCompletionDeliveryHub(
       for (const claim of claims.keys()) handBack(claim);
       flushing.delete(timerId);
     }
-    if (triggerTurn && sentAny && !triggerSent) scheduleFlush(profile, sessionId, "Could not retry a completion notice:");
+    if (triggerTurn && sentAny && !triggerSent)
+      scheduleFlush(profile, sessionId, "Could not retry a completion notice:");
   };
 
   const hub: CompletionDeliveryHub = {
@@ -590,7 +650,9 @@ export function createCompletionDeliveryHub(
       };
     },
 
-    attach<T extends CompletionTaskRef>(options: Omit<ManagedCompletionOptions<T>, "hub">): ManagedCompletionController<T> {
+    attach<T extends CompletionTaskRef>(
+      options: Omit<ManagedCompletionOptions<T>, "hub">,
+    ): ManagedCompletionController<T> {
       const {
         id,
         storageDir,
@@ -610,15 +672,25 @@ export function createCompletionDeliveryHub(
       let agentBusy = false;
       let startingDepth = 0;
 
-      const send: CompletionSend = options.send ?? ((message, sendOptions) => {
-        if (!pi.sendMessage) throw new Error("Completion delivery is unavailable");
-        pi.sendMessage(message, sendOptions);
-      });
+      const send: CompletionSend =
+        options.send ??
+        ((message, sendOptions) => {
+          if (!pi.sendMessage) throw new Error("Completion delivery is unavailable");
+          pi.sendMessage(message, sendOptions);
+        });
 
-      const resolveSessionId = (ctx: any, reason: "start" | "switch" | "shutdown"): string | null => {
+      const resolveSessionId = (
+        ctx: any,
+        reason: "start" | "switch" | "shutdown",
+      ): string | null => {
         if (hooks?.resolveSessionId) return hooks.resolveSessionId(ctx, reason);
         return ctx?.sessionManager?.getSessionId?.() ?? null;
       };
+
+      const matchesSession = (task: T, sessionId: string) =>
+        options.noticeScope
+          ? options.noticeScope.task(task) === options.noticeScope.current(sessionId)
+          : task.parentSessionId === sessionId;
 
       const removeDelivered = (tasks: readonly T[]) => {
         for (const task of tasks) {
@@ -633,10 +705,11 @@ export function createCompletionDeliveryHub(
       const handle = hub.registerSource(id, {
         storageDir,
         sessionId: () => currentSessionId,
+        noticeKey: options.noticeScope?.current,
         send,
         pending: (sessionId) =>
           buildCompletions(
-            pendingItems.filter((task) => task.parentSessionId === sessionId),
+            pendingItems.filter((task) => matchesSession(task, sessionId)),
             format,
             removeDelivered,
           ),
@@ -650,7 +723,11 @@ export function createCompletionDeliveryHub(
         }
       };
 
-      const persistTask: ManagedCompletionController<T>["persistTask"] = (sessionId, task, persistOptions) => {
+      const persistTask: ManagedCompletionController<T>["persistTask"] = (
+        sessionId,
+        task,
+        persistOptions,
+      ) => {
         try {
           const entry = buildCompletions([task], format, () => {})[0];
           if (!entry) return false;
@@ -660,7 +737,7 @@ export function createCompletionDeliveryHub(
           if (persistOptions?.retainReceipt !== undefined) {
             entry.retainReceipt = persistOptions.retainReceipt;
           }
-          handle.persist(sessionId, entry);
+          handle.persist(options.noticeScope?.task(task) ?? sessionId, entry);
           return true;
         } catch (error) {
           if (persistOptions?.onError) persistOptions.onError(error);
@@ -676,7 +753,12 @@ export function createCompletionDeliveryHub(
         if (index >= 0) pendingItems[index] = task;
         else pendingItems.push(task);
         const persisted = persistTask(task.parentSessionId, task, { useSummaryDetails: true });
-        if (startingDepth === 0 && !agentBusy && currentSessionId && task.parentSessionId === currentSessionId) {
+        if (
+          startingDepth === 0 &&
+          !agentBusy &&
+          currentSessionId &&
+          matchesSession(task, currentSessionId)
+        ) {
           handle.schedule();
         }
         return persisted;
@@ -718,7 +800,12 @@ export function createCompletionDeliveryHub(
         } finally {
           startingDepth--;
         }
-        if (startingDepth === 0 && !agentBusy && currentSessionId && currentSessionId === nextSessionId) {
+        if (
+          startingDepth === 0 &&
+          !agentBusy &&
+          currentSessionId &&
+          currentSessionId === nextSessionId
+        ) {
           handle.schedule();
         }
       });
@@ -786,8 +873,15 @@ export function createCompletionDeliveryHub(
 
 const DELIVERY_KEY = Symbol.for("pi-extensions.completion-delivery");
 const globals = globalThis as unknown as Record<symbol, DeliveryState | undefined>;
-const defaultState: DeliveryState = (globals[DELIVERY_KEY] ??= { sources: new Map(), timers: new Map(), flushing: new Set() });
-const defaultHub = createCompletionDeliveryHub(defaultState, () => globals[DELIVERY_KEY] === defaultState);
+const defaultState: DeliveryState = (globals[DELIVERY_KEY] ??= {
+  sources: new Map(),
+  timers: new Map(),
+  flushing: new Set(),
+});
+const defaultHub = createCompletionDeliveryHub(
+  defaultState,
+  () => globals[DELIVERY_KEY] === defaultState,
+);
 
 export function registerCompletionSource(id: string, source: CompletionSource): CompletionHandle {
   return defaultHub.registerSource(id, source);

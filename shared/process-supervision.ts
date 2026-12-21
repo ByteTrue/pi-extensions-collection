@@ -1,6 +1,16 @@
 import { execFile, spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
+import {
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  statSync,
+  unlinkSync,
+  utimesSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, isAbsolute, join, resolve } from "node:path";
 
@@ -29,6 +39,7 @@ export interface BackgroundJournalRecord {
   journalPath: string;
   startedAt: number;
   parentSessionId?: string;
+  parentSessionFile?: string;
   cwd?: string;
   /** Approximate process start times (Unix epoch ms) recorded at spawn, for PID-reuse checks. */
   ownerStartMs?: number;
@@ -41,6 +52,7 @@ export interface WriteBackgroundJournalInput {
   outputPath: string;
   pidPath: string;
   parentSessionId?: string;
+  parentSessionFile?: string;
   cwd?: string;
   ownerPid?: number;
   startedAt?: number;
@@ -64,6 +76,7 @@ export interface ReapedBackgroundOrphan {
   parentSessionId: string;
   startedAt: number;
   outputPath: string;
+  parentSessionFile?: string;
   lineCount: number;
   tail: string;
   error: string;
@@ -131,10 +144,15 @@ const defaultProcessOs: ProcessOsAdapter = {
   },
   execFile: (file, args, timeout = 5000) =>
     new Promise<string>((resolve, reject) => {
-      execFile(file, args, { encoding: "utf8", timeout, killSignal: "SIGKILL", windowsHide: true }, (error, stdout) => {
-        if (error) reject(error);
-        else resolve(stdout);
-      });
+      execFile(
+        file,
+        args,
+        { encoding: "utf8", timeout, killSignal: "SIGKILL", windowsHide: true },
+        (error, stdout) => {
+          if (error) reject(error);
+          else resolve(stdout);
+        },
+      );
     }),
   spawnDetached: (file, args) => {
     spawn(file, args, {
@@ -153,7 +171,10 @@ export function parseLinuxStartTime(stat: string): number | undefined {
   // ')' start at field 3 (state); starttime is field 22, i.e. index 19 in this remainder.
   const close = stat.lastIndexOf(")");
   if (close < 0) return undefined;
-  const rest = stat.slice(close + 2).trim().split(/\s+/);
+  const rest = stat
+    .slice(close + 2)
+    .trim()
+    .split(/\s+/);
   const startTime = rest[19];
   return startTime && /^\d+$/.test(startTime) ? Number(startTime) : undefined;
 }
@@ -178,7 +199,8 @@ async function waitForDeath(
   os: ProcessOsAdapter,
 ): Promise<boolean> {
   const deadline = os.now() + ms;
-  const confirmedDead = () => os.probe(pid) === "dead" && (!checkGroup || os.probeGroup(pid) === "dead");
+  const confirmedDead = () =>
+    os.probe(pid) === "dead" && (!checkGroup || os.probeGroup(pid) === "dead");
   while (!confirmedDead()) {
     if (os.now() >= deadline) return false;
     await os.sleep(KILL_POLL_MS);
@@ -228,7 +250,10 @@ export interface ProcessSupervisor {
   terminateTree(pid: number, options?: TerminateTreeOptions): TreeTerminationHandle;
   writeBackgroundJournal(input: WriteBackgroundJournalInput): string;
   readBackgroundJournals(): BackgroundJournalRecord[];
-  updateBackgroundJournalIdentity(journalPath: string, fields: { ownerStartMs?: number; childStartMs?: number }): void;
+  updateBackgroundJournalIdentity(
+    journalPath: string,
+    fields: { ownerStartMs?: number; childStartMs?: number },
+  ): void;
   removeBackgroundTaskMeta(task: { pidPath: string; journalPath: string }): void;
   killOwnedBackgroundTasks(
     ownerPid: number,
@@ -241,7 +266,11 @@ export interface ProcessSupervisor {
     killTree?: (pid: number) => Promise<boolean>;
     reapersKey?: symbol;
   }): Promise<void>;
-  writeSubagentJournal(sessionId: string, childPid: number, sessionFile?: string): SubagentJournalRecord | undefined;
+  writeSubagentJournal(
+    sessionId: string,
+    childPid: number,
+    sessionFile?: string,
+  ): SubagentJournalRecord | undefined;
   removeSubagentJournal(journal: Pick<SubagentJournalRecord, "journalPath">): void;
   reapSubagents(options?: {
     scanRunDirs?: boolean;
@@ -261,7 +290,10 @@ export function ensurePrivateDir(dir: string): boolean {
   }
 }
 
-export function describeOutputLog(outputPath: string, tailLines = DEFAULT_NOTIFICATION_TAIL_LINES): OutputLogDescription {
+export function describeOutputLog(
+  outputPath: string,
+  tailLines = DEFAULT_NOTIFICATION_TAIL_LINES,
+): OutputLogDescription {
   let text: string;
   try {
     text = readFileSync(outputPath, "utf8");
@@ -278,12 +310,16 @@ function getReaperMap(key: symbol): Map<string, Promise<void>> {
   return (globals[key] ??= new Map<string, Promise<void>>());
 }
 
-function readPidFile(pidPath: string): { status: "ok"; pid: number } | { status: "missing" } | { status: "unreadable" } {
+function readPidFile(
+  pidPath: string,
+): { status: "ok"; pid: number } | { status: "missing" } | { status: "unreadable" } {
   try {
     const pid = Number(readFileSync(pidPath, "utf8").trim());
     return { status: "ok", pid: Number.isSafeInteger(pid) && pid > 0 ? pid : 0 };
   } catch (error) {
-    return (error as NodeJS.ErrnoException).code === "ENOENT" ? { status: "missing" } : { status: "unreadable" };
+    return (error as NodeJS.ErrnoException).code === "ENOENT"
+      ? { status: "missing" }
+      : { status: "unreadable" };
   }
 }
 
@@ -324,9 +360,16 @@ function readBackgroundJournalsFrom(dir: string): BackgroundJournalRecord[] {
     try {
       const id = name.slice(0, -".journal.json".length);
       if (!BACKGROUND_TASK_ID_PATTERN.test(id)) continue;
-      const parsed = JSON.parse(readFileSync(journalPath, "utf8")) as Partial<BackgroundJournalRecord>;
+      const parsed = JSON.parse(
+        readFileSync(journalPath, "utf8"),
+      ) as Partial<BackgroundJournalRecord>;
       if (parsed.taskId !== id) continue;
-      if (typeof parsed.ownerPid !== "number" || !Number.isSafeInteger(parsed.ownerPid) || parsed.ownerPid <= 0) continue;
+      if (
+        typeof parsed.ownerPid !== "number" ||
+        !Number.isSafeInteger(parsed.ownerPid) ||
+        parsed.ownerPid <= 0
+      )
+        continue;
       records.push({
         taskId: id,
         ownerPid: parsed.ownerPid,
@@ -334,11 +377,23 @@ function readBackgroundJournalsFrom(dir: string): BackgroundJournalRecord[] {
         outputPath: join(dir, `${id}.log`),
         pidPath: join(dir, `${id}.pid`),
         journalPath,
-        startedAt: typeof parsed.startedAt === "number" && Number.isFinite(parsed.startedAt) ? parsed.startedAt : 0,
-        parentSessionId: typeof parsed.parentSessionId === "string" ? parsed.parentSessionId : undefined,
+        startedAt:
+          typeof parsed.startedAt === "number" && Number.isFinite(parsed.startedAt)
+            ? parsed.startedAt
+            : 0,
+        parentSessionId:
+          typeof parsed.parentSessionId === "string" ? parsed.parentSessionId : undefined,
+        parentSessionFile:
+          typeof parsed.parentSessionFile === "string" ? parsed.parentSessionFile : undefined,
         cwd: typeof parsed.cwd === "string" ? parsed.cwd : undefined,
-        ownerStartMs: typeof parsed.ownerStartMs === "number" && Number.isFinite(parsed.ownerStartMs) ? parsed.ownerStartMs : undefined,
-        childStartMs: typeof parsed.childStartMs === "number" && Number.isFinite(parsed.childStartMs) ? parsed.childStartMs : undefined,
+        ownerStartMs:
+          typeof parsed.ownerStartMs === "number" && Number.isFinite(parsed.ownerStartMs)
+            ? parsed.ownerStartMs
+            : undefined,
+        childStartMs:
+          typeof parsed.childStartMs === "number" && Number.isFinite(parsed.childStartMs)
+            ? parsed.childStartMs
+            : undefined,
       });
     } catch {
       // Unreadable journal: skip; the 7-day log sweep collects the leftover log.
@@ -451,12 +506,14 @@ export function createProcessSupervisor(options: ProcessSupervisorOptions = {}):
     }
     if (os.platform === "win32") {
       try {
-        const out = (await os.execFile("powershell.exe", [
-          "-NoProfile",
-          "-NonInteractive",
-          "-Command",
-          `try { [DateTimeOffset]::new((Get-Process -Id ${pid} -ErrorAction Stop).StartTime).ToUnixTimeMilliseconds() } catch { exit 1 }`,
-        ])).trim();
+        const out = (
+          await os.execFile("powershell.exe", [
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            `try { [DateTimeOffset]::new((Get-Process -Id ${pid} -ErrorAction Stop).StartTime).ToUnixTimeMilliseconds() } catch { exit 1 }`,
+          ])
+        ).trim();
         const parsed = Number(out);
         return Number.isFinite(parsed) ? parsed : undefined;
       } catch {
@@ -466,7 +523,10 @@ export function createProcessSupervisor(options: ProcessSupervisorOptions = {}):
     return undefined;
   };
 
-  const processStartMatches = async (pid: number, expectedMs: number): Promise<boolean | undefined> => {
+  const processStartMatches = async (
+    pid: number,
+    expectedMs: number,
+  ): Promise<boolean | undefined> => {
     const actual = await processStartTimeMs(pid);
     if (actual === undefined) return undefined;
     return Math.abs(actual - expectedMs) <= PROCESS_START_TOLERANCE_MS;
@@ -479,11 +539,16 @@ export function createProcessSupervisor(options: ProcessSupervisorOptions = {}):
     return Math.abs(actual - expectedMs) <= PROCESS_START_TOLERANCE_MS;
   };
 
-  const createStartMatcher = (): ((pid: number, expectedMs: number) => Promise<boolean | undefined>) => {
+  const createStartMatcher = (): ((
+    pid: number,
+    expectedMs: number,
+  ) => Promise<boolean | undefined>) => {
     const checks = new Map<string, Promise<boolean | undefined>>();
     return (pid, expectedMs) => {
       if (pid === os.pid) {
-        return Promise.resolve(Math.abs(approximateStartMs() - expectedMs) <= PROCESS_START_TOLERANCE_MS);
+        return Promise.resolve(
+          Math.abs(approximateStartMs() - expectedMs) <= PROCESS_START_TOLERANCE_MS,
+        );
       }
       const key = `${pid}:${expectedMs}`;
       let check = checks.get(key);
@@ -501,7 +566,12 @@ export function createProcessSupervisor(options: ProcessSupervisorOptions = {}):
     if (os.platform === "win32") {
       let attempted = false;
       try {
-        await os.execFile(join(WINDOWS_SYSTEM_DIR, "taskkill.exe"), ["/PID", String(pid), "/T", "/F"]);
+        await os.execFile(join(WINDOWS_SYSTEM_DIR, "taskkill.exe"), [
+          "/PID",
+          String(pid),
+          "/T",
+          "/F",
+        ]);
         attempted = true;
       } catch {
         // Fall through to the single-process kill below.
@@ -559,7 +629,12 @@ export function createProcessSupervisor(options: ProcessSupervisorOptions = {}):
     if (!Number.isInteger(pid) || pid <= 0) return false;
     if (os.platform === "win32") {
       try {
-        os.spawnDetached(join(WINDOWS_SYSTEM_DIR, "taskkill.exe"), ["/PID", String(pid), "/T", "/F"]);
+        os.spawnDetached(join(WINDOWS_SYSTEM_DIR, "taskkill.exe"), [
+          "/PID",
+          String(pid),
+          "/T",
+          "/F",
+        ]);
         return true;
       } catch {
         return false;
@@ -568,7 +643,10 @@ export function createProcessSupervisor(options: ProcessSupervisorOptions = {}):
     return killTreeSync(pid);
   };
 
-  const terminateTree = (pid: number, termOptions: TerminateTreeOptions = {}): TreeTerminationHandle => {
+  const terminateTree = (
+    pid: number,
+    termOptions: TerminateTreeOptions = {},
+  ): TreeTerminationHandle => {
     const graceMs = termOptions.graceMs ?? 1500;
     const isLeaderDead = termOptions.isLeaderDead ?? (() => false);
     const shouldEscalate = termOptions.shouldEscalate ?? (() => true);
@@ -584,7 +662,9 @@ export function createProcessSupervisor(options: ProcessSupervisorOptions = {}):
         try {
           os.signal(pid, "SIGKILL");
         } catch (error) {
-          termOptions.onFallbackError?.(`kill fallback failed (${why}): ${error instanceof Error ? error.message : String(error)}`);
+          termOptions.onFallbackError?.(
+            `kill fallback failed (${why}): ${error instanceof Error ? error.message : String(error)}`,
+          );
         }
         return;
       }
@@ -592,7 +672,9 @@ export function createProcessSupervisor(options: ProcessSupervisorOptions = {}):
         if (termOptions.onFallback()) return;
         termOptions.onFallbackError?.(`kill fallback failed (${why}): fallback returned false`);
       } catch (error) {
-        termOptions.onFallbackError?.(`kill fallback failed (${why}): ${error instanceof Error ? error.message : String(error)}`);
+        termOptions.onFallbackError?.(
+          `kill fallback failed (${why}): ${error instanceof Error ? error.message : String(error)}`,
+        );
       }
     };
 
@@ -660,6 +742,7 @@ export function createProcessSupervisor(options: ProcessSupervisorOptions = {}):
       ownerStartMs: input.ownerStartMs ?? approximateStartMs(),
     };
     if (input.parentSessionId !== undefined) record.parentSessionId = input.parentSessionId;
+    if (input.parentSessionFile !== undefined) record.parentSessionFile = input.parentSessionFile;
     if (input.cwd !== undefined) record.cwd = input.cwd;
     if (input.childStartMs !== undefined) record.childStartMs = input.childStartMs;
     writeFileSync(journalPath, JSON.stringify(record), { flag: "wx", mode: 0o600 });
@@ -743,7 +826,10 @@ export function createProcessSupervisor(options: ProcessSupervisorOptions = {}):
       const pidRead = readPidFile(record.pidPath);
       if (pidRead.status !== "ok" || pidRead.pid <= 0) continue;
       if (os.probe(pidRead.pid) !== "alive") continue;
-      if (record.childStartMs !== undefined && processStartMatchesSync(pidRead.pid, record.childStartMs) === false) {
+      if (
+        record.childStartMs !== undefined &&
+        processStartMatchesSync(pidRead.pid, record.childStartMs) === false
+      ) {
         continue;
       }
       if (killTreeOnExit(pidRead.pid)) signalledCount += 1;
@@ -751,7 +837,9 @@ export function createProcessSupervisor(options: ProcessSupervisorOptions = {}):
     return signalledCount;
   };
 
-  const sweepBackgroundLogs = (sweepOptions: { liveOutputPaths?: Iterable<string>; maxAgeMs?: number } = {}): void => {
+  const sweepBackgroundLogs = (
+    sweepOptions: { liveOutputPaths?: Iterable<string>; maxAgeMs?: number } = {},
+  ): void => {
     const dir = resolveBackgroundDir();
     if (!ensurePrivateDir(dir)) return;
     let entries: string[];
@@ -808,7 +896,8 @@ export function createProcessSupervisor(options: ProcessSupervisorOptions = {}):
       if (pidRead.status === "unreadable") continue;
       const pid = pidRead.status === "ok" ? pidRead.pid : 0;
       const hasPid = pid > 0;
-      if (!hasPid && record.startedAt > 0 && os.now() - record.startedAt < ORPHAN_STARTUP_GRACE_MS) continue;
+      if (!hasPid && record.startedAt > 0 && os.now() - record.startedAt < ORPHAN_STARTUP_GRACE_MS)
+        continue;
       let childLiveness: ProcessLiveness = hasPid ? os.probe(pid) : "dead";
       if (childLiveness === "unknown") continue;
       if (childLiveness === "alive" && record.childStartMs !== undefined) {
@@ -825,6 +914,7 @@ export function createProcessSupervisor(options: ProcessSupervisorOptions = {}):
               command: record.command,
               cwd: record.cwd ?? "",
               parentSessionId: record.parentSessionId,
+              parentSessionFile: record.parentSessionFile,
               startedAt: record.startedAt,
               outputPath: record.outputPath,
               lineCount: output.lineCount,
@@ -875,10 +965,27 @@ export function createProcessSupervisor(options: ProcessSupervisorOptions = {}):
       const childStartMs = startedAt;
       writeFileSync(
         journalPath,
-        JSON.stringify({ sessionId, sessionFile, ownerPid: os.pid, childPid, startedAt, ownerStartMs, childStartMs }),
+        JSON.stringify({
+          sessionId,
+          sessionFile,
+          ownerPid: os.pid,
+          childPid,
+          startedAt,
+          ownerStartMs,
+          childStartMs,
+        }),
         { flag: "wx", mode: 0o600 },
       );
-      return { sessionId, sessionFile, ownerPid: os.pid, childPid, journalPath, startedAt, ownerStartMs, childStartMs };
+      return {
+        sessionId,
+        sessionFile,
+        ownerPid: os.pid,
+        childPid,
+        journalPath,
+        startedAt,
+        ownerStartMs,
+        childStartMs,
+      };
     } catch {
       return undefined;
     }
@@ -931,8 +1038,11 @@ export function createProcessSupervisor(options: ProcessSupervisorOptions = {}):
       try {
         const id = name.slice(0, -".journal.json".length);
         if (!id.startsWith("sub_") || !SESSION_ID_PATTERN.test(id)) continue;
-        const parsed = JSON.parse(readFileSync(journalPath, "utf8")) as Partial<SubagentJournalRecord>;
-        if (typeof parsed.sessionId !== "string" || !SESSION_ID_PATTERN.test(parsed.sessionId)) continue;
+        const parsed = JSON.parse(
+          readFileSync(journalPath, "utf8"),
+        ) as Partial<SubagentJournalRecord>;
+        if (typeof parsed.sessionId !== "string" || !SESSION_ID_PATTERN.test(parsed.sessionId))
+          continue;
         if (
           parsed.sessionFile !== undefined &&
           (typeof parsed.sessionFile !== "string" ||
@@ -941,9 +1051,24 @@ export function createProcessSupervisor(options: ProcessSupervisorOptions = {}):
         ) {
           continue;
         }
-        if (typeof parsed.ownerPid !== "number" || !Number.isSafeInteger(parsed.ownerPid) || parsed.ownerPid <= 0) continue;
-        if (typeof parsed.childPid !== "number" || !Number.isSafeInteger(parsed.childPid) || parsed.childPid <= 0) continue;
-        if (typeof parsed.startedAt !== "number" || !Number.isFinite(parsed.startedAt) || parsed.startedAt <= 0) continue;
+        if (
+          typeof parsed.ownerPid !== "number" ||
+          !Number.isSafeInteger(parsed.ownerPid) ||
+          parsed.ownerPid <= 0
+        )
+          continue;
+        if (
+          typeof parsed.childPid !== "number" ||
+          !Number.isSafeInteger(parsed.childPid) ||
+          parsed.childPid <= 0
+        )
+          continue;
+        if (
+          typeof parsed.startedAt !== "number" ||
+          !Number.isFinite(parsed.startedAt) ||
+          parsed.startedAt <= 0
+        )
+          continue;
         const journal: SubagentJournalRecord = {
           sessionId: parsed.sessionId,
           sessionFile: parsed.sessionFile,
@@ -951,8 +1076,14 @@ export function createProcessSupervisor(options: ProcessSupervisorOptions = {}):
           childPid: parsed.childPid,
           journalPath,
           startedAt: parsed.startedAt,
-          ownerStartMs: typeof parsed.ownerStartMs === "number" && Number.isFinite(parsed.ownerStartMs) ? parsed.ownerStartMs : undefined,
-          childStartMs: typeof parsed.childStartMs === "number" && Number.isFinite(parsed.childStartMs) ? parsed.childStartMs : undefined,
+          ownerStartMs:
+            typeof parsed.ownerStartMs === "number" && Number.isFinite(parsed.ownerStartMs)
+              ? parsed.ownerStartMs
+              : undefined,
+          childStartMs:
+            typeof parsed.childStartMs === "number" && Number.isFinite(parsed.childStartMs)
+              ? parsed.childStartMs
+              : undefined,
         };
         const ownerLiveness = os.probe(journal.ownerPid);
         if (ownerLiveness === "unknown") continue;
