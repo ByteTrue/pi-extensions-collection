@@ -56,3 +56,10 @@ Hosts that do answer dialogs also run `--mode rpc`, so `ctx.mode` cannot tell a 
 ## Compaction & provider overrides
 
 `ctx.compact()` begins with `await this.abort()` and `await this.waitForIdle()`, so calling it inside `turn_end`, `agent_end`, `before_agent_start`, or `agent_before_settle` aborts or deadlocks the active run. Per-model thresholds belong in Pi's `compaction.modelOverrides` (`reserveTokens`), not in `pi.registerProvider()` model replacements or lowered `contextWindow` values; see `docs/adr/0008-drop-auto-compact-extension.md`.
+
+## Runtime loop & accounting contracts
+
+- **Normalized `Usage.input`**: across `@earendil-works/pi-ai` provider adapters, `usage.input` already excludes `cacheRead` and `cacheWrite` (`totalTokens = input + output + cacheRead + cacheWrite`). Non-cached token accounting is `input + cacheWrite + output`; never subtract `cacheRead` from `input`.
+- **`turn_end` precedes auto-retry and overflow compaction**: `turn_end` with `outcome: "error"` fires before `_handlePostAgentRun` performs built-in retry or context-overflow compaction. Defer terminal/paused error state transitions to `agent_before_settle` (`outcome: "error"`) so recovered retries do not halt long-running extensions.
+- **`before_agent_start` runs once per `_startRun()`**: `agent_before_settle` returning `{ continue: true }` calls `agent.continue()` without re-firing `before_agent_start`. Extensions that mutate state mid-run or rely on `continue: true` loops must also carry updated context in continuation messages rather than relying solely on `before_agent_start` sections.
+- **Print/JSON mode exits when a slash command returns**: `runPrintMode` (`-p` / `--mode json`) disposes the runtime immediately after `session.prompt()` resolves, whereas `pi.sendMessage(..., { triggerTurn: true })` is fire-and-forget. When a slash command triggers an idle turn in `"print"` or `"json"` mode, `await ctx.waitForIdle()` before returning.
