@@ -2,7 +2,7 @@
   "name": "goal",
   "version": "0.0.0",
   "private": true,
-  "description": "Pi extension (never published to npm): a minimal /goal — one durable objective per session, continued automatically at settle until the model calls goal_done with evidence. Installed with the repo's git package through the root pi manifest; kept as a workspace only so CI typecheck/test cover it.",
+  "description": "Pi extension (never published to npm): Codex-aligned /goal — six-state session goal lifecycle, goal_get/goal_create/goal_update tools, token/time budget accounting, evidence-based completion and blocked audits, and Background Work deferral. Installed with the repo's git package through the root pi manifest; kept as a workspace only so CI typecheck/test cover it.",
   "type": "module",
   "scripts": {
     "test": "vitest run",

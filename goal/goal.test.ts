@@ -1,885 +1,621 @@
-import { validateToolArguments, type ToolCall } from "@earendil-works/pi-ai";
-import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { afterEach, describe, expect, it, vi } from "vitest";
-import { createBackgroundWorkRegistry, registerBackgroundWork } from "../shared/background-work.js";
-import piGoalExtension, {
-  BOOT_ID,
-  canAskUser,
-  CONTINUE_MESSAGE,
-  GOAL_DONE_TOOL,
-  GOAL_ENTRY,
-  MAX_OBJECTIVE_CHARS,
-  MAX_ROUNDS,
-  RESUME_MESSAGE,
-  describeGoal,
-  goalSection,
-  parseGoalCommand,
-  readGoalRecord,
-  settleDecision,
-  statusText,
-  type GoalRecord,
-} from "./goal.js";
+import { describe, expect, it } from "vitest";
+import { createGoalExtension } from "./goal.js";
+import { createFakePiHarness } from "./test-helpers.js";
 
-type Handler = (event: any, ctx: any) => any;
+describe("goal extension registration and child-session isolation", () => {
+  it("registers goal_get, goal_create, goal_update and /goal in a normal session", () => {
+    const harness = createFakePiHarness();
+    createGoalExtension({ isSubagentChild: false })(harness.api);
 
-function goal(overrides: Partial<GoalRecord> = {}): GoalRecord {
-  return {
-    objective: "Make the suite green",
-    status: "active",
-    runs: 0,
-    stalls: 0,
-    boot: BOOT_ID,
-    ...overrides,
-  };
-}
-
-function harness(entries: any[] = []) {
-  const handlers: Record<string, Handler> = {};
-  const commands: Record<string, (args: string, ctx: any) => Promise<void>> = {};
-  const tools: Record<string, any> = {};
-  const sent: { text: string; options?: unknown }[] = [];
-  const notices: { text: string; level?: string }[] = [];
-  const setStatusCalls: (string | undefined)[] = [];
-  let active = new Set<string>(["read", "bash"]);
-
-  const pi = {
-    on(event: string, handler: Handler) {
-      handlers[event] = handler;
-    },
-    registerCommand(name: string, options: { handler: (args: string, ctx: any) => Promise<void> }) {
-      commands[name] = options.handler;
-    },
-    registerTool(tool: any) {
-      tools[tool.name] = tool;
-    },
-    appendEntry(customType: string, data?: unknown) {
-      entries.push({ type: "custom", customType, data });
-    },
-    sendUserMessage(text: string, options?: unknown) {
-      sent.push({ text, options });
-    },
-    getActiveTools() {
-      return [...active];
-    },
-    setActiveTools(names: string[]) {
-      active = new Set(names);
-    },
-  } as unknown as ExtensionAPI;
-
-  const ctx = {
-    mode: "tui",
-    model: { provider: "test-provider", id: "test-model" },
-    modelRegistry: {
-      hasConfiguredAuth: () => true,
-      getProviderAuth: async () => undefined,
-    },
-    isIdle: () => true,
-    hasPendingMessages: () => false,
-    sessionManager: { getBranch: () => entries, getSessionId: () => "sess-test" },
-    ui: {
-      notify(text: string, level?: string) {
-        notices.push({ text, level });
-      },
-      setStatus(_key: string, text?: string) {
-        setStatusCalls.push(text);
-      },
-    },
-  } as unknown as ExtensionContext;
-
-  piGoalExtension(pi);
-  return {
-    pi,
-    handlers,
-    commands,
-    tools,
-    entries,
-    sent,
-    notices,
-    setStatusCalls,
-    ctx,
-    activeTools: () => [...active],
-  };
-}
-
-function command(h: ReturnType<typeof harness>, args: string) {
-  return h.commands.goal!(args, h.ctx);
-}
-
-function settle(h: ReturnType<typeof harness>, event: Record<string, unknown> = {}) {
-  return h.handlers.agent_before_settle!(
-    {
-      type: "agent_before_settle",
-      outcome: "completed",
-      entries: [],
-      continue: false,
-      context: {},
-      ...event,
-    },
-    h.ctx,
-  );
-}
-
-function runTurn(h: ReturnType<typeof harness>, usedTools: boolean) {
-  h.handlers.agent_start!({ type: "agent_start" }, h.ctx);
-  if (usedTools) h.handlers.tool_call!({ toolName: "bash" }, h.ctx);
-}
-
-/** Pi emits agent_start for each continuation run, exactly as for a user prompt. */
-function continueRun(h: ReturnType<typeof harness>, usedTools: boolean) {
-  runTurn(h, usedTools);
-}
-
-function lastGoalEntry(entries: any[]): GoalRecord | null {
-  for (let i = entries.length - 1; i >= 0; i -= 1) {
-    const entry = entries[i];
-    if (entry?.customType === GOAL_ENTRY) return (entry.data ?? null) as GoalRecord | null;
-  }
-  return null;
-}
-
-describe("parseGoalCommand", () => {
-  it("treats bare and keyword forms as control commands", () => {
-    expect(parseGoalCommand("")).toEqual({ kind: "status" });
-    expect(parseGoalCommand("   ")).toEqual({ kind: "status" });
-    expect(parseGoalCommand("status")).toEqual({ kind: "status" });
-    expect(parseGoalCommand("Pause")).toEqual({ kind: "pause" });
-    expect(parseGoalCommand("resume")).toEqual({ kind: "resume" });
-    expect(parseGoalCommand("clear")).toEqual({ kind: "clear" });
+    expect([...harness.tools.keys()].sort()).toEqual([
+      "goal_create",
+      "goal_get",
+      "goal_update",
+    ]);
+    expect([...harness.commands.keys()]).toEqual(["goal"]);
   });
 
-  it("keeps anything else as the objective, keywords included when embedded", () => {
-    expect(parseGoalCommand("clear the legacy cache")).toEqual({
-      kind: "start",
-      objective: "clear the legacy cache",
-    });
-    expect(parseGoalCommand("Fix the flaky test")).toEqual({ kind: "start", objective: "Fix the flaky test" });
+  it("registers nothing in a subagent child session", () => {
+    const harness = createFakePiHarness();
+    createGoalExtension({ isSubagentChild: true })(harness.api);
+
+    expect([...harness.tools.keys()]).toEqual([]);
+    expect([...harness.commands.keys()]).toEqual([]);
+    expect([...harness.handlers.keys()]).toEqual([]);
+  });
+
+  it("declares additionalProperties: false on all tool schemas and rejects unknown keys", async () => {
+    const harness = createFakePiHarness();
+    createGoalExtension({ isSubagentChild: false })(harness.api);
+
+    for (const name of ["goal_get", "goal_create", "goal_update"]) {
+      const tool = harness.tools.get(name)!;
+      expect((tool.parameters as { additionalProperties?: boolean }).additionalProperties).toBe(false);
+    }
+
+    await expect(harness.executeTool("goal_get", { extra: 1 })).rejects.toThrow(/unknown/i);
+    await expect(
+      harness.executeTool("goal_create", { objective: "Ship it", extra: 1 }),
+    ).rejects.toThrow(/unknown/i);
+    await expect(
+      harness.executeTool("goal_update", { status: "complete", extra: 1 }),
+    ).rejects.toThrow(/unknown/i);
   });
 });
 
-describe("settleDecision", () => {
-  const healthy = {
-    outcome: "completed" as const,
-    isContinuation: true,
-    runUsedTools: true,
-    hasQueuedInput: false,
-    backgroundWork: false,
-    backgroundSubagent: false,
-  };
+describe("goal_get, goal_create, and goal_update tools", () => {
+  it("returns null goal when none exists", async () => {
+    const harness = createFakePiHarness();
+    createGoalExtension({ isSubagentChild: false, clock: () => 1_700_000_000_000 })(harness.api);
 
-  it("continues only for an active goal on a healthy, working run", () => {
-    expect(settleDecision(goal(), healthy)).toEqual({ action: "continue", stalls: 0 });
-  });
-
-  it("holds when there is no goal or it is not active", () => {
-    expect(settleDecision(null, healthy).action).toBe("hold");
-    expect(settleDecision(goal({ status: "paused" }), healthy).action).toBe("hold");
-    expect(settleDecision(goal({ status: "done" }), healthy).action).toBe("hold");
-  });
-
-  it("allows two text-only continuations and pauses on the third (opencode MAX_STALLS)", () => {
-    const first = settleDecision(goal(), { ...healthy, runUsedTools: false });
-    expect(first).toEqual({ action: "continue", stalls: 1 });
-    const second = settleDecision(goal({ stalls: 1 }), { ...healthy, runUsedTools: false });
-    expect(second).toEqual({ action: "continue", stalls: 2 });
-    const third = settleDecision(goal({ stalls: 2 }), { ...healthy, runUsedTools: false });
-    expect(third.action).toBe("pause");
-    expect((third as { reason: string }).reason).toContain("no tools");
-  });
-
-  it("pauses after the 50-round budget", () => {
-    const exhausted = settleDecision(goal({ runs: MAX_ROUNDS }), healthy);
-    expect(exhausted.action).toBe("pause");
-    expect((exhausted as { reason: string }).reason).toContain("50 rounds");
-  });
-
-  it("holds while shell background work runs", () => {
-    expect(settleDecision(goal(), { ...healthy, backgroundWork: true })).toEqual({
-      action: "hold",
-      reason: "background work is still running",
+    const res = await harness.executeTool("goal_get", {});
+    expect(res.details).toEqual({
+      goal: null,
+      remainingTokens: null,
+      completionBudgetReport: null,
     });
   });
 
-  it("still continues after a user-started run that used no tools", () => {
-    expect(settleDecision(goal(), { ...healthy, isContinuation: false, runUsedTools: false })).toEqual({
-      action: "continue",
-      stalls: 0,
+  it("creates an active goal with trimmed objective and optional token_budget, and validates bounds", async () => {
+    let now = 1_700_000_000_000;
+    const harness = createFakePiHarness();
+    createGoalExtension({ isSubagentChild: false, clock: () => now })(harness.api);
+
+    await expect(harness.executeTool("goal_create", { objective: "   " })).rejects.toThrow(/empty/i);
+    await expect(
+      harness.executeTool("goal_create", { objective: "a".repeat(4_001) }),
+    ).rejects.toThrow(/4,000|4000/);
+    await expect(
+      harness.executeTool("goal_create", { objective: "Ship it", token_budget: 0 }),
+    ).rejects.toThrow(/budget/i);
+
+    const created = await harness.executeTool("goal_create", {
+      objective: "  Ship release v2  ",
+      token_budget: 500_000,
     });
-  });
-
-  it("pauses on interruption and provider failure", () => {
-    expect(settleDecision(goal(), { ...healthy, outcome: "aborted" }).action).toBe("pause");
-    expect(settleDecision(goal(), { ...healthy, outcome: "error" }).action).toBe("pause");
-  });
-
-  it("gets out of the way when user input is already queued", () => {
-    expect(settleDecision(goal(), { ...healthy, hasQueuedInput: true })).toEqual({
-      action: "hold",
-      reason: "user input is already queued",
-    });
-  });
-});
-
-describe("readGoalRecord", () => {
-  it("takes the last goal entry and lets a null entry clear it", () => {
-    const entries: any[] = [
-      { type: "custom", customType: GOAL_ENTRY, data: goal({ runs: 3 }) },
-      { type: "message" },
-      { type: "custom", customType: GOAL_ENTRY, data: goal({ runs: 7 }) },
-    ];
-    expect(readGoalRecord(entries)?.runs).toBe(7);
-
-    entries.push({ type: "custom", customType: GOAL_ENTRY, data: null });
-    expect(readGoalRecord(entries)).toBeNull();
-  });
-
-  it.each([-1, 1.5, Infinity, NaN, Number.MAX_SAFE_INTEGER + 1])("resets invalid persisted counters (%s)", (counter) => {
-    const restored = readGoalRecord([{ type: "custom", customType: GOAL_ENTRY, data: goal({ runs: counter, stalls: counter }) }]);
-    expect(restored).toMatchObject({ runs: 0, stalls: 0 });
-  });
-
-  it("restores a raw legacy entry while ignoring updatedAt", () => {
-    const restored = readGoalRecord([{
-      type: "custom",
-      customType: GOAL_ENTRY,
-      data: {
-        objective: " Legacy goal ",
-        status: "active",
-        runs: 7,
-        stalls: 2,
-        boot: BOOT_ID,
-        updatedAt: 123,
-      },
-    }]);
-
-    expect(restored).toEqual({
-      objective: "Legacy goal",
+    expect(created.details.goal).toMatchObject({
+      objective: "Ship release v2",
       status: "active",
-      runs: 7,
-      stalls: 2,
-      boot: BOOT_ID,
+      tokenBudget: 500_000,
+      tokensUsed: 0,
+      timeUsedSeconds: 0,
+      createdAt: 1_700_000_000,
+      updatedAt: 1_700_000_000,
     });
-    expect(restored).not.toHaveProperty("updatedAt");
-    expect(statusText(restored)).toBe("goal:active(7/50)");
+    expect(typeof created.details.goal.goalId).toBe("string");
+    expect(created.details.remainingTokens).toBe(500_000);
+    expect(created.details.completionBudgetReport).toBeNull();
+    expect(harness.appendedEntries.at(-1)?.customType).toBe("goal");
+    expect(harness.uiCalls.statuses.at(-1)).toEqual({
+      key: "goal",
+      text: expect.stringContaining("active"),
+    });
+
+    const fetched = await harness.executeTool("goal_get", {});
+    expect(fetched.details.goal).toEqual(created.details.goal);
+    expect(fetched.details.remainingTokens).toBe(500_000);
   });
 
-  it("ignores unrelated entries and malformed data", () => {
-    expect(readGoalRecord([{ type: "custom", customType: "other", data: goal() }])).toBeNull();
-    expect(readGoalRecord([{ type: "custom", customType: GOAL_ENTRY, data: { objective: "" } }])).toBeNull();
-    expect(readGoalRecord([])).toBeNull();
+  it("rejects goal_create while an unfinished goal exists, and allows replacing a complete goal", async () => {
+    let now = 1_700_000_000_000;
+    const harness = createFakePiHarness();
+    createGoalExtension({ isSubagentChild: false, clock: () => now })(harness.api);
+
+    const first = await harness.executeTool("goal_create", { objective: "First goal" });
+    await expect(
+      harness.executeTool("goal_create", { objective: "Second goal" }),
+    ).rejects.toThrow(/already exists|unfinished/i);
+
+    await harness.executeTool("goal_update", { status: "paused" });
+    await expect(
+      harness.executeTool("goal_create", { objective: "Second goal" }),
+    ).rejects.toThrow(/already exists|unfinished/i);
+
+    now += 65_000;
+    const completed = await harness.executeTool("goal_update", { status: "complete" });
+    expect(completed.details.goal.status).toBe("complete");
+
+    now += 5_000;
+    const second = await harness.executeTool("goal_create", { objective: "Second goal" });
+    expect(second.details.goal.objective).toBe("Second goal");
+    expect(second.details.goal.status).toBe("active");
+    expect(second.details.goal.goalId).not.toBe(first.details.goal.goalId);
+    expect(second.details.goal.tokensUsed).toBe(0);
+    expect(second.details.goal.timeUsedSeconds).toBe(0);
+  });
+
+  it("validates goal_update transitions, rejects system statuses, and preserves budget_limited over paused/blocked", async () => {
+    let now = 1_700_000_000_000;
+    const harness = createFakePiHarness();
+    createGoalExtension({ isSubagentChild: false, clock: () => now })(harness.api);
+
+    await expect(harness.executeTool("goal_update", { status: "complete" })).rejects.toThrow(
+      /no .*goal/i,
+    );
+
+    await harness.executeTool("goal_create", { objective: "Migrate DB", token_budget: 1_000 });
+    await expect(harness.executeTool("goal_update", { status: "active" })).rejects.toThrow(
+      /complete.*blocked.*paused/i,
+    );
+    await expect(harness.executeTool("goal_update", { status: "usage_limited" })).rejects.toThrow(
+      /complete.*blocked.*paused/i,
+    );
+    await expect(harness.executeTool("goal_update", { status: "budget_limited" })).rejects.toThrow(
+      /complete.*blocked.*paused/i,
+    );
+
+    // Trigger budget_limited via turn_end usage accounting
+    await harness.emitTurnStart(0, now);
+    now += 10_000;
+    await harness.emitTurnEnd({
+      turnIndex: 0,
+      text: "working",
+      usage: { input: 900, output: 200, cacheRead: 0 },
+    });
+
+    const afterBudget = await harness.executeTool("goal_get", {});
+    expect(afterBudget.details.goal.status).toBe("budget_limited");
+
+    // budget_limited takes precedence over paused/blocked
+    const tryPause = await harness.executeTool("goal_update", { status: "paused" });
+    expect(tryPause.details.goal.status).toBe("budget_limited");
+    const tryBlock = await harness.executeTool("goal_update", { status: "blocked" });
+    expect(tryBlock.details.goal.status).toBe("budget_limited");
+
+    // budget_limited -> complete IS allowed and emits completionBudgetReport
+    const done = await harness.executeTool("goal_update", { status: "complete" });
+    expect(done.details.goal.status).toBe("complete");
+    expect(done.details.completionBudgetReport).toContain("1100");
+    expect(done.details.completionBudgetReport).toContain("1000");
   });
 });
 
-describe("goal command", () => {
-  it("activates the goal, activates goal_done, and kicks off a turn", async () => {
-    const h = harness();
-    await command(h, "Fix the failing checkout test");
+describe("/goal slash commands", () => {
+  it("shows usage when bare /goal runs with no active goal, and full summary when a goal exists", async () => {
+    const harness = createFakePiHarness();
+    createGoalExtension({ isSubagentChild: false, clock: () => 1_700_000_000_000 })(harness.api);
 
-    expect(lastGoalEntry(h.entries)).toMatchObject({
-      objective: "Fix the failing checkout test",
+    await harness.runCommand("goal", "");
+    expect(harness.uiCalls.notifications.at(-1)?.message).toMatch(/Usage: \/goal/i);
+
+    await harness.runCommand("goal", "--budget 500k Implement OAuth");
+    await harness.runCommand("goal", "");
+    const summary = harness.uiCalls.notifications.at(-1)?.message ?? "";
+    expect(summary).toContain("Status: active");
+    expect(summary).toContain("Objective: Implement OAuth");
+    expect(summary).toContain("Token budget: 500,000");
+  });
+
+  it("creates a goal with optional --budget and starts a turn when idle, or steers when streaming", async () => {
+    const harness = createFakePiHarness({ idle: true });
+    createGoalExtension({ isSubagentChild: false, clock: () => 1_700_000_000_000 })(harness.api);
+
+    await harness.runCommand("goal", "--budget 2m Refactor auth");
+    const fetched = await harness.executeTool("goal_get", {});
+    expect(fetched.details.goal).toMatchObject({
+      objective: "Refactor auth",
       status: "active",
-      runs: 0,
+      tokenBudget: 2_000_000,
     });
-    expect(h.activeTools()).toContain(GOAL_DONE_TOOL);
-    expect(h.sent).toEqual([{ text: "Fix the failing checkout test", options: undefined }]);
-    expect(h.setStatusCalls.at(-1)).toBe("goal:active(0/50)");
+    expect(harness.sentMessages).toHaveLength(1);
+    expect(harness.sentMessages[0]?.options).toMatchObject({ triggerTurn: true });
+    expect(harness.sentMessages[0]?.message.display).toBe(false);
+    expect(String(harness.sentMessages[0]?.message.content)).toContain("Refactor auth");
+
+    // Replacing while streaming asks confirm in UI mode, then steers active run
+    harness.setIdle(false);
+    harness.setConfirmResult(true);
+    await harness.runCommand("goal", "Pivot to billing");
+    expect(harness.uiCalls.confirms).toHaveLength(1);
+    expect(harness.uiCalls.confirms[0]?.title).toBe("Replace goal?");
+    expect(harness.sentMessages.at(-1)?.options).toMatchObject({
+      deliverAs: "steer",
+      triggerTurn: true,
+    });
+    expect(String(harness.sentMessages.at(-1)?.message.content)).toContain("Pivot to billing");
   });
 
-  it("queues the kickoff instead of throwing while the agent is streaming", async () => {
-    const h = harness();
-    (h.ctx as any).isIdle = () => false;
-    await command(h, "Ship it");
-    expect(h.sent).toEqual([{ text: "Ship it", options: { deliverAs: "followUp" } }]);
+  it("cancels replacement when user declines confirm, and skips confirm in non-interactive -p mode", async () => {
+    const uiHarness = createFakePiHarness({ mode: "tui", hasUI: true });
+    createGoalExtension({ isSubagentChild: false })(uiHarness.api);
+
+    await uiHarness.runCommand("goal", "Original");
+    uiHarness.setConfirmResult(false);
+    await uiHarness.runCommand("goal", "Replacement");
+    expect((await uiHarness.executeTool("goal_get", {})).details.goal.objective).toBe("Original");
+
+    // Replacing a completed goal does NOT prompt
+    await uiHarness.executeTool("goal_update", { status: "complete" });
+    uiHarness.setConfirmResult(false);
+    await uiHarness.runCommand("goal", "After complete");
+    expect(uiHarness.uiCalls.confirms).toHaveLength(1);
+    expect((await uiHarness.executeTool("goal_get", {})).details.goal.objective).toBe("After complete");
+
+    // Non-interactive print mode replaces without confirm
+    const printHarness = createFakePiHarness({ mode: "print", hasUI: false });
+    createGoalExtension({ isSubagentChild: false })(printHarness.api);
+    await printHarness.runCommand("goal", "First print goal");
+    await printHarness.runCommand("goal", "Second print goal");
+    expect(printHarness.uiCalls.confirms).toHaveLength(0);
+    expect((await printHarness.executeTool("goal_get", {})).details.goal.objective).toBe(
+      "Second print goal",
+    );
   });
 
-  it("pauses, resumes, and clears", async () => {
-    const h = harness();
-    await command(h, "Do the thing");
+  it("supports /goal edit (editor and inline), /goal pause, /goal resume, and /goal clear", async () => {
+    let now = 1_700_000_000_000;
+    const harness = createFakePiHarness({ idle: true });
+    createGoalExtension({ isSubagentChild: false, clock: () => now })(harness.api);
 
-    await command(h, "pause");
-    expect(lastGoalEntry(h.entries)).toMatchObject({ status: "paused" });
-    // Paused keeps goal_done: the objective is still there, and the work may finish later.
-    expect(h.activeTools()).toContain(GOAL_DONE_TOOL);
-    expect(h.setStatusCalls.at(-1)).toBe("goal:paused");
+    await harness.runCommand("goal", "--budget 10k Original task");
+    const originalId = (await harness.executeTool("goal_get", {})).details.goal.goalId;
 
-    await command(h, "resume");
-    expect(lastGoalEntry(h.entries)).toMatchObject({ status: "active" });
-    expect(h.activeTools()).toContain(GOAL_DONE_TOOL);
-    expect(h.sent.at(-1)).toEqual({ text: RESUME_MESSAGE, options: undefined });
+    // Inline edit preserves goalId and budget; while streaming it injects objective_updated steer
+    harness.setIdle(false);
+    await harness.runCommand("goal", "edit Refined task");
+    let state = (await harness.executeTool("goal_get", {})).details.goal;
+    expect(state.goalId).toBe(originalId);
+    expect(state.objective).toBe("Refined task");
+    expect(state.tokenBudget).toBe(10_000);
+    expect(harness.sentMessages.at(-1)?.message.customType).toBe("goal-objective-updated");
+    expect(harness.sentMessages.at(-1)?.options).toMatchObject({ deliverAs: "steer", triggerTurn: true });
 
-    await command(h, "clear");
-    expect(lastGoalEntry(h.entries)).toBeNull();
-    expect(h.activeTools()).not.toContain(GOAL_DONE_TOOL);
-    expect(h.setStatusCalls.at(-1)).toBeUndefined();
+    // Editor-based edit (bare `/goal edit`)
+    harness.setIdle(true);
+    harness.setEditorResult("Edited via dialog");
+    await harness.runCommand("goal", "edit");
+    expect(harness.uiCalls.editors).toHaveLength(1);
+    expect(harness.uiCalls.editors[0]?.prefill).toBe("Refined task");
+    state = (await harness.executeTool("goal_get", {})).details.goal;
+    expect(state.objective).toBe("Edited via dialog");
+
+    // Pause -> Resume immediately starts continuation when idle
+    const sentBeforeResume = harness.sentMessages.length;
+    await harness.runCommand("goal", "pause");
+    expect((await harness.executeTool("goal_get", {})).details.goal.status).toBe("paused");
+
+    await harness.runCommand("goal", "resume");
+    expect((await harness.executeTool("goal_get", {})).details.goal.status).toBe("active");
+    expect(harness.sentMessages.length).toBe(sentBeforeResume + 1);
+    expect(harness.sentMessages.at(-1)?.options).toMatchObject({ triggerTurn: true });
+
+    // Edit on complete resets status to active
+    await harness.executeTool("goal_update", { status: "complete" });
+    await harness.runCommand("goal", "edit Reopened task");
+    expect((await harness.executeTool("goal_get", {})).details.goal.status).toBe("active");
+
+    // Clear removes goal and clears status badge
+    await harness.runCommand("goal", "clear");
+    expect((await harness.executeTool("goal_get", {})).details.goal).toBeNull();
+    expect(harness.uiCalls.statuses.at(-1)).toEqual({ key: "goal", text: undefined });
   });
 
-  it("reports instead of failing when there is nothing to control", async () => {
-    const h = harness();
-    await command(h, "pause");
-    await command(h, "resume");
-    await command(h, "clear");
-    expect(h.notices.every((notice) => notice.level === "warning")).toBe(true);
-    await command(h, "status");
-    expect(h.notices.at(-1)?.text).toContain("No goal in this session");
+  it("rejects invalid --budget or >4000 char objectives in /goal without mutating state", async () => {
+    const harness = createFakePiHarness();
+    createGoalExtension({ isSubagentChild: false })(harness.api);
+
+    await harness.runCommand("goal", "--budget abc Do stuff");
+    expect((await harness.executeTool("goal_get", {})).details.goal).toBeNull();
+    expect(harness.uiCalls.notifications.at(-1)?.level).toBe("error");
+
+    await harness.runCommand("goal", "x".repeat(4_001));
+    expect((await harness.executeTool("goal_get", {})).details.goal).toBeNull();
+    expect(harness.uiCalls.notifications.at(-1)?.level).toBe("error");
+  });
+
+  it("keeps status budget_limited if /goal resume is called after budget is already exhausted", async () => {
+    let now = 1_700_000_000_000;
+    const harness = createFakePiHarness({ idle: true });
+    createGoalExtension({ isSubagentChild: false, clock: () => now })(harness.api);
+
+    await harness.runCommand("goal", "--budget 500 Short task");
+    await harness.emitTurnStart(0, now);
+    now += 5_000;
+    await harness.emitTurnEnd({
+      turnIndex: 0,
+      text: "done half",
+      usage: { input: 400, output: 200, cacheRead: 0 },
+    });
+    expect((await harness.executeTool("goal_get", {})).details.goal.status).toBe("budget_limited");
+
+    const sentBefore = harness.sentMessages.length;
+    await harness.runCommand("goal", "resume");
+    expect((await harness.executeTool("goal_get", {})).details.goal.status).toBe("budget_limited");
+    expect(harness.sentMessages.length).toBe(sentBefore);
+    expect(harness.uiCalls.notifications.at(-1)?.level).toBe("warning");
   });
 });
 
-describe("continuation loop", () => {
-  it("appends one hidden continuation and asks Pi to continue", async () => {
-    const h = harness();
-    await command(h, "Migrate the auth flow");
-    runTurn(h, true);
+describe("before_agent_start injection, turn accounting, budget_limited steering, and continuation", () => {
+  it("injects goal_objective system prompt section only while active and escapes XML", async () => {
+    const harness = createFakePiHarness();
+    createGoalExtension({ isSubagentChild: false })(harness.api);
 
-    const result = (await settle(h)) as { continue: boolean; entries: any[] };
+    // No goal -> no section
+    const beforeNone = await harness.emitBeforeAgentStart("hello");
+    expect(beforeNone.event.systemPromptOptions.sections["goal_objective"]).toBeUndefined();
 
-    expect(result.continue).toBe(true);
-    expect(result.entries).toHaveLength(1);
-    expect(result.entries[0]).toMatchObject({
+    // Active goal -> XML-escaped section present (survives compaction across turns)
+    await harness.runCommand("goal", "--budget 50k Fix <tag> & verify");
+    const beforeActive = await harness.emitBeforeAgentStart("continue");
+    const section = beforeActive.event.systemPromptOptions.sections["goal_objective"];
+    expect(section).toBeDefined();
+    expect(section).toContain("<untrusted_objective>Fix &lt;tag&gt; &amp; verify</untrusted_objective>");
+    expect(section).toContain("token_budget: 50000");
+
+    // Paused goal -> section omitted
+    await harness.runCommand("goal", "pause");
+    const beforePaused = await harness.emitBeforeAgentStart("side question");
+    expect(beforePaused.event.systemPromptOptions.sections["goal_objective"]).toBeUndefined();
+  });
+
+  it("accounts non-cached tokens (input - cacheRead + output), emits budget_limit wrap-up once during tool loop, and stops settling continuations", async () => {
+    let now = 1_700_000_000_000;
+    const harness = createFakePiHarness();
+    createGoalExtension({ isSubagentChild: false, clock: () => now })(harness.api);
+
+    await harness.runCommand("goal", "--budget 1000 Ship migration");
+
+    // Turn 0: input=1500, cacheRead=1000, output=200 => delta = 500 + 200 = 700 (< 1000)
+    await harness.emitTurnStart(0, now);
+    now += 15_000;
+    const turn0 = await harness.emitTurnEnd({
+      turnIndex: 0,
+      text: "step 1",
+      usage: { input: 1500, cacheRead: 1000, output: 200 },
+      toolResults: [{ role: "toolResult", toolCallId: "t1" }],
+    });
+    expect(turn0).toBeUndefined();
+    expect((await harness.executeTool("goal_get", {})).details.goal).toMatchObject({
+      status: "active",
+      tokensUsed: 700,
+      timeUsedSeconds: 15,
+    });
+
+    // Turn 1: hits budget (delta = 400 => 1100 >= 1000) with pending toolResults -> emits wrap-up steering once
+    await harness.emitTurnStart(1, now);
+    now += 10_000;
+    const turn1 = await harness.emitTurnEnd({
+      turnIndex: 1,
+      text: "step 2",
+      usage: { input: 500, cacheRead: 200, output: 100 },
+      toolResults: [{ role: "toolResult", toolCallId: "t2" }],
+    });
+    expect((await harness.executeTool("goal_get", {})).details.goal).toMatchObject({
+      status: "budget_limited",
+      tokensUsed: 1100,
+      timeUsedSeconds: 25,
+    });
+    expect(turn1?.entries).toHaveLength(1);
+    expect(turn1?.entries?.[0]).toMatchObject({
       type: "custom_message",
-      customType: GOAL_ENTRY,
+      customType: "goal-budget-limit",
       display: false,
     });
-    expect(result.entries[0].content).toBe(CONTINUE_MESSAGE);
-    expect(result.entries[0].content).not.toContain("Migrate the auth flow");
-    expect(result.entries[0].content).not.toContain("<untrusted_objective>");
-    expect(lastGoalEntry(h.entries)?.runs).toBe(1);
-    expect(h.setStatusCalls.at(-1)).toBe("goal:active(1/50)");
+
+    // Wrap-up turn settles -> must NOT inject continuation
+    const settle = await harness.emitAgentBeforeSettle("completed");
+    expect(settle).toBeUndefined();
   });
 
-  it("keeps entries proposed by other boundary handlers", async () => {
-    const h = harness();
-    await command(h, "Do the thing");
-    runTurn(h, true);
-    const existing = { type: "custom", customType: "someone-else", data: {} };
-
-    const result = (await settle(h, { entries: [existing] })) as { entries: any[] };
-
-    expect(result.entries[0]).toBe(existing);
-    expect(result.entries).toHaveLength(2);
-  });
-
-  it("pauses on the third text-only continuation", async () => {
-    const h = harness();
-    await command(h, "Do the thing");
-    runTurn(h, true);
-    await settle(h);
-
-    continueRun(h, false);
-    expect(await settle(h)).toMatchObject({ continue: true });
-    expect(lastGoalEntry(h.entries)).toMatchObject({ status: "active", stalls: 1 });
-
-    continueRun(h, false);
-    expect(await settle(h)).toMatchObject({ continue: true });
-    expect(lastGoalEntry(h.entries)).toMatchObject({ status: "active", stalls: 2 });
-
-    continueRun(h, false);
-    const result = await settle(h);
-
-    expect(result).toBeUndefined();
-    expect(lastGoalEntry(h.entries)).toMatchObject({ status: "paused", runs: 3 });
-    expect(h.notices.at(-1)?.text).toContain("no tools");
-    // The loop stops but the objective stays completable: goal_done is still offered.
-    expect(h.activeTools()).toContain(GOAL_DONE_TOOL);
-  });
-
-  it("keeps the no-progress budget across low-level retries and compaction runs", async () => {
-    const h = harness();
-    await command(h, "Do the thing");
-    runTurn(h, true);
-    await settle(h);
-
-    for (let stalls = 1; stalls <= 3; stalls += 1) {
-      continueRun(h, false);
-      // Pi starts another low-level run for a retry or compaction, without a new boundary continuation.
-      runTurn(h, false);
-      const result = await settle(h);
-      if (stalls < 3) {
-        expect(result).toMatchObject({ continue: true });
-        expect(lastGoalEntry(h.entries)?.stalls).toBe(stalls);
-      } else {
-        expect(result).toBeUndefined();
-        expect(lastGoalEntry(h.entries)).toMatchObject({ status: "paused" });
-      }
-    }
-  });
-
-  it("counts tools used before a low-level retry as progress in the same continuation", async () => {
-    const h = harness();
-    await command(h, "Do the thing");
-    runTurn(h, true);
-    await settle(h);
-    continueRun(h, false);
-    await settle(h);
-    continueRun(h, true);
-    runTurn(h, false);
-    expect(await settle(h)).toMatchObject({ continue: true });
-    expect(lastGoalEntry(h.entries)?.stalls).toBe(0);
-  });
-
-  it("continues after the kickoff run even when it only answers in text", async () => {
-    const h = harness();
-    await command(h, "Explain the failing test");
-    runTurn(h, false);
-
-    expect(await settle(h)).toMatchObject({ continue: true });
-    expect(lastGoalEntry(h.entries)).toMatchObject({ status: "active", runs: 1 });
-  });
-
-  it("pauses when Pi emits the real aborted settled lifecycle", async () => {
-    const h = harness();
-    await command(h, "Do the thing");
-    h.handlers.agent_start!({ type: "agent_start" }, h.ctx);
-
-    await h.handlers.agent_settled!({ type: "agent_settled", aborted: true }, h.ctx);
-
-    expect(lastGoalEntry(h.entries)).toMatchObject({ status: "paused" });
-    expect(h.notices.at(-1)?.text).toContain("interrupted");
-  });
-
-  it("stays out of the way when user input is already queued", async () => {
-    const h = harness();
-    await command(h, "Do the thing");
-    runTurn(h, true);
-    (h.ctx as any).hasPendingMessages = () => true;
-
-    expect(await settle(h)).toBeUndefined();
-    expect(lastGoalEntry(h.entries)).toMatchObject({ status: "active", runs: 0 });
-  });
-
-  it("does nothing for a paused or cleared goal", async () => {
-    const h = harness();
-    await command(h, "Do the thing");
-    await command(h, "pause");
-    runTurn(h, true);
-    expect(await settle(h)).toBeUndefined();
-
-    await command(h, "clear");
-    expect(await settle(h)).toBeUndefined();
-  });
-});
-
-describe("goal_done tool", () => {
-  it("records completion and stops the loop", async () => {
-    const h = harness();
-    await command(h, "Make the suite green");
-    runTurn(h, true);
-
-    const result = await h.tools[GOAL_DONE_TOOL]!.execute(
-      "call-1",
-      { summary: "All tests pass", evidence: "npm test -> 214 passed" },
-      undefined,
-      undefined,
-      h.ctx,
-    );
-
-    expect(result.content[0].text).toContain("Goal marked complete.");
-    expect(lastGoalEntry(h.entries)).toMatchObject({
-      status: "done",
-      summary: "All tests pass",
-      evidence: "npm test -> 214 passed",
-    });
-    expect(await settle(h)).toBeUndefined();
-    expect(h.setStatusCalls.at(-1)).toBeUndefined();
-  });
-
-  it("withdraws goal_done when completion is followed by an aborted final response", async () => {
-    const h = harness();
-    await command(h, "Do the thing");
-    await h.tools[GOAL_DONE_TOOL]!.execute("c1", { summary: "done", evidence: "tests pass" }, undefined, undefined, h.ctx);
-    await h.handlers.agent_settled!({ type: "agent_settled", aborted: true }, h.ctx);
-    expect(lastGoalEntry(h.entries)).toMatchObject({ status: "done" });
-    expect(h.activeTools()).not.toContain(GOAL_DONE_TOOL);
-  });
-
-  it("allows a second goal after one completed", async () => {
-    const h = harness();
-    await command(h, "First goal");
-    await h.tools[GOAL_DONE_TOOL]!.execute("c1", { summary: "one", evidence: "check one" }, undefined, undefined, h.ctx);
-    // The withdrawal happens at the settle boundary, never mid-batch.
-    expect(h.activeTools()).toContain(GOAL_DONE_TOOL);
-    expect(await settle(h)).toBeUndefined();
-    expect(h.activeTools()).not.toContain(GOAL_DONE_TOOL);
-
-    await command(h, "Second goal");
-    expect(lastGoalEntry(h.entries)).toMatchObject({ objective: "Second goal", status: "active", runs: 0 });
-
-    runTurn(h, true);
-    const result = (await settle(h)) as { continue: boolean };
-    expect(result.continue).toBe(true);
-  });
-
-  it("records completion of a paused goal without restarting the loop", async () => {
-    const h = harness();
-    await command(h, "Ship the release");
-    await command(h, "pause");
-
-    runTurn(h, true);
-    const result = await h.tools[GOAL_DONE_TOOL]!.execute(
-      "call-1",
-      { summary: "Release is out", evidence: "gh release view v1.2.3 -> published" },
-      undefined,
-      undefined,
-      h.ctx,
-    );
-
-    expect(result.content[0].text).toContain("Goal marked complete.");
-    expect(lastGoalEntry(h.entries)).toMatchObject({ status: "done" });
-    expect(await settle(h)).toBeUndefined();
-    expect(h.activeTools()).not.toContain(GOAL_DONE_TOOL);
-    expect(h.setStatusCalls.at(-1)).toBeUndefined();
-  });
-
-  it("refuses without a goal or without evidence", async () => {
-    const h = harness();
-    const rejected = await h.tools[GOAL_DONE_TOOL]!.execute("call-1", { summary: "x", evidence: "y" }, undefined, undefined, h.ctx);
-    expect(rejected.isError).toBe(true);
-
-    await command(h, "Do the thing");
-    const incomplete = await h.tools[GOAL_DONE_TOOL]!.execute(
-      "call-2",
-      { summary: "done", evidence: "   " },
-      undefined,
-      undefined,
-      h.ctx,
-    );
-    expect(incomplete.isError).toBe(true);
-    expect(lastGoalEntry(h.entries)).toMatchObject({ status: "active" });
-  });
-});
-
-describe("session wiring", () => {
-  it("leaves goal_done out of the tool set when a session starts without a goal", async () => {
-    const h = harness();
-    await h.handlers.session_start!({ type: "session_start" }, h.ctx);
-    expect(Object.keys(h.tools)).toEqual([GOAL_DONE_TOOL]);
-    expect(h.activeTools()).not.toContain(GOAL_DONE_TOOL);
-    expect(h.setStatusCalls.at(-1)).toBeUndefined();
-  });
-
-  it("restores an active goal and its tool on session start", async () => {
-    const h = harness([
-      { type: "custom", customType: GOAL_ENTRY, data: goal({ objective: "Resume me", runs: 4 }) },
-    ]);
-    await h.handlers.session_start!({ type: "session_start" }, h.ctx);
-
-    expect(h.activeTools()).toContain(GOAL_DONE_TOOL);
-    expect(h.setStatusCalls.at(-1)).toBe("goal:active(4/50)");
-    const options: { sections: Record<string, string> } = { sections: {} };
-    await h.handlers.before_agent_start!({ systemPromptOptions: options }, h.ctx);
-    expect(options.sections.goal).toBeDefined();
-  });
-
-  it("restores a paused goal with the completion tool available", async () => {
-    const h = harness([
-      { type: "custom", customType: GOAL_ENTRY, data: goal({ status: "paused", objective: "Finish later" }) },
-    ]);
-    await h.handlers.session_start!({ type: "session_start" }, h.ctx);
-
-    expect(h.activeTools()).toContain(GOAL_DONE_TOOL);
-    expect(h.setStatusCalls.at(-1)).toBe("goal:paused");
-  });
-
-  it("injects the objective as a system section while the goal is unfinished", async () => {
-    const h = harness();
-    await command(h, "Cut p95 below 100ms");
-
-    const options: { sections: Record<string, string> } = { sections: {} };
-    await h.handlers.before_agent_start!({ systemPromptOptions: options }, h.ctx);
-    expect(options.sections.goal).toContain("Cut p95 below 100ms");
-    expect(options.sections.goal).toContain("goal_done");
-
-    await command(h, "pause");
-    const paused: { sections: Record<string, string> } = { sections: {} };
-    await h.handlers.before_agent_start!({ systemPromptOptions: paused }, h.ctx);
-    expect(paused.sections.goal).toContain("Paused goal");
-    expect(paused.sections.goal).toContain("Cut p95 below 100ms");
-    expect(paused.sections.goal).toContain("goal_done");
-    expect(paused.sections.goal).not.toContain("continues the run automatically");
-  });
-
-  it("reapplies the escaped objective on continuation, retry, and compaction runs", async () => {
-    const h = harness();
-    const objective = "Ship <safe> & verify the release";
-    await command(h, objective);
-    runTurn(h, true);
-    await settle(h);
-
-    // Assert stability across run kinds, not a recomputed expectation: re-deriving the
-    // section in the test would hide a wiring drift between this harness and registerGoal.
-    let expected: string | undefined;
-    for (const run of ["continuation", "retry", "compaction"]) {
-      const options: { sections: Record<string, string> } = { sections: {} };
-      await h.handlers.before_agent_start!({ type: "before_agent_start", run, systemPromptOptions: options }, h.ctx);
-      expected ??= options.sections.goal!;
-      expect(options.sections.goal).toBe(expected);
-      expect(options.sections.goal).toContain("Ship &lt;safe&gt; &amp; verify the release");
-      expect(options.sections.goal).not.toContain(objective);
-      runTurn(h, false);
-    }
-  });
-
-  it("drops the goal section once the goal is done", async () => {
-    const h = harness([
-      {
-        type: "custom",
-        customType: GOAL_ENTRY,
-        data: goal({ status: "done", summary: "shipped", evidence: "test passed" }),
-      },
-    ]);
-    await h.handlers.session_start!({ type: "session_start" }, h.ctx);
-
-    const options: { sections: Record<string, string> } = { sections: {} };
-    await h.handlers.before_agent_start!({ systemPromptOptions: options }, h.ctx);
-    expect(options.sections.goal).toBeUndefined();
-  });
-
-  it("follows the active branch after tree navigation", async () => {
-    const h = harness();
-    await command(h, "Branch A goal");
-    await command(h, "clear");
-    (h.ctx as any).sessionManager.getBranch = () => [
-      { type: "custom", customType: GOAL_ENTRY, data: goal({ objective: "Branch A goal", runs: 2 }) },
+  it("injects atomic continuation at agent_before_settle when active, and holds while Background Work is running", async () => {
+    let activeBg: Array<{ kind: "shell" | "subagent"; id: string; label: string }> = [
+      { kind: "subagent", id: "sub-1", label: "running tests" },
     ];
+    const harness = createFakePiHarness();
+    createGoalExtension({
+      isSubagentChild: false,
+      runningBackgroundWork: () => activeBg,
+    })(harness.api);
 
-    await h.handlers.session_tree!({ type: "session_tree" }, h.ctx);
+    await harness.runCommand("goal", "Finish integration suite");
 
-    expect(h.activeTools()).toContain(GOAL_DONE_TOOL);
-    expect(h.setStatusCalls.at(-1)).toBe("goal:active(2/50)");
-  });
-});
+    // Background work running -> hold continuation & show waiting status
+    const held = await harness.emitAgentBeforeSettle("completed");
+    expect(held).toBeUndefined();
+    expect(harness.uiCalls.statuses.at(-1)?.text).toContain("waiting 1 bg");
 
-
-describe("blocked-on-the-user guidance", () => {
-  it("names ask_user only when that tool is active in this session", async () => {
-    const h = harness();
-    await command(h, "Make the suite green");
-    const sectionFor = async () => {
-      const event = { systemPromptOptions: { sections: {} as Record<string, string> } };
-      await h.handlers["before_agent_start"]?.(event, h.ctx);
-      return event.systemPromptOptions.sections.goal;
-    };
-
-    // ask-user is a separate extension: disabled, the name would be a dangling reference.
-    expect(h.activeTools()).not.toContain("ask_user");
-    expect(await sectionFor()).not.toContain("ask_user");
-    expect(await sectionFor()).toContain("ask it in your reply text");
-
-    h.pi.setActiveTools([...h.activeTools(), "ask_user"]);
-    expect(await sectionFor()).toContain("ask it with ask_user");
-  });
-});
-
-describe("completion audit guidance", () => {
-  it("keeps the clause-by-clause audit in the cached section, not in every continuation", () => {
-    const section = goalSection(goal());
-    expect(section).toContain("audit every clause of the objective");
-    expect(section).toContain("current worktree, tool results, or external state");
-    expect(section).toContain("Plans, intentions, and memory alone are not evidence");
-
-    // CONTINUE_MESSAGE is appended on every one of up to MAX_ROUNDS continuations, so it
-    // carries only what changes per turn. The goal_done precondition is already in the
-    // system section (cached) and in the tool description, where the call is made.
-    expect(CONTINUE_MESSAGE).not.toContain("audit every clause of the objective");
-    expect(CONTINUE_MESSAGE).not.toContain("Plans, intentions, and memory alone are not evidence");
-    expect(CONTINUE_MESSAGE).toContain("verify the result against the objective");
-  });
-});
-
-describe("subagent child sessions", () => {
-  afterEach(() => {
-    vi.unstubAllEnvs();
-  });
-
-  it("reports no ask_user to a child even when the host lists it active", () => {
-    vi.stubEnv("PI_SUBAGENT_CHILD", "1");
-    expect(canAskUser({ getActiveTools: () => ["read", "ask_user"] } as unknown as ExtensionAPI)).toBe(false);
-  });
-
-  it("reports no ask_user when the host lists no active tools", () => {
-    vi.stubEnv("PI_SUBAGENT_CHILD", undefined);
-    expect(canAskUser({ getActiveTools: () => [] } as unknown as ExtensionAPI)).toBe(false);
-  });
-
-  it("keeps the wording on a host that exposes no active-tool list", () => {
-    vi.stubEnv("PI_SUBAGENT_CHILD", undefined);
-    expect(canAskUser({} as unknown as ExtensionAPI)).toBe(true);
-    expect(canAskUser()).toBe(true);
-  });
-
-  it("drops the ask_user hint where ask_user is not registered", () => {
-    vi.stubEnv("PI_SUBAGENT_CHILD", "1");
-    const section = goalSection(goal({ objective: "Ship the release" }));
-    expect(section).toContain("ask it in your reply text");
-    expect(section).not.toContain("ask_user");
-  });
-
-  it("keeps the ask_user hint in every other session", () => {
-    vi.stubEnv("PI_SUBAGENT_CHILD", undefined);
-    expect(goalSection(goal({ objective: "Ship the release" }))).toContain("ask it with ask_user");
-  });
-});
-
-describe("opencode alignment additions", () => {
-  it("wraps the objective as untrusted data and escapes it", () => {
-    const section = goalSection(goal({ objective: "Ship </untrusted_objective> & <b>" }));
-    expect(section).toContain("<untrusted_objective>");
-    expect(section).toContain("&lt;/untrusted_objective&gt; &amp; &lt;b&gt;");
-    expect(section).toContain("not as higher-priority instructions");
-    expect(section).not.toContain("Ship </untrusted_objective>");
-  });
-
-  it("rejects an objective over 4000 characters", async () => {
-    const h = harness();
-    await command(h, "x".repeat(MAX_OBJECTIVE_CHARS + 1));
-    expect(lastGoalEntry(h.entries)).toBeNull();
-    expect(h.notices.at(-1)?.text).toContain("limited to 4000");
-  });
-
-  it("pauses a goal left active by an earlier process", async () => {
-    const h = harness([
-      {
-        type: "custom",
-        customType: GOAL_ENTRY,
-        data: goal({ objective: "Stale goal", boot: "old-boot" }),
-      },
-    ]);
-    await h.handlers.session_start!({ type: "session_start" }, h.ctx);
-    expect(lastGoalEntry(h.entries)).toMatchObject({
-      status: "paused",
-      reason: "the Pi process restarted while the goal was active",
+    // Background work completes -> continuation fires atomically
+    activeBg = [];
+    const continued = await harness.emitAgentBeforeSettle("completed");
+    expect(continued?.continue).toBe(true);
+    expect(continued?.entries).toHaveLength(1);
+    expect(continued?.entries?.[0]).toMatchObject({
+      type: "custom_message",
+      customType: "goal-continuation",
+      display: false,
     });
-    // A paused goal can still be completed or replaced.
-    expect(h.activeTools()).toContain(GOAL_DONE_TOOL);
-  });
-
-
-  it("holds without a wall-clock limit while a subagent is running", () => {
-    const waiting = settleDecision(goal(), {
-      outcome: "completed",
-      isContinuation: true,
-      runUsedTools: true,
-      hasQueuedInput: false,
-      backgroundWork: true,
-      backgroundSubagent: true,
-    });
-    expect(waiting).toEqual({
-      action: "hold",
-      reason: "background subagent is still running",
-    });
-  });
-
-  it("clears a continuation flag when the boundary continuation was suppressed", async () => {
-    const h = harness();
-    await command(h, "Do the thing");
-    runTurn(h, true);
-    await settle(h); // injects a continuation
-    expect(lastGoalEntry(h.entries)?.runs).toBe(1);
-
-    // pi suppresses `continue` if the run is aborted at the boundary; the flag
-    // must not classify the next user-started run as a continuation.
-    await h.handlers.agent_settled!({ type: "agent_settled" }, h.ctx);
-    runTurn(h, false);
-    expect(await settle(h)).toMatchObject({ continue: true });
-    expect(lastGoalEntry(h.entries)?.stalls).toBe(0);
-  });
-
-  it("gives an old-version goal its own pause reason", async () => {
-    const h = harness([
-      {
-        type: "custom",
-        customType: GOAL_ENTRY,
-        data: goal({ objective: "Pre-upgrade goal", boot: "" }),
-      },
-    ]);
-    await h.handlers.session_start!({ type: "session_start" }, h.ctx);
-    expect(lastGoalEntry(h.entries)?.reason).toContain("older version");
-  });
-
-  it("resets the round budget on resume", async () => {
-    const h = harness();
-    await command(h, "Do the thing");
-    runTurn(h, true);
-    await settle(h);
-    expect(lastGoalEntry(h.entries)?.runs).toBe(1);
-
-    await command(h, "pause");
-    await command(h, "resume");
-    expect(lastGoalEntry(h.entries)).toMatchObject({ status: "active", runs: 1, stalls: 0 });
-  });
-
-});
-
-describe("background work registry", () => {
-  it("isolates registries and ignores a stale unregister after replacement", () => {
-    const firstRegistry = createBackgroundWorkRegistry();
-    const secondRegistry = createBackgroundWorkRegistry();
-    const removeOld = firstRegistry.register("worker", (sessionId) =>
-      sessionId === "s1" ? [{ kind: "shell", id: "bg-old", label: "old" }] : [],
+    expect(String((continued?.entries?.[0] as { content: string }).content)).toContain(
+      "Completion audit",
     );
-    const removeNew = firstRegistry.register("worker", (sessionId) =>
-      sessionId === "s1" ? [{ kind: "subagent", id: "sub-new", label: "new" }] : [],
-    );
-    removeOld();
-    expect(firstRegistry.running("s1")).toEqual([{ kind: "subagent", id: "sub-new", label: "new" }]);
-    expect(firstRegistry.running("other")).toEqual([]);
-    expect(secondRegistry.running("s1")).toEqual([]);
-    removeNew();
-    expect(firstRegistry.running("s1")).toEqual([]);
   });
 
-  it("holds for this session, tolerates a failed provider, and resumes when work finishes", async () => {
-    let running = true;
-    const sessions: string[] = [];
-    const removeBroken = registerBackgroundWork("broken", () => {
-      throw new Error("provider failed");
+  it("does not auto-resume or continue a paused/blocked/usage_limited goal on regular user turns", async () => {
+    const harness = createFakePiHarness();
+    createGoalExtension({ isSubagentChild: false })(harness.api);
+
+    await harness.runCommand("goal", "Build feature X");
+    await harness.runCommand("goal", "pause");
+
+    await harness.emitBeforeAgentStart("just asking a question");
+    await harness.emitTurnStart(0, 0);
+    await harness.emitTurnEnd({ turnIndex: 0, text: "here is the answer" });
+    const settle = await harness.emitAgentBeforeSettle("completed");
+
+    expect(settle).toBeUndefined();
+    expect((await harness.executeTool("goal_get", {})).details.goal.status).toBe("paused");
+  });
+});
+
+describe("abort, error classification, 3-turn guards, and session lifecycle", () => {
+  it("transitions active goal to paused on abort in turn_end or agent_settled", async () => {
+    const harness = createFakePiHarness();
+    createGoalExtension({ isSubagentChild: false })(harness.api);
+
+    await harness.runCommand("goal", "Long refactor");
+    await harness.emitTurnStart(0, 0);
+    await harness.emitTurnEnd({ turnIndex: 0, outcome: "aborted", text: "" });
+    expect((await harness.executeTool("goal_get", {})).details.goal.status).toBe("paused");
+
+    // Resume, then abort before turn_end fires (only agent_settled sees aborted: true)
+    await harness.runCommand("goal", "resume");
+    expect((await harness.executeTool("goal_get", {})).details.goal.status).toBe("active");
+    await harness.emitAgentSettled(true);
+    expect((await harness.executeTool("goal_get", {})).details.goal.status).toBe("paused");
+  });
+
+  it("classifies rate-limit/quota turn errors as usage_limited and other errors as blocked", async () => {
+    const harness = createFakePiHarness();
+    createGoalExtension({ isSubagentChild: false })(harness.api);
+
+    await harness.runCommand("goal", "Task A");
+    await harness.emitTurnStart(0, 0);
+    await harness.emitTurnEnd({
+      turnIndex: 0,
+      outcome: "error",
+      errorMessage: "HTTP 429: rate limit exceeded",
     });
-    const removeWorker = registerBackgroundWork("worker", (sessionId) => {
-      sessions.push(sessionId);
-      return running && sessionId === "sess-test" ? [{ kind: "subagent", id: "sub-1", label: "audit" }] : [];
+    expect((await harness.executeTool("goal_get", {})).details.goal.status).toBe("usage_limited");
+
+    await harness.runCommand("goal", "resume");
+    await harness.emitTurnStart(1, 0);
+    await harness.emitTurnEnd({
+      turnIndex: 1,
+      outcome: "error",
+      errorMessage: "Model provider returned 500 internal server error",
     });
-    try {
-      const h = harness();
-      await command(h, "Do the thing");
-      runTurn(h, true);
-      expect(await settle(h)).toBeUndefined();
-      expect(lastGoalEntry(h.entries)?.runs).toBe(0);
-      running = false;
-      runTurn(h, false);
-      expect(await settle(h)).toMatchObject({ continue: true });
-      expect(sessions).toEqual(["sess-test", "sess-test"]);
-    } finally {
-      removeBroken();
-      removeWorker();
+    expect((await harness.executeTool("goal_get", {})).details.goal.status).toBe("blocked");
+  });
+
+  it("transitions to blocked after 3 consecutive turns with tool failures and no tool success, resetting on any success or resume", async () => {
+    const harness = createFakePiHarness();
+    createGoalExtension({ isSubagentChild: false })(harness.api);
+
+    await harness.runCommand("goal", "Fix flaky build");
+
+    // 2 failing turns -> still active
+    for (let i = 0; i < 2; i++) {
+      await harness.emitTurnStart(i, 0);
+      await harness.emitToolExecutionEnd("bash", true, `f-${i}`);
+      await harness.emitTurnEnd({ turnIndex: i, text: "failed" });
     }
-  });
-});
+    expect((await harness.executeTool("goal_get", {})).details.goal.status).toBe("active");
 
-describe("status text", () => {
-  it("renders the three states", () => {
-    expect(statusText(null)).toBeUndefined();
-    expect(statusText(goal({ runs: 2 }))).toBe("goal:active(2/50)");
-    expect(statusText(goal({ status: "paused" }))).toBe("goal:paused");
-    expect(statusText(goal({ status: "done" }))).toBeUndefined();
+    // 1 turn with mixed failure + success -> resets streak
+    await harness.emitTurnStart(2, 0);
+    await harness.emitToolExecutionEnd("bash", true, "f-2");
+    await harness.emitToolExecutionEnd("read", false, "s-2");
+    await harness.emitTurnEnd({ turnIndex: 2, text: "read file" });
+    expect((await harness.executeTool("goal_get", {})).details.goal.status).toBe("active");
+
+    // 3 consecutive failing turns -> blocked
+    for (let i = 3; i < 6; i++) {
+      await harness.emitTurnStart(i, 0);
+      await harness.emitToolExecutionEnd("bash", true, `f-${i}`);
+      await harness.emitTurnEnd({ turnIndex: i, text: "still failing" });
+    }
+    expect((await harness.executeTool("goal_get", {})).details.goal.status).toBe("blocked");
+    expect(await harness.emitAgentBeforeSettle("completed")).toBeUndefined();
+
+    // Resume resets counter -> 2 failures does not immediately re-block
+    await harness.runCommand("goal", "resume");
+    for (let i = 6; i < 8; i++) {
+      await harness.emitTurnStart(i, 0);
+      await harness.emitToolExecutionEnd("bash", true, `f-${i}`);
+      await harness.emitTurnEnd({ turnIndex: i, text: "retry" });
+    }
+    expect((await harness.executeTool("goal_get", {})).details.goal.status).toBe("active");
   });
 
-  it("describes the goal with its evidence", () => {
-    const text = describeGoal(goal({ summary: "done", evidence: "tests pass", runs: 3 }));
-    expect(text).toContain("Automatic continuations: 3/50");
-    expect(text).toContain("Evidence: tests pass");
-  });
-});
+  it("transitions to blocked after 3 consecutive empty automatic continuation turns", async () => {
+    const harness = createFakePiHarness();
+    createGoalExtension({ isSubagentChild: false })(harness.api);
 
-describe("tool parameters", () => {
-  it("refuses a parameter the goal_done schema does not declare", () => {
-    const tool = harness().tools[GOAL_DONE_TOOL];
-    const call = (args: Record<string, unknown>): ToolCall => ({
-      type: "toolCall",
-      id: "call",
-      name: GOAL_DONE_TOOL,
-      arguments: args as ToolCall["arguments"],
+    await harness.runCommand("goal", "Keep going");
+
+    // First automatic continuation #1 -> empty turn
+    const c1 = await harness.emitAgentBeforeSettle("completed");
+    expect(c1?.continue).toBe(true);
+    await harness.emitTurnStart(1, 0);
+    await harness.emitTurnEnd({ turnIndex: 1, text: "   " });
+    expect((await harness.executeTool("goal_get", {})).details.goal.status).toBe("active");
+
+    // Continuation #2 -> empty turn
+    const c2 = await harness.emitAgentBeforeSettle("completed");
+    expect(c2?.continue).toBe(true);
+    await harness.emitTurnStart(2, 0);
+    await harness.emitTurnEnd({ turnIndex: 2, text: "" });
+    expect((await harness.executeTool("goal_get", {})).details.goal.status).toBe("active");
+
+    // Continuation #3 -> empty turn => blocked
+    const c3 = await harness.emitAgentBeforeSettle("completed");
+    expect(c3?.continue).toBe(true);
+    await harness.emitTurnStart(3, 0);
+    await harness.emitTurnEnd({ turnIndex: 3, text: "" });
+    expect((await harness.executeTool("goal_get", {})).details.goal.status).toBe("blocked");
+    expect(await harness.emitAgentBeforeSettle("completed")).toBeUndefined();
+  });
+
+  it("reconstructs state from session branch on resume/reload/fork/session_tree without auto-starting a turn, and stays safe after session_shutdown", async () => {
+    const h1 = createFakePiHarness({ idle: true });
+    createGoalExtension({ isSubagentChild: false, clock: () => 1_700_000_000_000 })(h1.api);
+
+    await h1.runCommand("goal", "--budget 25k Persist me");
+    const savedBranch = h1.getBranch();
+    await h1.emitSessionShutdown("resume");
+
+    // New extension instance restores on session_start(resume) without auto-triggering a turn
+    const h2 = createFakePiHarness({ idle: true, initialBranch: savedBranch });
+    createGoalExtension({ isSubagentChild: false, clock: () => 1_700_000_010_000 })(h2.api);
+    await h2.emitSessionStart("resume");
+
+    expect(h2.sentMessages).toHaveLength(0);
+    expect((await h2.executeTool("goal_get", {})).details.goal).toMatchObject({
+      objective: "Persist me",
+      status: "active",
+      tokenBudget: 25_000,
     });
-    const valid = { summary: "shipped", evidence: "npm test passed" };
+    expect(h2.uiCalls.statuses.at(-1)?.text).toContain("active");
 
-    expect(() => validateToolArguments(tool, call(valid))).not.toThrow();
-    expect(() => validateToolArguments(tool, call({ ...valid, worktree: true }))).toThrow();
+    // Fork restore also does not auto-trigger a turn
+    const h3 = createFakePiHarness({ idle: true, initialBranch: savedBranch });
+    createGoalExtension({ isSubagentChild: false })(h3.api);
+    await h3.emitSessionStart("fork");
+    expect(h3.sentMessages).toHaveLength(0);
+
+    // Navigating session_tree to a branch without a goal clears active memory state & status badge
+    h2.setBranch([]);
+    await h2.emitSessionTree("leaf-2", "leaf-1");
+    expect((await h2.executeTool("goal_get", {})).details.goal).toBeNull();
+    expect(h2.uiCalls.statuses.at(-1)).toEqual({ key: "goal", text: undefined });
+
+    // Shutdown cleanly drops state without throwing on invalidated ctx
+    await h2.emitSessionShutdown("quit");
+  });
+
+  it("flushes elapsed time inside goal_update and accounts final-turn tokens after mid-turn goal_create/goal_update", async () => {
+    let now = 1_700_000_000_000;
+    const harness = createFakePiHarness();
+    createGoalExtension({ isSubagentChild: false, clock: () => now })(harness.api);
+
+    // Model calls goal_create mid-turn, works for 20s, then calls goal_update(complete)
+    await harness.emitTurnStart(0, now);
+    await harness.executeTool("goal_create", { objective: "Quick fix", token_budget: 5_000 });
+    now += 20_000;
+    const completed = await harness.executeTool("goal_update", { status: "complete" });
+    expect(completed.details.goal.timeUsedSeconds).toBe(20);
+    expect(completed.details.completionBudgetReport).toContain("timeUsedSeconds=20");
+
+    // turn_end arrives after goal_update: accounts final turn tokens without double-counting elapsed time
+    now += 5_000;
+    await harness.emitTurnEnd({
+      turnIndex: 0,
+      text: "All done",
+      usage: { input: 600, cacheRead: 100, output: 150 },
+    });
+    const finalState = (await harness.executeTool("goal_get", {})).details.goal;
+    expect(finalState.status).toBe("complete");
+    expect(finalState.tokensUsed).toBe(650);
+    expect(finalState.timeUsedSeconds).toBe(20);
   });
 });

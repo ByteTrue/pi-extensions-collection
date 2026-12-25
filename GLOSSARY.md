@@ -43,3 +43,11 @@ _Avoid_: PID lockfile, crash ledger
 **Subagent Role**:
 A Markdown document with YAML frontmatter defining a named **Subagent Task** preset (model, thinking level, tools, budgets, and system prompt) resolved across built-in, global, and trusted-project scopes.
 _Avoid_: Agent profile, worker preset
+
+**Session Goal**:
+A durable, session-scoped objective tracked by the `goal` extension across turns through a six-state lifecycle (`active`, `paused`, `blocked`, `usage_limited`, `budget_limited`, `complete`) until verified complete, stopped, or cleared.
+_Avoid_: Ralph loop, autopilot, goal task
+
+**Goal Continuation**:
+An automatic steering turn injected when an active **Session Goal** reaches idle with no in-flight **Background Work**, carrying current budget accounting and completion or blocked audit rules.
+_Avoid_: Nudge, reminder turn, auto-prompt

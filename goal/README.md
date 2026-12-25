@@ -1,14 +1,8 @@
 # goal
 
-One durable objective per session. The agent keeps working on it turn after turn
-until it declares completion with evidence — no more typing「继续」every three
-minutes.
+Codex-aligned **Session Goal** extension for Pi. Persists one durable objective per session across turns through a six-state lifecycle (`active`, `paused`, `blocked`, `usage_limited`, `budget_limited`, `complete`), injecting **Goal Continuation** turns automatically at Pi's settle boundary until the agent verifies completion, hits a guard/budget limit, or the user pauses or clears it.
 
-One extension in this repo. It follows opencode's goal plugin where pi allows it:
-the objective is treated as untrusted data (not system instructions), the loop
-has a 50-round budget, three no-tool continuations pause it, and background work
-in the same session holds it instead of injecting another continuation. There is
-no task tree, no dashboard, no token budget, no judge model.
+See [ADR 0008](../docs/adr/0008-codex-aligned-goal-architecture.md) for why this extension aligns with OpenAI Codex's `/goal` architecture and keeps time-driven scheduling separate.
 
 ## Install
 
@@ -20,117 +14,46 @@ pi install git:github.com/ByteTrue/pi-extensions-collection
 
 Restart or reload Pi. Nothing to configure.
 
-## Use
+## Commands
 
-Start a goal manually with `/goal <objective>`. The model cannot start one.
+| Command | Behavior |
+| --- | --- |
+| `/goal <objective>` | Start a new `active` **Session Goal** (max 4,000 Unicode characters). Prompts to confirm before replacing an unfinished goal when UI is available; replaces directly in non-interactive (`-p`) mode. Starts a turn immediately when idle, or steers an in-flight turn. |
+| `/goal --budget <n> <objective>` | Same as `/goal <objective>`, with a positive token budget (supports `--budget 500k`, `--budget=2m`, or a plain integer). |
+| `/goal` | Show current status, objective, elapsed time, non-cached tokens used, optional token budget, and next-step command hints (or usage when no goal is set). |
+| `/goal edit [new objective]` | Update the objective in place while preserving `goalId`, budget, and accounting. Opens the multiline editor when omitted in UI mode, or accepts inline text for RPC / `-p`. Reopens a `complete` goal to `active`; steers immediately if active and streaming. |
+| `/goal pause` | Pause a non-terminal goal (`active` / `blocked` / `usage_limited` -> `paused`). |
+| `/goal resume` | Resume a `paused`, `blocked`, or `usage_limited` goal to `active`, resetting consecutive failure/empty counters and starting a continuation immediately when idle. Stays `budget_limited` if the token budget is already exhausted. |
+| `/goal clear` | Clear the current **Session Goal** and remove its status badge. |
+
+## Tools
+
+All three tools declare `additionalProperties: false` and reject unknown parameters at runtime. None are registered inside child sessions (`PI_SUBAGENT_CHILD=1`), where `/goal` and all goal hooks are completely disabled.
+
+- **`goal_get({})`** — Returns `{ goal, remainingTokens, completionBudgetReport: null }`.
+- **`goal_create({ objective, token_budget? })`** — Creates an `active` goal only when explicitly requested by the user and no unfinished goal exists (succeeds when no goal exists or the existing goal is `complete`).
+- **`goal_update({ status })`** — Transitions the goal to `"complete"`, `"blocked"`, or `"paused"`:
+  - Rejects system-owned statuses (`"active"`, `"usage_limited"`, `"budget_limited"`).
+  - Preserves `budget_limited` over `"paused"` and `"blocked"`; only `"complete"` may override `budget_limited`.
+  - Flushes current-turn elapsed time and returns a `completionBudgetReport` when marking `"complete"` with a token budget or recorded elapsed time.
+
+## Lifecycle, accounting, and guards
+
+- **Anti-compaction context:** While a goal is `active`, `before_agent_start` injects a `<goal_objective>` system prompt section wrapping the objective in `<untrusted_objective>` alongside current budget counters, so `auto-compact` never drops the objective.
+- **Token & time accounting:** Every `turn_end` adds non-cached tokens (`max(0, input - cacheRead) + output`) and elapsed wall-clock seconds to the current session's goal (child subagent tokens are not rolled up). Reaching `tokenBudget` transitions `active` -> `budget_limited` and injects a hidden wrap-up steering message once per goal if the turn has pending tool calls.
+- **Background Work deferral:** At `agent_before_settle`, if `shared/background-work.ts` reports running **Background Tasks** or **Subagent Tasks**, continuation is held (status shows `waiting N bg`) until a **Completion Notice** wakes the session.
+- **Interrupts and errors:** Aborting a turn or run (`Ctrl+C` / Escape) transitions `active` -> `paused`. Provider rate-limit / quota / 429 errors transition `active` (or `budget_limited`) -> `usage_limited`; other turn errors transition `active` -> `blocked`.
+- **3-turn guards:** 3 consecutive turns with tool failure(s) and no tool success transition `active` -> `blocked` (any tool success or `/goal resume` resets the streak). 3 consecutive empty automatic **Goal Continuation** turns (no text, thinking, or tool call) transition `active` -> `blocked`.
+- **Regular user turns:** Sending a normal message while a goal is `paused`, `blocked`, or `usage_limited` runs normally without auto-resuming the goal.
+- **Session persistence:** State is persisted via `pi.appendEntry("goal", { goal })` and reconstructed from `ctx.sessionManager.getBranch()` on `session_start` (`startup`, `resume`, `reload`, `fork`) and `session_tree`. Restoring or forking an `active` goal updates status without auto-starting a turn. `session_shutdown` clears all runtime references cleanly.
+
+## Layout
 
 ```text
-/goal Reduce p95 checkout latency below 120 ms without breaking the test suite
+goal.ts          createGoalExtension(deps?) entry, tools, commands, and lifecycle hooks
+state.ts         SessionGoal types, validation, transitions, accounting, and branch replay
+prompts.ts       XML escaping and Codex-aligned steering/section prompt templates
+commands.ts      /goal argument parsing and status summary formatting
+test-helpers.ts  Fake Pi ExtensionAPI/ExtensionContext harness with shutdown invalidation
+goal.test.ts     End-to-end extension seam tests
 ```
-
-The objective goes into the system prompt as a `<goal>` section, wrapped in
-`<untrusted_objective>` so the model treats it as the task, not as higher-priority
-instructions. The objective is capped at 4000 characters and remains in that
-system section; each hidden continuation contains only next-step guidance. At
-the end of a turn, an active goal asks Pi to continue.
-
-It stops when the agent calls `goal_done`:
-
-```json
-{ "summary": "p95 is 96 ms on the checkout benchmark", "evidence": "npm run bench → p95 96 ms; npm test → 214 passed" }
-```
-
-`evidence` is required and shown to you on completion. Before calling
-`goal_done`, the agent is instructed to audit every clause of the objective
-against the current worktree, tool results, or external state; plans, intentions,
-and memory alone are not evidence. The extension validates nonempty text but
-does not independently verify those checks or judge whether the objective was
-achieved.
-
-| Command | What it does |
-| --- | --- |
-| `/goal <objective>` | Start (or replace) the session's goal and begin working |
-| `/goal` `/goal status` | Show the objective, `runs/50`, pause reason, and recorded evidence |
-| `/goal pause` | Stop continuing (the goal stays for later) |
-| `/goal resume` | Continue a paused goal now |
-| `/goal clear` | Discard the goal |
-
-### How the loop stays honest
-
-Continuing is automatic, but it is not unconditional:
-
-- **Three text-only continuations → pause.** Each automatically started run that
-  makes no tool call increments a stall counter; three in a row pause the goal
-  (opencode's `MAX_STALLS`). A run that uses a tool resets the counter. The check
-  covers the whole run, not its last turn — every run ends with a text-only turn,
-  so a last-turn test would pause on every continuation. Automatic retries and
-  compaction keep the same continuation's tool-use and stall accounting. A
-  user-started run that answers in text is not held against the goal.
-- **50 continuations → pause.** The round budget matches opencode's
-  `MAX_ROUNDS`; `/goal resume` counts the resume round as 1/50, so 49 more
-  automatic rounds follow.
-- **Interrupt or provider error → pause.** Escape and failed runs are not
-  progress.
-- **Queued user input → hold.** If you have already typed something, the
-  continuation stays out of the way until that input has been handled.
-- **Background work → hold.** If a shell or subagent started by this session is
-  still running, the goal does not inject another continuation; it resumes when
-  the work reports back. There is no wall-clock pause: a subagent's own timeout and a
-  shell's `background_run` lifetime are the bounds. This uses the shared background-work registry in
-  `background-terminal` and `subagent`; with neither loaded the goal behaves as
-  before. A dev server or other permanent process reported as running therefore
-  holds the goal until that process exits.
-- **`/goal pause`, `/goal clear`, or `goal_done` → stop.** The extension never
-  continues a goal that is not active.
-
-### Scope and lifetime
-
-One goal per session (a new `/goal` replaces the previous one). The state is
-written to the session transcript, so resuming the session restores the
-objective, its continuation count, stall counter, pause reason, and any recorded
-evidence — and `/tree` navigation follows the branch you land on. A goal that was
-active when the Pi process exited is restored as paused (opencode's restart
-rule), so `/goal resume` is an explicit decision. A paused goal keeps `goal_done`
-available so work completed in user-driven turns can still be recorded.
-
-Use it for work with a durable objective and a checkable finish line. For a
-one-off edit or a question, a normal prompt is still the right tool.
-
-## Uninstall
-
-Disable `goal` in `pi config`, or remove the whole package with
-`pi remove git:github.com/ByteTrue/pi-extensions-collection`.
-
-Nothing else to clean up: it writes no config, and the session entries it left
-behind are inert without the extension.
-
-## How it works
-
-`goal.ts` is the entire runtime — one file plus the shared notice delivery it imports
-(tool parameters are hand-written JSON Schema):
-
-```text
-goal.ts        command + tool + event hooks + default-export entry
-goal.test.ts   test suite (not loaded as an extension)
-package.json      private, never published — exists only so workspace CI runs tests
-```
-
-| Surface | Detail |
-| --- | --- |
-| `/goal` command | Parses `status`/`pause`/`resume`/`clear` as control words; anything else is the objective |
-| `goal_done` tool | Registered but inactive until a goal is unfinished (active or paused); requires `summary` + `evidence` |
-| `before_agent_start` | Adds the objective as a `<goal>` system section while the goal is unfinished (active or paused) — inside the cached prefix, and it survives compaction |
-| `agent_before_settle` | The loop: while active, appends one hidden continuation message and returns `continue: true` |
-| `agent_start` / `tool_call` | Count whether the current segment did real work |
-| `session_start` / `session_tree` | Restore the goal from the transcript branch |
-| `agent_settled` | Pauses interrupted goals and withdraws a completed goal's tool |
-| footer status | `goal:active(N/50)` / `goal:paused` |
-
-Implementing the loop at `agent_before_settle` (rather than with timers, idle
-polling, or a `bash`-style tool) is what makes it exact: Pi calls it at the one
-point where no automatic retry, compaction, or queued work remains, and its
-documented contract is "append entries, request one more model request."
-
-`npm --workspace goal test` covers command controls, persistence and branch
-restoration, continuation/retry accounting, interrupted completion, malformed
-stored counters, and background work coordination.

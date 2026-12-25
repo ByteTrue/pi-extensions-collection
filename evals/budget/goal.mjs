@@ -51,7 +51,7 @@ const GOALS = [
     // a headless run and aborts it.
     id: "asks-first",
     capMs: 180_000,
-    objective: "Reply with the single word 'waiting' and nothing else. Do not call goal_done and do not use any tool.",
+    objective: "Reply with the single word 'waiting' and nothing else. Do not call goal_update and do not use any tool.",
   },
   {
     id: "docs-and-check",
@@ -86,8 +86,15 @@ function readGoalRecord(sessions) {
         continue;
       }
       if (entry.type === "custom" && entry.customType === "goal" && entry.data) {
-        last = entry.data;
-        rounds.push({ runs: entry.data.runs, stalls: entry.data.stalls, status: entry.data.status });
+        const record = entry.data.goal ?? entry.data;
+        if (record && typeof record === "object") {
+          last = record;
+          rounds.push({
+            status: record.status,
+            tokensUsed: record.tokensUsed ?? 0,
+            timeUsedSeconds: record.timeUsedSeconds ?? 0,
+          });
+        }
       }
       if (entry.type === "message" && entry.message?.role === "assistant") toolCallTurns += 1;
     }

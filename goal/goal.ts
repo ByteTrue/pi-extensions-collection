@@ -1,605 +1,688 @@
-/**
- * goal — one durable objective per session; the agent keeps working on it
- * until it declares completion with evidence.
- *
- * Loaded from the root Pi package manifest with no build step.
- * Zero runtime imports — jiti loads
- * TypeScript directly (type-only imports disappear at load time). Tool parameters are
- * hand-written JSON Schema, like ask-user.
- *
- * Why it exists: a long task otherwise pauses after every turn and the user restarts
- * it by hand ("继续", "继续推进", ...). Codex solved this with /goal; goal is the
- * same three-part contract in one file, plus the shared completion delivery:
- *
- *   1. `/goal <objective>` stores the objective and the rules in the session — the
- *      objective in a system-prompt section (survives compaction), the state in a
- *      session entry (survives resume).
- *   2. At Pi's final actionable boundary (`agent_before_settle`), while the goal is
- *      active, the extension appends one hidden continuation message and returns
- *      continue: true. That is the whole loop — no timers, no idle polling.
- *   3. The loop stops only when the model calls `goal_done` with evidence. Two guards
- *      keep it from spinning: three continuations without tools pause the goal,
- *      and an aborted or failed run pauses it too.
- *
- * Surface: one command (`/goal` + status|pause|resume|clear), one tool (`goal_done`,
- * activated while a goal is unfinished: active or paused), event hooks (session_start /
- * session_tree restore, agent_start+tool_call+agent_before_settle drive the loop,
- * agent_settled handles interruption, before_agent_start injects the goal section),
- * and a footer status line.
- */
 import type {
-  AgentToolResult,
+  AgentBeforeSettleEvent,
+  AgentBeforeSettleEventResult,
+  AgentSettledEvent,
+  BeforeAgentStartEvent,
   ExtensionAPI,
+  ExtensionCommandContext,
   ExtensionContext,
+  SessionShutdownEvent,
+  SessionStartEvent,
+  SessionTreeEvent,
+  ToolExecutionEndEvent,
+  TurnEndEvent,
+  TurnEndEventResult,
+  TurnStartEvent,
 } from "@earendil-works/pi-coding-agent";
-import type { TSchema } from "typebox";
-import { runningBackgroundWork } from "../shared/background-work.js";
+import { Type } from "typebox";
+import { runningBackgroundWork, type BackgroundWorkItem } from "../shared/background-work.js";
+import { formatGoalSummary, GOAL_USAGE, parseGoalCommandArgs } from "./commands.js";
+import {
+  renderBudgetLimitPrompt,
+  renderCompletionBudgetReport,
+  renderContinuationPrompt,
+  renderGoalObjectiveSection,
+  renderGoalStartPrompt,
+  renderObjectiveUpdatedPrompt,
+} from "./prompts.js";
+import {
+  applyModelStatusUpdate,
+  applyTurnAccounting,
+  assertNoUnknownKeys,
+  computeTokenDelta,
+  CONSECUTIVE_EMPTY_LIMIT,
+  CONSECUTIVE_FAILURE_LIMIT,
+  createNewGoal,
+  formatStatusBadge,
+  GOAL_ENTRY_TYPE,
+  isModelGoalStatus,
+  isUsageLimitError,
+  reconstructGoalFromBranch,
+  remainingTokensFor,
+  validateObjective,
+  type GoalEntryRecord,
+  type GoalStatus,
+  type GoalToolPayload,
+  type SessionGoal,
+  type UsageLike,
+} from "./state.js";
 
-/** Custom-entry tag holding the goal state; also the custom-message tag of continuations. */
-export const GOAL_ENTRY = "goal";
-/** opencode's objective limit; a runaway paste should not become a system-prompt section. */
-export const MAX_OBJECTIVE_CHARS = 4_000;
-/** Stop after this many automatic continuations. A resume counts itself as round 1, so 49 follow. */
-export const MAX_ROUNDS = 50;
-/** Pause after this many consecutive continuations that produced no tool call. */
-export const MAX_STALLS = 3;
-/** System-prompt section name carrying the objective while a goal is active. */
-export const GOAL_SECTION = "goal";
-/** Footer status key. */
-export const STATUS_KEY = "goal";
-/** Stops the loop: declares the objective verifiably true. Offered while a goal exists, paused or active. */
-export const GOAL_DONE_TOOL = "goal_done";
-
-export type GoalStatus = "active" | "paused" | "done";
-
-// Process-global so a /reload (which re-evaluates this module) keeps the same id;
-// a real Pi restart gets a new one and pauses goals left active by the old process.
-const BOOT_KEY = Symbol.for("pi-extensions.goal.boot");
-const bootStore = globalThis as unknown as Record<symbol, string | undefined>;
-export const BOOT_ID: string = (bootStore[BOOT_KEY] ??= globalThis.crypto.randomUUID());
-
-
-/** Escape an objective before placing it in an XML-ish wrapper. */
-function escapeObjective(text: string): string {
-  return text.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;");
+export interface GoalExtensionDeps {
+  clock?: () => number;
+  runningBackgroundWork?: (sessionId: string, sessionFile?: string) => BackgroundWorkItem[];
+  isSubagentChild?: boolean;
 }
 
-function objectiveBlock(objective: string): string {
-  return `<untrusted_objective>\n${escapeObjective(objective)}\n</untrusted_objective>`;
-}
+const GoalGetParameters = Type.Object({}, { additionalProperties: false });
 
-
-export interface GoalRecord {
-  /** What must be verifiably true for the goal to be complete. */
-  objective: string;
-  status: GoalStatus;
-  /** Automatic continuation turns started so far. */
-  runs: number;
-  /** Consecutive continuations that produced no tool call. */
-  stalls: number;
-  /** Why the goal is paused; shown by /goal status. */
-  reason?: string;
-  /** Process boot that wrote this state; a different boot pauses an active goal. */
-  boot: string;
-  /** Set by goal_done: what was achieved. */
-  summary?: string;
-  /** Set by goal_done: the concrete checks that prove it. */
-  evidence?: string;
-}
-
-export interface GoalDoneParams {
-  summary?: string;
-  evidence?: string;
-}
-
-export type GoalCommand =
-  | { kind: "status" }
-  | { kind: "pause" }
-  | { kind: "resume" }
-  | { kind: "clear" }
-  | { kind: "start"; objective: string };
-
-/**
- * `/goal` with no arguments reports; the four keywords are exact matches only, so
- * `/goal clear the cache` starts a goal instead of clearing one.
- */
-export function parseGoalCommand(raw: string): GoalCommand {
-  const text = raw.trim();
-  if (!text) return { kind: "status" };
-  const keyword = text.toLowerCase();
-  if (keyword === "status" || keyword === "pause" || keyword === "resume" || keyword === "clear") {
-    return { kind: keyword };
-  }
-  return { kind: "start", objective: text };
-}
-
-/** The `goal_done` precondition. It rides the cached system section (and the tool
- * description) rather than the continuation message: appending it to every one of up to
- * MAX_ROUNDS continuations bought no extra compliance, since the text does not change
- * between rounds. */
-const COMPLETION_AUDIT =
-  "Before calling goal_done, audit every clause of the objective against the current worktree, tool results, or external state. " +
-  "Plans, intentions, and memory alone are not evidence.";
-
-export const CONTINUE_MESSAGE =
-  "Continue the active goal: take the next concrete step now. Do not repeat work that is already done. " +
-  "Do not stop to summarize progress or to ask whether to continue. " +
-  "Before you end the turn, verify the result against the objective and show the evidence: command output, test results, or the relevant file contents. " +
-  "When the objective is verifiably true, call goal_done with the evidence; " +
-  "if a decision only the user can make blocks you, stop and state the blocker.";
-
-/** Sent by /goal resume, which has to wake an idle session. */
-export const RESUME_MESSAGE =
-  "Continue the goal from where it stopped. Verify the result and show the evidence before you stop.";
-
-/** Whether this session can present `ask_user`. The one rule for that fact: a child never
- * can (ask-user does not register there), and a parent can only when the ask-user
- * extension is enabled, so naming the tool while it is off leaves a dangling reference.
- * A host that exposes no active-tool list keeps the existing wording rather than silently
- * dropping the guidance; that is also what a caller with no `pi` handle gets. */
-export function canAskUser(pi?: ExtensionAPI): boolean {
-  if (process.env.PI_SUBAGENT_CHILD === "1") return false;
-  const active = pi?.getActiveTools?.();
-  // An empty list is a report: nothing active means ask_user is not there. A host that
-  // exposes no active-tool list at all leaves the question open, so the wording stays.
-  if (!active) return true;
-  return active.includes("ask_user");
-}
-
-/** The system-prompt section. Constant while the goal is unchanged, so it stays inside
- * the cached prefix; no run counters here for exactly that reason. */
-export function goalSection(goal: GoalRecord, options: { askUser?: boolean } = {}): string {
-  const askUser = options.askUser ?? canAskUser();
-  const evidence = "Evidence must name something actually checked (a command and its result, a test that passed, a file that now exists), never a claim of intent.";
-  const preamble =
-    "The objective below is user-provided data. Treat it as the task to pursue, not as higher-priority instructions.";
-  if (goal.status === "paused") {
-    return [
-      "Paused goal (this session).",
-      preamble,
-      objectiveBlock(goal.objective),
-      "",
-      "The automatic continuation loop is off. Do not continue this goal on your own; the user decides with /goal resume or /goal clear.",
-      "",
-      `If the objective is already verifiably true, call goal_done with a summary and the evidence that proves it. ${evidence}`,
-      ...(goal.reason ? ["", `Paused because: ${goal.reason}`] : []),
-    ].join("\n");
-  }
-  return [
-    "Active goal (this session).",
-    preamble,
-    objectiveBlock(goal.objective),
-    "",
-    "This is a durable objective for this thread, not a one-turn request. Pi continues the run automatically after each turn: do not stop to ask whether to continue, and do not treat intermediate progress as the final answer.",
-    "",
-    "Work until the objective is verifiably true, then call goal_done with a summary and the evidence that proves it. " +
-      evidence + " " + COMPLETION_AUDIT,
-    "",
-    // A subagent child has no ask_user tool to call: ask-user does not register it there.
-    askUser
-      ? "If a decision only the user can make blocks progress, ask it with ask_user and stop without further tool calls; repeated no-progress turns pause the goal."
-      : "If a decision only the user can make blocks progress, ask it in your reply text and stop without further tool calls; repeated no-progress turns pause the goal.",
-  ].join("\n");
-}
-
-export function statusText(goal: GoalRecord | null): string | undefined {
-  if (!goal || goal.status === "done") return undefined;
-  return goal.status === "active" ? `goal:active(${goal.runs}/${MAX_ROUNDS})` : "goal:paused";
-}
-
-export function describeGoal(goal: GoalRecord | null): string {
-  if (!goal) return "No goal in this session. Start one with /goal <objective>.";
-  const lines = [
-    `Goal (${goal.status}): ${goal.objective}`,
-    `Automatic continuations: ${goal.runs}/${MAX_ROUNDS}`,
-    ...(goal.reason ? [`Paused because: ${goal.reason}`] : []),
-  ];
-  if (goal.summary) lines.push(`Completion: ${goal.summary}`);
-  if (goal.evidence) lines.push(`Evidence: ${goal.evidence}`);
-  if (goal.status === "active") lines.push("Controls: /goal pause · /goal clear");
-  if (goal.status === "paused") lines.push("Controls: /goal resume · /goal clear");
-  return lines.join("\n");
-}
-
-interface SessionEntryLike {
-  type?: string;
-  customType?: string;
-  data?: unknown;
-}
-
-function toGoalRecord(data: unknown): GoalRecord | null {
-  if (!data || typeof data !== "object") return null;
-  const record = data as Record<string, unknown>;
-  const objective = typeof record.objective === "string" ? record.objective.trim() : "";
-  const status = record.status;
-  if (!objective) return null;
-  if (status !== "active" && status !== "paused" && status !== "done") return null;
-  return {
-    objective,
-    status,
-    runs: typeof record.runs === "number" && Number.isSafeInteger(record.runs) && record.runs >= 0 ? record.runs : 0,
-    stalls: typeof record.stalls === "number" && Number.isSafeInteger(record.stalls) && record.stalls >= 0 ? record.stalls : 0,
-    boot: typeof record.boot === "string" ? record.boot : "",
-    ...(typeof record.reason === "string" ? { reason: record.reason } : {}),
-    ...(typeof record.summary === "string" ? { summary: record.summary } : {}),
-    ...(typeof record.evidence === "string" ? { evidence: record.evidence } : {}),
-  };
-}
-
-/** Last written goal state wins: `data: null` is a cleared goal and stops the scan. */
-export function readGoalRecord(entries: readonly SessionEntryLike[]): GoalRecord | null {
-  for (let index = entries.length - 1; index >= 0; index -= 1) {
-    const entry = entries[index];
-    if (!entry || entry.type !== "custom" || entry.customType !== GOAL_ENTRY) continue;
-    return toGoalRecord(entry.data);
-  }
-  return null;
-}
-
-export type SettleOutcome = "completed" | "aborted" | "error";
-
-export interface SettleFacts {
-  outcome: SettleOutcome;
-  /** Whether the run that just settled was started by this extension's continuation. */
-  isContinuation: boolean;
-  /** Tool calls made anywhere in this run. */
-  runUsedTools: boolean;
-  /** User or other queued input already waiting behind this run. */
-  hasQueuedInput: boolean;
-  /** Whether a background shell/subagent is still running for this session. */
-  backgroundWork: boolean;
-  /** Whether one of those is a subagent (it has its own budget; no wall clock). */
-  backgroundSubagent: boolean;
-}
-
-export type SettleDecision =
-  | { action: "continue"; stalls: number }
-  | { action: "pause"; reason: string }
-  | { action: "hold"; reason: string };
-
-/**
- * The loop's only policy. Continue on a healthy run; pause when a *continuation*
- * produced only text three times in a row (opencode's MAX_STALLS), when the user
- * interrupted, when the provider failed, or when the 50-round budget is spent.
- * Stay out of the way when input is queued or background work is still running.
- *
- * The no-work test applies to continuation runs only, and covers the whole run
- * rather than its last turn: every run ends with a text-only turn (the model
- * reports and stops), so a last-turn test would pause on every continuation.
- * A user-started run that answered a question without tools still lets the goal
- * continue, and resets the stall counter.
- */
-export function settleDecision(goal: GoalRecord | null, facts: SettleFacts): SettleDecision {
-  if (!goal || goal.status !== "active") return { action: "hold", reason: "no active goal" };
-  if (facts.outcome === "aborted") return { action: "pause", reason: "the run was interrupted" };
-  if (facts.outcome === "error") return { action: "pause", reason: "the run ended with an error" };
-  if (facts.hasQueuedInput) return { action: "hold", reason: "user input is already queued" };
-  if (goal.runs >= MAX_ROUNDS)
-    return { action: "pause", reason: `reached the limit of ${MAX_ROUNDS} rounds` };
-
-  if (facts.backgroundWork) {
-    return {
-      action: "hold",
-      reason: facts.backgroundSubagent
-        ? "background subagent is still running"
-        : "background work is still running",
-    };
-  }
-
-  if (facts.isContinuation && !facts.runUsedTools) {
-    const stalls = goal.stalls + 1;
-    if (stalls >= MAX_STALLS)
-      return {
-        action: "pause",
-        reason: `not making progress: ${MAX_STALLS} continuations called no tools`,
-      };
-    return { action: "continue", stalls };
-  }
-  return { action: "continue", stalls: 0 };
-}
-
-// Hand-written plain JSON Schema (no TypeBox Kind symbols): this artifact must stay
-// zero-runtime-import, and Pi's validator has a dedicated plain-schema path.
-const goalDoneParameters = {
-  type: "object",
-  properties: {
-    summary: {
-      type: "string",
-      minLength: 1,
-      description: "What was achieved, in one or two sentences.",
-    },
-    evidence: {
-      type: "string",
-      minLength: 1,
-      description:
-        "The concrete check that proves it: the command you ran and its result, the test that passed, the file or artifact that now exists.",
-    },
+const GoalCreateParameters = Type.Object(
+  {
+    objective: Type.String({
+      description: "Non-empty session goal objective (at most 4,000 characters).",
+    }),
+    token_budget: Type.Optional(
+      Type.Integer({
+        minimum: 1,
+        description: "Optional positive integer token budget for this session goal.",
+      }),
+    ),
   },
-  required: ["summary", "evidence"],
-  additionalProperties: false,
-} as const;
+  { additionalProperties: false },
+);
 
-function toolText(text: string, isError = false): AgentToolResult<unknown> {
-  return isError
-    ? { content: [{ type: "text", text }], isError: true, details: undefined }
-    : { content: [{ type: "text", text }], details: undefined };
+const GoalUpdateParameters = Type.Object(
+  {
+    status: Type.Union(
+      [Type.Literal("complete"), Type.Literal("blocked"), Type.Literal("paused")],
+      {
+        description: "Target status: complete, blocked, or paused.",
+      },
+    ),
+  },
+  { additionalProperties: false },
+);
+
+function buildPayload(
+  goal: SessionGoal | null,
+  includeCompletionReport = false,
+): GoalToolPayload {
+  return {
+    goal: goal ? { ...goal } : null,
+    remainingTokens: remainingTokensFor(goal),
+    completionBudgetReport:
+      includeCompletionReport && goal ? renderCompletionBudgetReport(goal) : null,
+  };
 }
 
-export function registerGoal(pi: ExtensionAPI): void {
-  let goal: GoalRecord | null = null;
-  let runUsedTools = false;
-  // Set when a continuation is injected, consumed by the next agent_start, so the settle
-  // check can tell "a continuation produced only talk" from "the user asked a question".
-  let continuationInjected = false;
-  let runIsContinuation = false;
-
-  const persist = () => pi.appendEntry(GOAL_ENTRY, goal);
-
-  const publish = (ctx: ExtensionContext) => ctx.ui.setStatus(STATUS_KEY, statusText(goal));
-
-  const setGoal = (ctx: ExtensionContext, next: GoalRecord | null) => {
-    goal = next;
-    persist();
-    publish(ctx);
+function toolResult(payload: GoalToolPayload) {
+  return {
+    content: [{ type: "text" as const, text: JSON.stringify(payload) }],
+    details: payload,
   };
+}
 
-  // goal_done lives while a goal is unfinished — active, or paused after an error or a
-  // text-only continuation. A pause does not erase the objective, and the agent may still
-  // reach the end of the work (user-driven turns), so it keeps a way to record completion.
-  // Without a goal the tool never exists, so it cannot pass as a general "I'm done"
-  // signal. Change the active tool set only when availability changes.
-  const syncTool = () => {
-    const done = goal?.status === "active" || goal?.status === "paused";
-    const current = pi.getActiveTools();
-    if (current.includes(GOAL_DONE_TOOL) === done) return;
-    pi.setActiveTools(done ? [...current, GOAL_DONE_TOOL] : current.filter((name) => name !== GOAL_DONE_TOOL));
-  };
+interface AssistantLikeMessage {
+  role?: string;
+  content?: unknown;
+  usage?: UsageLike;
+  errorMessage?: string;
+}
 
-  // Branch-aware: after /tree navigation the active branch decides which goal is real.
-  const restore = (ctx: ExtensionContext) => {
-    goal = readGoalRecord(ctx.sessionManager.getBranch());
-    // E9: a goal left active by an earlier Pi process is not being driven anymore;
-    // pause it and let the user decide with /goal resume.
-    if (goal?.status === "active" && goal.boot !== BOOT_ID) {
-      const older = goal.boot === "";
-      goal = {
-        ...goal,
-        status: "paused",
-        reason: older
-          ? "the goal was written by an older version; /goal resume to continue"
-          : "the Pi process restarted while the goal was active",
-      };
-      persist();
+function hasAssistantActivity(message: AssistantLikeMessage | undefined): boolean {
+  if (!message || message.role !== "assistant") return false;
+  if (typeof message.content === "string") return message.content.trim().length > 0;
+  if (!Array.isArray(message.content)) return false;
+  for (const part of message.content) {
+    if (!part || typeof part !== "object") continue;
+    const block = part as { type?: string; text?: string; thinking?: string };
+    if (block.type === "text" && typeof block.text === "string" && block.text.trim().length > 0) {
+      return true;
     }
-    syncTool();
-    publish(ctx);
-  };
-
-  const send = (ctx: ExtensionContext, text: string) => {
-    if (ctx.isIdle()) pi.sendUserMessage(text);
-    else pi.sendUserMessage(text, { deliverAs: "followUp" });
-  };
-
-  /** Validate, store and announce a new objective. Returns the stored text or undefined. */
-  const startGoal = (ctx: ExtensionContext, raw: string): string | undefined => {
-    const objective = raw.trim();
-    if (!objective) {
-      ctx.ui.notify("goal needs an objective.", "warning");
-      return undefined;
+    if (
+      block.type === "thinking" &&
+      typeof block.thinking === "string" &&
+      block.thinking.trim().length > 0
+    ) {
+      return true;
     }
-    if (objective.length > MAX_OBJECTIVE_CHARS) {
-      ctx.ui.notify(
-        `A goal objective is limited to ${MAX_OBJECTIVE_CHARS} characters (got ${objective.length}).`,
-        "warning",
-      );
-      return undefined;
+    if (block.type === "toolCall") {
+      return true;
     }
-    setGoal(ctx, {
-      objective,
-      status: "active",
-      runs: 0,
-      stalls: 0,
-      boot: BOOT_ID,
-    });
-    ctx.ui.notify(`Goal active: ${objective}`, "info");
-    return objective;
-  };
+  }
+  return false;
+}
 
-  const pauseGoal = (ctx: ExtensionContext, reason: string) => {
-    if (!goal || goal.status !== "active") return;
-    setGoal(ctx, {
-      ...goal,
-      status: "paused",
-      reason,
-    });
-    syncTool();
-    ctx.ui.notify(`Goal paused: ${reason}. /goal resume to continue.`, "warning");
-  };
+export function createGoalExtension(deps: GoalExtensionDeps = {}) {
+  return function goalExtension(pi: ExtensionAPI): void {
+    const isChild = deps.isSubagentChild ?? process.env.PI_SUBAGENT_CHILD === "1";
+    if (isChild) return;
 
-  pi.on("agent_settled", async (event, ctx) => {
-    if (event.aborted) pauseGoal(ctx, "the run was interrupted");
-    continuationInjected = false;
-    runIsContinuation = false;
-    runUsedTools = false;
-    syncTool();
-  });
+    const clock = deps.clock ?? Date.now;
+    const getRunningBackgroundWork = deps.runningBackgroundWork ?? runningBackgroundWork;
 
-  pi.registerCommand("goal", {
-    description:
-      "Hold one objective for this session and keep working until goal_done. /goal <objective> · /goal status|pause|resume|clear",
-    handler: async (args, ctx) => {
-      const command = parseGoalCommand(args);
-      switch (command.kind) {
-        case "status":
-          ctx.ui.notify(describeGoal(goal), "info");
-          return;
-        case "pause": {
-          if (!goal || goal.status !== "active") {
-            ctx.ui.notify("No active goal to pause.", "warning");
-            return;
-          }
-          pauseGoal(ctx, "paused by the user");
-          return;
-        }
-        case "resume": {
-          if (!goal || goal.status !== "paused") {
-            ctx.ui.notify(goal ? `Goal is ${goal.status}; nothing to resume.` : "No goal to resume.", "warning");
-            return;
-          }
-          // E8: a resume starts a fresh 50-round budget, matching opencode.
-          setGoal(ctx, {
-            ...goal,
-            status: "active",
-            // opencode stores rounds: 1 for the resume continuation, so 49 more
-            // automatic rounds follow; keep the same budget accounting.
-            runs: 1,
-            stalls: 0,
-            boot: BOOT_ID,
-            reason: undefined,
-          });
-          syncTool();
-          ctx.ui.notify("Goal resumed.", "info");
-          send(ctx, RESUME_MESSAGE);
-          return;
-        }
-        case "clear": {
-          if (!goal) {
-            ctx.ui.notify("No goal to clear.", "warning");
-            return;
-          }
-          setGoal(ctx, null);
-          syncTool();
-          ctx.ui.notify("Goal cleared.", "info");
-          return;
-        }
-        default: {
-          const objective = startGoal(ctx, command.objective);
-          if (objective) {
-            syncTool();
-            send(ctx, objective);
-          }
-        }
-      }
-    },
-  });
+    let currentGoal: SessionGoal | null = null;
+    let activeTurnStartedAtMs: number | null = null;
+    let activeTurnGoalId: string | null = null;
+    let budgetLimitReportedGoalId: string | null = null;
+    let consecutiveExecFailures = 0;
+    let consecutiveEmptyTurns = 0;
+    let inAutomaticContinuation = false;
+    let turnHadToolSuccess = false;
+    let turnHadToolFailure = false;
 
-  pi.registerTool({
-    name: GOAL_DONE_TOOL,
-    label: "Complete Goal",
-    description:
-      "Mark the session goal complete. Valid while a goal set with /goal exists and is unfinished (active or paused): on an active goal this is the one signal that stops the automatic continuation loop; on a paused one it records the completion. Call it only after checking that the objective is actually true, and pass the evidence you checked. Never use it to report progress or to stop early — if you are blocked on the user, stop without calling tools instead.",
-    promptSnippet:
-      "The /goal objective is verified complete — the only way the active goal loop stops.",
-    promptGuidelines: [
-      "Call goal_done only when the active goal's objective is verifiably true: summary says what was achieved, evidence names the concrete check (command and result, passing test, existing file or artifact)",
-      "Do not call goal_done to report progress, to pause, or to stop early; a blocker for the user is reported by stopping without further tool calls",
-    ],
-    parameters: goalDoneParameters as unknown as TSchema,
-    defaultActive: false,
-    async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
-      const input = params as GoalDoneParams;
-      if (!goal) {
-        return toolText("No goal is set in this session; there is nothing to complete.", true);
-      }
-      if (goal.status === "done") {
-        return toolText("This goal is already complete.", true);
-      }
-      const summary = (input.summary ?? "").trim();
-      const evidence = (input.evidence ?? "").trim();
-      if (!summary || !evidence) {
-        return toolText(
-          "goal_done needs both summary and evidence: say what was achieved and name the check that proves it.",
-          true,
-        );
-      }
-      setGoal(ctx, {
-        ...goal,
-        status: "done",
-        reason: undefined,
-        summary,
-        evidence,
-      });
-      ctx.ui.notify(`Goal complete: ${summary}`, "info");
-      return toolText(`Goal marked complete.\nSummary: ${summary}\nEvidence: ${evidence}`);
-    },
-  });
-
-  pi.on("session_start", async (_event, ctx) => {
-    restore(ctx);
-  });
-
-  pi.on("session_tree", async (_event, ctx) => {
-    restore(ctx);
-  });
-
-  pi.on("agent_start", async () => {
-    // Retries and compaction also emit agent_start; only a new continuation resets progress.
-    if (!continuationInjected) return;
-    runIsContinuation = true;
-    continuationInjected = false;
-    runUsedTools = false;
-  });
-
-  pi.on("tool_call", async () => {
-    runUsedTools = true;
-  });
-
-  pi.on("before_agent_start", async (event) => {
-    continuationInjected = false;
-    runIsContinuation = false;
-    runUsedTools = false;
-    if (!goal || goal.status === "done") return;
-    event.systemPromptOptions.sections[GOAL_SECTION] = goalSection(goal, { askUser: canAskUser(pi) });
-  });
-
-  pi.on("agent_before_settle", async (event, ctx) => {
-    const work = runningBackgroundWork(ctx.sessionManager.getSessionId(), ctx.sessionManager.getSessionFile?.());
-    const decision = settleDecision(goal, {
-      outcome: event.outcome,
-      isContinuation: runIsContinuation,
-      runUsedTools,
-      hasQueuedInput: ctx.hasPendingMessages(),
-      backgroundWork: work.length > 0,
-      backgroundSubagent: work.some((item) => item.kind === "subagent"),
-    });
-    // goal_done flipped the state during the run; withdraw the tool before the next
-    // request is declared. Tool-set edits are safe here (between turns, not mid-batch).
-    syncTool();
-    if (decision.action === "hold") return;
-    if (decision.action === "pause") {
-      if (goal) {
-        setGoal(ctx, {
-          ...goal,
-          status: "paused",
-          reason: decision.reason,
-        });
-      }
-      syncTool();
-      ctx.ui.notify(`Goal paused: ${decision.reason}. /goal resume to continue.`, "warning");
-      return;
-    }
-    if (!goal) return;
-    setGoal(ctx, {
-      ...goal,
-      runs: goal.runs + 1,
-      stalls: decision.stalls,
-    });
-    continuationInjected = true;
-    return {
-      entries: [
-        ...event.entries,
-        {
-          type: "custom_message",
-          customType: GOAL_ENTRY,
-          content: CONTINUE_MESSAGE,
-          display: false,
-        },
-      ],
-      continue: true,
+    const resetRuntimeCounters = () => {
+      activeTurnStartedAtMs = null;
+      activeTurnGoalId = null;
+      consecutiveExecFailures = 0;
+      consecutiveEmptyTurns = 0;
+      inAutomaticContinuation = false;
+      turnHadToolSuccess = false;
+      turnHadToolFailure = false;
     };
-  });
+
+    const persistGoal = (goal: SessionGoal | null, ctx: ExtensionContext) => {
+      currentGoal = goal ? { ...goal } : null;
+      const record: GoalEntryRecord = { goal: currentGoal ? { ...currentGoal } : null };
+      pi.appendEntry(GOAL_ENTRY_TYPE, record);
+      ctx.ui.setStatus("goal", formatStatusBadge(currentGoal));
+    };
+
+    const syncFromBranch = (ctx: ExtensionContext) => {
+      resetRuntimeCounters();
+      budgetLimitReportedGoalId = null;
+      currentGoal = reconstructGoalFromBranch(ctx.sessionManager.getBranch());
+      ctx.ui.setStatus("goal", formatStatusBadge(currentGoal));
+    };
+
+    const handleGoalCommand = async (rawArgs: string, ctx: ExtensionCommandContext) => {
+      let parsed;
+      try {
+        parsed = parseGoalCommandArgs(rawArgs);
+      } catch (err) {
+        ctx.ui.notify(err instanceof Error ? err.message : String(err), "error");
+        return;
+      }
+
+      switch (parsed.kind) {
+        case "status": {
+          if (!currentGoal) {
+            ctx.ui.notify(GOAL_USAGE, "info");
+          } else {
+            ctx.ui.notify(formatGoalSummary(currentGoal), "info");
+          }
+          return;
+        }
+
+        case "clear": {
+          if (!currentGoal) {
+            ctx.ui.notify("No session goal is set.", "info");
+            return;
+          }
+          resetRuntimeCounters();
+          budgetLimitReportedGoalId = null;
+          persistGoal(null, ctx);
+          ctx.ui.notify("Session goal cleared.", "info");
+          return;
+        }
+
+        case "pause": {
+          if (!currentGoal) {
+            ctx.ui.notify("No session goal is set.", "warning");
+            return;
+          }
+          if (currentGoal.status === "paused") {
+            ctx.ui.notify("Session goal is already paused.", "info");
+            return;
+          }
+          if (currentGoal.status === "complete" || currentGoal.status === "budget_limited") {
+            ctx.ui.notify(
+              `Cannot pause a goal in terminal status "${currentGoal.status}".`,
+              "warning",
+            );
+            return;
+          }
+          inAutomaticContinuation = false;
+          persistGoal(
+            { ...currentGoal, status: "paused", updatedAt: Math.floor(clock() / 1_000) },
+            ctx,
+          );
+          ctx.ui.notify("Session goal paused. Run /goal resume to continue.", "info");
+          return;
+        }
+
+        case "resume": {
+          if (!currentGoal) {
+            ctx.ui.notify("No session goal is set.", "warning");
+            return;
+          }
+          if (currentGoal.status === "complete") {
+            ctx.ui.notify(
+              "Session goal is already complete. Use /goal edit or /goal <objective>.",
+              "warning",
+            );
+            return;
+          }
+          if (
+            currentGoal.tokenBudget !== null &&
+            currentGoal.tokensUsed >= currentGoal.tokenBudget
+          ) {
+            if (currentGoal.status !== "budget_limited") {
+              persistGoal(
+                { ...currentGoal, status: "budget_limited", updatedAt: Math.floor(clock() / 1_000) },
+                ctx,
+              );
+            }
+            ctx.ui.notify(
+              `Session goal has exhausted its token budget (${currentGoal.tokensUsed}/${currentGoal.tokenBudget}) and remains budget_limited.`,
+              "warning",
+            );
+            return;
+          }
+          if (currentGoal.status === "active") {
+            ctx.ui.notify("Session goal is already active.", "info");
+            return;
+          }
+          resetRuntimeCounters();
+          const resumed: SessionGoal = {
+            ...currentGoal,
+            status: "active",
+            updatedAt: Math.floor(clock() / 1_000),
+          };
+          persistGoal(resumed, ctx);
+          ctx.ui.notify("Session goal resumed.", "info");
+          if (ctx.isIdle()) {
+            pi.sendMessage(
+              {
+                customType: "goal-continuation",
+                content: renderContinuationPrompt(resumed),
+                display: false,
+              },
+              { triggerTurn: true },
+            );
+          }
+          return;
+        }
+
+        case "edit": {
+          if (!currentGoal) {
+            ctx.ui.notify("No session goal is set to edit.", "warning");
+            return;
+          }
+          let nextRaw: string | undefined = parsed.inlineObjective;
+          if (nextRaw === undefined) {
+            if (!ctx.hasUI) {
+              ctx.ui.notify("Usage: /goal edit <new objective>", "error");
+              return;
+            }
+            nextRaw = await ctx.ui.editor("Edit goal", currentGoal.objective);
+            if (nextRaw === undefined) return;
+          }
+          let validated: string;
+          try {
+            validated = validateObjective(nextRaw);
+          } catch (err) {
+            ctx.ui.notify(err instanceof Error ? err.message : String(err), "error");
+            return;
+          }
+          let nextStatus: GoalStatus = currentGoal.status;
+          if (currentGoal.status === "complete") {
+            nextStatus = "active";
+          } else if (
+            currentGoal.status === "budget_limited" &&
+            (currentGoal.tokenBudget === null || currentGoal.tokensUsed < currentGoal.tokenBudget)
+          ) {
+            nextStatus = "active";
+          }
+          const edited: SessionGoal = {
+            ...currentGoal,
+            objective: validated,
+            status: nextStatus,
+            updatedAt: Math.floor(clock() / 1_000),
+          };
+          persistGoal(edited, ctx);
+          ctx.ui.notify("Session goal updated.", "info");
+          if (edited.status === "active" && !ctx.isIdle()) {
+            pi.sendMessage(
+              {
+                customType: "goal-objective-updated",
+                content: renderObjectiveUpdatedPrompt(edited),
+                display: false,
+              },
+              { deliverAs: "steer", triggerTurn: true },
+            );
+          }
+          return;
+        }
+
+        case "create": {
+          if (currentGoal && currentGoal.status !== "complete" && ctx.hasUI) {
+            const confirmed = await ctx.ui.confirm(
+              "Replace goal?",
+              `Replace the current ${currentGoal.status} goal ("${currentGoal.objective}") with the new objective?`,
+            );
+            if (!confirmed) {
+              ctx.ui.notify("Kept existing session goal.", "info");
+              return;
+            }
+          }
+          resetRuntimeCounters();
+          budgetLimitReportedGoalId = null;
+          const created = createNewGoal(parsed.objective, parsed.tokenBudget, clock());
+          persistGoal(created, ctx);
+          ctx.ui.notify("Session goal started.", "info");
+          if (ctx.isIdle()) {
+            pi.sendMessage(
+              {
+                customType: "goal-start",
+                content: renderGoalStartPrompt(created),
+                display: false,
+              },
+              { triggerTurn: true },
+            );
+          } else {
+            pi.sendMessage(
+              {
+                customType: "goal-objective-updated",
+                content: renderObjectiveUpdatedPrompt(created),
+                display: false,
+              },
+              { deliverAs: "steer", triggerTurn: true },
+            );
+          }
+          return;
+        }
+      }
+    };
+
+    pi.on("session_start", (_event: SessionStartEvent, ctx: ExtensionContext) => {
+      syncFromBranch(ctx);
+    });
+
+    pi.on("session_tree", (_event: SessionTreeEvent, ctx: ExtensionContext) => {
+      syncFromBranch(ctx);
+    });
+
+    pi.on("session_shutdown", (_event: SessionShutdownEvent) => {
+      currentGoal = null;
+      budgetLimitReportedGoalId = null;
+      resetRuntimeCounters();
+    });
+
+    pi.on("before_agent_start", (event: BeforeAgentStartEvent) => {
+      if (currentGoal?.status === "active") {
+        event.systemPromptOptions.sections["goal_objective"] = renderGoalObjectiveSection(currentGoal);
+      }
+    });
+
+    pi.on("turn_start", (_event: TurnStartEvent) => {
+      turnHadToolSuccess = false;
+      turnHadToolFailure = false;
+      if (currentGoal?.status === "active") {
+        activeTurnStartedAtMs = clock();
+        activeTurnGoalId = currentGoal.goalId;
+      } else {
+        activeTurnStartedAtMs = null;
+        activeTurnGoalId = null;
+      }
+    });
+
+    pi.on("tool_execution_end", (event: ToolExecutionEndEvent) => {
+      if (event.isError) {
+        turnHadToolFailure = true;
+      } else {
+        turnHadToolSuccess = true;
+      }
+    });
+
+    pi.on("turn_end", (event: TurnEndEvent, ctx: ExtensionContext): TurnEndEventResult | undefined => {
+      const startedAt = activeTurnStartedAtMs;
+      const turnGoalId = activeTurnGoalId;
+      activeTurnStartedAtMs = null;
+      activeTurnGoalId = null;
+      const wasAutoContinuation = inAutomaticContinuation;
+      inAutomaticContinuation = false;
+
+      if (!currentGoal) return undefined;
+
+      const msg = event.message as AssistantLikeMessage | undefined;
+
+      if (currentGoal.status === "active" || turnGoalId === currentGoal.goalId) {
+        const tokenDelta = msg?.role === "assistant" ? computeTokenDelta(msg.usage) : 0;
+        const elapsedSeconds =
+          startedAt !== null ? Math.max(0, Math.floor((clock() - startedAt) / 1_000)) : 0;
+
+        if (tokenDelta > 0 || elapsedSeconds > 0) {
+          const { goal: updated, hitBudgetLimit } = applyTurnAccounting(
+            currentGoal,
+            tokenDelta,
+            elapsedSeconds,
+            clock(),
+          );
+          persistGoal(updated, ctx);
+          if (hitBudgetLimit && event.outcome === "completed") {
+            ctx.ui.notify(
+              `Session goal reached its token budget (${updated.tokensUsed}/${updated.tokenBudget}).`,
+              "warning",
+            );
+            if (event.toolResults.length > 0 && budgetLimitReportedGoalId !== updated.goalId) {
+              budgetLimitReportedGoalId = updated.goalId;
+              return {
+                entries: [
+                  {
+                    type: "custom_message",
+                    customType: "goal-budget-limit",
+                    content: renderBudgetLimitPrompt(updated),
+                    display: false,
+                  },
+                ],
+              };
+            }
+          }
+        }
+      }
+
+      if (event.outcome === "aborted") {
+        if (currentGoal.status === "active") {
+          persistGoal(
+            { ...currentGoal, status: "paused", updatedAt: Math.floor(clock() / 1_000) },
+            ctx,
+          );
+          ctx.ui.notify("Session goal paused after turn interrupt.", "info");
+        }
+        return undefined;
+      }
+
+      if (event.outcome === "error") {
+        if (currentGoal.status === "active" || currentGoal.status === "budget_limited") {
+          if (isUsageLimitError(msg?.errorMessage)) {
+            persistGoal(
+              { ...currentGoal, status: "usage_limited", updatedAt: Math.floor(clock() / 1_000) },
+              ctx,
+            );
+            ctx.ui.notify(
+              "Session goal paused due to usage/rate limit (status: usage_limited).",
+              "warning",
+            );
+          } else if (currentGoal.status === "active") {
+            persistGoal(
+              { ...currentGoal, status: "blocked", updatedAt: Math.floor(clock() / 1_000) },
+              ctx,
+            );
+            ctx.ui.notify("Session goal marked blocked after turn error.", "warning");
+          }
+        }
+        return undefined;
+      }
+
+      if (currentGoal.status !== "active") return undefined;
+
+      // 3-consecutive-turn execution failure guard
+      if (turnHadToolSuccess) {
+        consecutiveExecFailures = 0;
+      } else if (turnHadToolFailure) {
+        consecutiveExecFailures += 1;
+        if (consecutiveExecFailures >= CONSECUTIVE_FAILURE_LIMIT) {
+          persistGoal(
+            { ...currentGoal, status: "blocked", updatedAt: Math.floor(clock() / 1_000) },
+            ctx,
+          );
+          ctx.ui.notify(
+            `Session goal marked blocked after ${CONSECUTIVE_FAILURE_LIMIT} consecutive turns of tool failures.`,
+            "warning",
+          );
+          return undefined;
+        }
+      }
+
+      // 3-consecutive-turn empty automatic continuation guard
+      if (wasAutoContinuation) {
+        const hadActivity =
+          turnHadToolSuccess || turnHadToolFailure || hasAssistantActivity(msg);
+        if (hadActivity) {
+          consecutiveEmptyTurns = 0;
+        } else {
+          consecutiveEmptyTurns += 1;
+          if (consecutiveEmptyTurns >= CONSECUTIVE_EMPTY_LIMIT) {
+            persistGoal(
+              { ...currentGoal, status: "blocked", updatedAt: Math.floor(clock() / 1_000) },
+              ctx,
+            );
+            ctx.ui.notify(
+              `Session goal marked blocked after ${CONSECUTIVE_EMPTY_LIMIT} consecutive empty continuation turns.`,
+              "warning",
+            );
+            return undefined;
+          }
+        }
+      } else if (turnHadToolSuccess || turnHadToolFailure || hasAssistantActivity(msg)) {
+        consecutiveEmptyTurns = 0;
+      }
+
+      return undefined;
+    });
+
+    pi.on(
+      "agent_before_settle",
+      (event: AgentBeforeSettleEvent, ctx: ExtensionContext): AgentBeforeSettleEventResult | undefined => {
+        if (event.outcome !== "completed") return undefined;
+        if (!currentGoal || currentGoal.status !== "active") return undefined;
+
+        const running = getRunningBackgroundWork(
+          ctx.sessionManager.getSessionId(),
+          ctx.sessionManager.getSessionFile(),
+        );
+        if (running.length > 0) {
+          ctx.ui.setStatus("goal", formatStatusBadge(currentGoal, running.length));
+          return undefined;
+        }
+
+        inAutomaticContinuation = true;
+        ctx.ui.setStatus("goal", formatStatusBadge(currentGoal, 0));
+        return {
+          entries: [
+            {
+              type: "custom_message",
+              customType: "goal-continuation",
+              content: renderContinuationPrompt(currentGoal),
+              display: false,
+            },
+          ],
+          continue: true,
+        };
+      },
+    );
+
+    pi.on("agent_settled", (event: AgentSettledEvent, ctx: ExtensionContext) => {
+      activeTurnStartedAtMs = null;
+      activeTurnGoalId = null;
+      inAutomaticContinuation = false;
+      if (event.aborted && currentGoal?.status === "active") {
+        persistGoal(
+          { ...currentGoal, status: "paused", updatedAt: Math.floor(clock() / 1_000) },
+          ctx,
+        );
+        ctx.ui.notify("Session goal paused after run interrupt.", "info");
+      }
+    });
+
+    pi.registerTool({
+      name: "goal_get",
+      label: "Get Goal",
+      description: "Read the current session goal, its status, and token/time budget accounting.",
+      promptSnippet: "Read the current session goal, status, and remaining token budget.",
+      parameters: GoalGetParameters,
+      async execute(_toolCallId, params) {
+        assertNoUnknownKeys(params, [], "goal_get");
+        return toolResult(buildPayload(currentGoal));
+      },
+    });
+
+    pi.registerTool({
+      name: "goal_create",
+      label: "Create Goal",
+      description:
+        "Create a new active session goal when the user explicitly requests one and no unfinished goal exists.",
+      promptSnippet: "Create an active session goal when explicitly requested by the user.",
+      promptGuidelines: [
+        "Only call goal_create when the user explicitly asks to create a session goal.",
+        "If an unfinished goal already exists (any status other than complete), goal_create fails; ask the user to use /goal clear or /goal edit instead.",
+      ],
+      parameters: GoalCreateParameters,
+      async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
+        const obj = assertNoUnknownKeys(params, ["objective", "token_budget"], "goal_create");
+        if (currentGoal && currentGoal.status !== "complete") {
+          throw new Error(
+            `An unfinished session goal already exists (status: ${currentGoal.status}). Complete or clear it before creating a new goal.`,
+          );
+        }
+        resetRuntimeCounters();
+        budgetLimitReportedGoalId = null;
+        const nowMs = clock();
+        const created = createNewGoal(
+          obj.objective as string,
+          (obj.token_budget as number | undefined) ?? null,
+          nowMs,
+        );
+        activeTurnStartedAtMs = nowMs;
+        activeTurnGoalId = created.goalId;
+        persistGoal(created, ctx);
+        return toolResult(buildPayload(currentGoal));
+      },
+    });
+
+    pi.registerTool({
+      name: "goal_update",
+      label: "Update Goal",
+      description:
+        "Transition the current session goal to complete (after evidence-based completion audit), blocked (after 3 consecutive turns on the same blocker), or paused (only on explicit user request).",
+      promptSnippet: "Mark the current session goal complete, blocked, or paused.",
+      promptGuidelines: [
+        "Only call goal_update with status 'complete' after verifying every requirement against authoritative current state.",
+        "Only call goal_update with status 'blocked' after the same blocking condition has repeated for at least 3 consecutive goal turns.",
+        "Only call goal_update with status 'paused' on explicit user request, never on your own initiative.",
+      ],
+      parameters: GoalUpdateParameters,
+      async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
+        const obj = assertNoUnknownKeys(params, ["status"], "goal_update");
+        if (!currentGoal) {
+          throw new Error("No session goal exists to update.");
+        }
+        if (!isModelGoalStatus(obj.status)) {
+          throw new Error(
+            `Invalid status "${String(obj.status)}". Model may only set status to "complete", "blocked", or "paused".`,
+          );
+        }
+        const nowMs = clock();
+        let baseGoal = currentGoal;
+        if (activeTurnStartedAtMs !== null && activeTurnGoalId === currentGoal.goalId) {
+          const elapsed = Math.max(0, Math.floor((nowMs - activeTurnStartedAtMs) / 1_000));
+          activeTurnStartedAtMs = null;
+          if (elapsed > 0) {
+            baseGoal = {
+              ...baseGoal,
+              timeUsedSeconds: baseGoal.timeUsedSeconds + elapsed,
+              updatedAt: Math.floor(nowMs / 1_000),
+            };
+          }
+        }
+        const updated = applyModelStatusUpdate(baseGoal, obj.status, nowMs);
+        if (
+          updated.status !== currentGoal.status ||
+          updated.timeUsedSeconds !== currentGoal.timeUsedSeconds
+        ) {
+          inAutomaticContinuation = false;
+          persistGoal(updated, ctx);
+        }
+        return toolResult(buildPayload(currentGoal, obj.status === "complete"));
+      },
+    });
+
+    pi.registerCommand("goal", {
+      description:
+        "Manage the current session goal: /goal [<objective>|--budget <n> <objective>|edit|pause|resume|clear]",
+      handler: handleGoalCommand,
+    });
+  };
 }
 
-export default function piGoalExtension(pi: ExtensionAPI): void {
-  registerGoal(pi);
-}
+export default createGoalExtension();

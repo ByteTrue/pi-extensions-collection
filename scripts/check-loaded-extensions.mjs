@@ -28,19 +28,19 @@ try {
   assert.deepEqual(paths(extensions), expectedPaths);
   assert.deepEqual(names(extensions, "tools"), [
     "ask_user", "background_kill", "background_run", "background_status",
-    "goal_done", "subagent", "subagent_status", "subagent_steer", "subagent_stop",
+    "goal_create", "goal_get", "goal_update", "subagent", "subagent_status", "subagent_steer", "subagent_stop",
   ]);
   assert.deepEqual(names(extensions, "commands"), ["background", "goal", "subagent", "subagent-config"]);
 
   // A subagent child session loads the same package but exposes neither a dialog tool
-  // nobody can answer nor a second level of subagents.
+  // nobody can answer, nor goal management, nor a second level of subagents.
   process.env.PI_SUBAGENT_CHILD = "1";
   const childExtensions = await load();
   assert.deepEqual(paths(childExtensions), expectedPaths);
   assert.deepEqual(names(childExtensions, "tools"), [
-    "background_kill", "background_run", "background_status", "goal_done",
+    "background_kill", "background_run", "background_status",
   ]);
-  assert.deepEqual(names(childExtensions, "commands"), ["background", "goal"]);
+  assert.deepEqual(names(childExtensions, "commands"), ["background"]);
 
   console.log(`${version}: loaded ${extensions.length} extensions, child session exposes ${names(childExtensions, "tools").length} tools`);
 } finally {
