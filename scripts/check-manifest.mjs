@@ -53,10 +53,27 @@ if (workspaces.join("\n") !== dirs.join("\n")) {
   errors.push(`workspaces [${workspaces.join(", ")}] do not match extension directories [${dirs.join(", ")}]`);
 }
 
+const lockPath = join(repoRoot, "package-lock.json");
+if (existsSync(lockPath)) {
+  const lock = JSON.parse(readFileSync(lockPath, "utf8"));
+  const packages = lock.packages && typeof lock.packages === "object" ? lock.packages : {};
+  const lockWorkspaces = Array.isArray(packages[""]?.workspaces) ? [...packages[""].workspaces].sort() : null;
+  for (const name of dirs) {
+    if (!(name in packages)) {
+      errors.push(`package-lock.json is missing workspace "${name}" (run: npm install --package-lock-only)`);
+    }
+  }
+  if (lockWorkspaces && lockWorkspaces.join("\n") !== dirs.join("\n")) {
+    errors.push(
+      `package-lock.json root workspaces [${lockWorkspaces.join(", ")}] do not match [${dirs.join(", ")}] (run: npm install --package-lock-only)`,
+    );
+  }
+}
+
 if (errors.length > 0) {
   console.error("distribution drift detected:");
   for (const error of errors) console.error(`  - ${error}`);
-  console.error("Update pi.extensions and workspaces in the root package.json.");
+  console.error("Update pi.extensions, workspaces, and package-lock.json at the repo root.");
   process.exit(1);
 }
 console.log(`manifest OK (${dirs.length} extensions): ${dirs.join(", ")}`);
