@@ -6,7 +6,6 @@
   "type": "module",
   "workspaces": [
     "ask-user",
-    "auto-compact",
     "background-terminal",
     "bash-timeout",
     "goal",
@@ -15,7 +14,6 @@
   "pi": {
     "extensions": [
       "./ask-user/ask-user.ts",
-      "./auto-compact/auto-compact.ts",
       "./background-terminal/background-terminal.ts",
       "./bash-timeout/bash-timeout.ts",
       "./goal/goal.ts",
