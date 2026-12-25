@@ -6,6 +6,8 @@ import type {
   SessionShutdownEvent,
   SessionStartEvent,
   SessionTreeEvent,
+  UIPromptEndEvent,
+  UIPromptStartEvent,
 } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import {
@@ -17,6 +19,7 @@ import {
 import { computeNextFireAt, describeCronSchedule, parseCron } from "./cron.js";
 import {
   assertNoUnknownKeys,
+  createEmptySelfPacedState,
   formatLoopStatusBadge,
   formatRelativeMs,
   generateJobId,
@@ -27,11 +30,11 @@ import {
   MIN_WAKEUP_DELAY_SECONDS,
   reconstructJobsFromBranch,
   RECURRING_TTL_MS,
+  requireNonEmptyString,
   SCHEDULER_TICK_MS,
-  validatePromptText,
   type LoopEntryRecord,
   type ScheduledLoopJob,
-  type SelfPacedWakeup,
+  type SelfPacedState,
 } from "./state.js";
 
 export interface TimerHandleLike {
@@ -133,17 +136,29 @@ export function createLoopExtension<THandle extends TimerHandleLike = ReturnType
       deps.clearInterval ?? (globalThis.clearInterval as unknown as (h: THandle) => void);
 
     const jobs = new Map<string, ScheduledLoopJob>();
-    let pendingWakeup: SelfPacedWakeup | null = null;
-    let selfPacedActive = false;
-    let selfPacedExpiresAt: number | null = null;
+    let selfPaced: SelfPacedState = createEmptySelfPacedState();
     let isShutDown = false;
     let liveCtx: ExtensionContext | null = null;
     let timerHandle: THandle | null = null;
+    let openUiPrompts = 0;
+    let lastStatusText: string | undefined;
+    let dispatchQueuedInSettled = false;
 
     const allIds = () => {
       const ids = new Set<string>(jobs.keys());
-      if (pendingWakeup) ids.add(pendingWakeup.id);
+      if (selfPaced.pending) ids.add(selfPaced.pending.id);
       return ids;
+    };
+
+    const clearSelfPacedState = () => {
+      selfPaced = createEmptySelfPacedState();
+    };
+
+    const clearAllState = () => {
+      jobs.clear();
+      clearSelfPacedState();
+      openUiPrompts = 0;
+      dispatchQueuedInSettled = false;
     };
 
     const stopTimer = () => {
@@ -154,10 +169,10 @@ export function createLoopExtension<THandle extends TimerHandleLike = ReturnType
     };
 
     const syncTimer = () => {
-      const hasWork = jobs.size > 0 || pendingWakeup !== null;
+      const hasWork = jobs.size > 0 || selfPaced.pending !== null;
       if (!isShutDown && liveCtx && isResidentMode(liveCtx.mode) && hasWork) {
         if (timerHandle === null) {
-          timerHandle = setIntervalFn(onTick, SCHEDULER_TICK_MS);
+          timerHandle = setIntervalFn(() => onTick(false), SCHEDULER_TICK_MS);
           timerHandle.unref?.();
         }
       } else {
@@ -165,20 +180,34 @@ export function createLoopExtension<THandle extends TimerHandleLike = ReturnType
       }
     };
 
-    const updateStatus = (ctx: ExtensionContext) => {
-      ctx.ui.setStatus("loop", formatLoopStatusBadge([...jobs.values()], pendingWakeup, clock()));
+    const pushStatus = (ctx: ExtensionContext, force = false) => {
+      const next = formatLoopStatusBadge([...jobs.values()], selfPaced.pending, clock());
+      if (force || next !== lastStatusText) {
+        lastStatusText = next;
+        ctx.ui.setStatus("loop", next);
+      }
+    };
+
+    const updateStatus = (ctx: ExtensionContext, force = false) => {
+      pushStatus(ctx, force);
       syncTimer();
     };
 
     const persistJobs = (ctx: ExtensionContext) => {
-      const record: LoopEntryRecord = { jobs: [...jobs.values()].map((j) => ({ ...j })) };
+      const record: LoopEntryRecord = {
+        sessionId: ctx.sessionManager.getSessionId(),
+        jobs: [...jobs.values()].map((j) => ({ ...j })),
+      };
       pi.appendEntry(LOOP_ENTRY_TYPE, record);
       updateStatus(ctx);
     };
 
-    const onTick = () => {
+    const onTick = (fromSettled: boolean) => {
       if (isShutDown || !liveCtx || !isResidentMode(liveCtx.mode)) {
         stopTimer();
+        return;
+      }
+      if (openUiPrompts > 0 || dispatchQueuedInSettled) {
         return;
       }
       if (!liveCtx.isIdle() || liveCtx.hasPendingMessages()) {
@@ -197,33 +226,38 @@ export function createLoopExtension<THandle extends TimerHandleLike = ReturnType
         }
       }
       const dueWakeup =
-        pendingWakeup && pendingWakeup.scheduledFor <= nowMs ? pendingWakeup : null;
+        selfPaced.pending && selfPaced.pending.scheduledFor <= nowMs ? selfPaced.pending : null;
 
       if (!dueJob && !dueWakeup) {
-        // Refresh countdown in status bar when tasks exist.
-        liveCtx.ui.setStatus("loop", formatLoopStatusBadge([...jobs.values()], pendingWakeup, nowMs));
+        pushStatus(liveCtx);
         return;
       }
 
       const fireWakeupFirst =
         dueWakeup !== null && (dueJob === null || dueWakeup.scheduledFor <= dueJob.nextFireAt);
 
+      if (fromSettled) {
+        dispatchQueuedInSettled = true;
+      }
+
       if (fireWakeupFirst && dueWakeup) {
-        pendingWakeup = null;
+        selfPaced.pending = null;
         const expired = nowMs >= dueWakeup.expiresAt;
         if (expired) {
-          selfPacedActive = false;
-          selfPacedExpiresAt = null;
+          clearSelfPacedState();
           liveCtx.ui.notify(
             `Self-paced wakeup ${dueWakeup.id} reached its 30-day limit and ran its final iteration.`,
             "info",
           );
         }
         updateStatus(liveCtx);
+        const finalNote = expired
+          ? "\n\n(Final iteration: this self-paced loop has reached its 30-day limit; do not call schedule_wakeup.)"
+          : "";
         pi.sendMessage(
           {
             customType: "loop-tick",
-            content: `[loop wakeup ${dueWakeup.id}] ${dueWakeup.prompt}`,
+            content: `[loop wakeup ${dueWakeup.id}] ${dueWakeup.prompt}${finalNote}`,
             display: true,
           },
           { triggerTurn: true },
@@ -268,13 +302,11 @@ export function createLoopExtension<THandle extends TimerHandleLike = ReturnType
     const restoreFromBranch = (ctx: ExtensionContext) => {
       isShutDown = false;
       liveCtx = ctx;
-      jobs.clear();
-      pendingWakeup = null;
-      selfPacedActive = false;
-      selfPacedExpiresAt = null;
+      clearAllState();
 
       const nowMs = clock();
-      const stored = reconstructJobsFromBranch(ctx.sessionManager.getBranch());
+      const sessionId = ctx.sessionManager.getSessionId();
+      const stored = reconstructJobsFromBranch(ctx.sessionManager.getBranch(), sessionId);
       for (const job of stored) {
         if (jobs.size >= MAX_SCHEDULED_LOOPS) break;
         if (!job.recurring) {
@@ -293,7 +325,7 @@ export function createLoopExtension<THandle extends TimerHandleLike = ReturnType
           // Ignore malformed persisted cron expressions.
         }
       }
-      updateStatus(ctx);
+      updateStatus(ctx, true);
     };
 
     const createCronJob = (
@@ -304,7 +336,7 @@ export function createLoopExtension<THandle extends TimerHandleLike = ReturnType
     ) => {
       liveCtx = ctx;
       const parsed = parseCron(cronExpr);
-      const prompt = validatePromptText(promptRaw, "prompt");
+      const prompt = requireNonEmptyString(promptRaw, "prompt");
 
       if (jobs.size >= MAX_SCHEDULED_LOOPS) {
         throw new Error(
@@ -342,10 +374,8 @@ export function createLoopExtension<THandle extends TimerHandleLike = ReturnType
 
     const stopById = (id: string, ctx: ExtensionContext): { endedLoopWakeup?: true } => {
       liveCtx = ctx;
-      if (pendingWakeup && pendingWakeup.id === id) {
-        pendingWakeup = null;
-        selfPacedActive = false;
-        selfPacedExpiresAt = null;
+      if (selfPaced.pending && selfPaced.pending.id === id) {
+        clearSelfPacedState();
         updateStatus(ctx);
         return { endedLoopWakeup: true };
       }
@@ -357,20 +387,29 @@ export function createLoopExtension<THandle extends TimerHandleLike = ReturnType
       return {};
     };
 
-    const stopAll = (ctx: ExtensionContext): number => {
+    const stopIds = (ids: ReadonlyArray<string>, ctx: ExtensionContext): number => {
       liveCtx = ctx;
-      const count = jobs.size + (pendingWakeup ? 1 : 0);
-      const hadJobs = jobs.size > 0;
-      jobs.clear();
-      pendingWakeup = null;
-      selfPacedActive = false;
-      selfPacedExpiresAt = null;
-      if (hadJobs) {
+      let removed = 0;
+      let removedCron = false;
+      for (const id of ids) {
+        if (selfPaced.pending && selfPaced.pending.id === id) {
+          clearSelfPacedState();
+          removed += 1;
+        } else if (jobs.delete(id)) {
+          removed += 1;
+          removedCron = true;
+        }
+      }
+      if (removedCron) {
         persistJobs(ctx);
       } else {
         updateStatus(ctx);
       }
-      return count;
+      return removed;
+    };
+
+    const stopAll = (ctx: ExtensionContext): number => {
+      return stopIds([...allIds()], ctx);
     };
 
     const handleLoopCommand = async (rawArgs: string, ctx: ExtensionCommandContext) => {
@@ -393,7 +432,7 @@ export function createLoopExtension<THandle extends TimerHandleLike = ReturnType
 
       switch (parsed.kind) {
         case "list": {
-          ctx.ui.notify(formatLoopList([...jobs.values()], pendingWakeup, clock()), "info");
+          ctx.ui.notify(formatLoopList([...jobs.values()], selfPaced.pending, clock()), "info");
           return;
         }
 
@@ -416,27 +455,30 @@ export function createLoopExtension<THandle extends TimerHandleLike = ReturnType
         }
 
         case "manage": {
-          if (jobs.size === 0 && !pendingWakeup) {
+          if (jobs.size === 0 && !selfPaced.pending) {
             ctx.ui.notify(LOOP_USAGE, "info");
             return;
           }
           if (!ctx.hasUI) {
-            ctx.ui.notify(formatLoopList([...jobs.values()], pendingWakeup, clock()), "info");
+            ctx.ui.notify(formatLoopList([...jobs.values()], selfPaced.pending, clock()), "info");
             return;
           }
           const nowMs = clock();
           const optionToId = new Map<string, string>();
+          const snapshotIds: string[] = [];
           const choices: string[] = [];
           for (const job of jobs.values()) {
             const nextIn = formatRelativeMs(Math.max(0, job.nextFireAt - nowMs));
             const label = `Stop ${job.id} · ${job.humanSchedule} (next ${nextIn}): ${job.prompt}`;
             optionToId.set(label, job.id);
+            snapshotIds.push(job.id);
             choices.push(label);
           }
-          if (pendingWakeup) {
-            const nextIn = formatRelativeMs(Math.max(0, pendingWakeup.scheduledFor - nowMs));
-            const label = `Stop ${pendingWakeup.id} · self-paced (next ${nextIn}): ${pendingWakeup.prompt}`;
-            optionToId.set(label, pendingWakeup.id);
+          if (selfPaced.pending) {
+            const nextIn = formatRelativeMs(Math.max(0, selfPaced.pending.scheduledFor - nowMs));
+            const label = `Stop ${selfPaced.pending.id} · self-paced (next ${nextIn}): ${selfPaced.pending.prompt}`;
+            optionToId.set(label, selfPaced.pending.id);
+            snapshotIds.push(selfPaced.pending.id);
             choices.push(label);
           }
           const stopAllLabel = `Stop all (${choices.length})`;
@@ -445,7 +487,7 @@ export function createLoopExtension<THandle extends TimerHandleLike = ReturnType
           const selected = await ctx.ui.select("Scheduled loops (select to stop)", choices);
           if (isShutDown || selected === undefined) return;
           if (selected === stopAllLabel) {
-            const count = stopAll(ctx);
+            const count = stopIds(snapshotIds, ctx);
             ctx.ui.notify(`Stopped ${count} scheduled loop(s).`, "info");
             return;
           }
@@ -477,9 +519,11 @@ export function createLoopExtension<THandle extends TimerHandleLike = ReturnType
 
         case "self-paced": {
           const nowMs = clock();
-          selfPacedActive = true;
-          selfPacedExpiresAt = nowMs + RECURRING_TTL_MS;
-          pendingWakeup = null;
+          selfPaced = {
+            active: true,
+            expiresAt: nowMs + RECURRING_TTL_MS,
+            pending: null,
+          };
           updateStatus(ctx);
           ctx.ui.notify("Started self-paced /loop.", "info");
           pi.sendMessage(
@@ -501,11 +545,14 @@ export function createLoopExtension<THandle extends TimerHandleLike = ReturnType
       if (event.reason === "fork" || event.reason === "new") {
         isShutDown = false;
         liveCtx = ctx;
-        jobs.clear();
-        pendingWakeup = null;
-        selfPacedActive = false;
-        selfPacedExpiresAt = null;
-        updateStatus(ctx);
+        clearAllState();
+        // Write a session-scoped empty tombstone on fork so later /reload, --resume, or /tree
+        // never resurrects copied parent entries even if legacy entries lack sessionId.
+        if (event.reason === "fork") {
+          persistJobs(ctx);
+        } else {
+          updateStatus(ctx, true);
+        }
         return;
       }
       restoreFromBranch(ctx);
@@ -518,17 +565,34 @@ export function createLoopExtension<THandle extends TimerHandleLike = ReturnType
     pi.on("session_shutdown", (_event: SessionShutdownEvent) => {
       isShutDown = true;
       liveCtx = null;
-      jobs.clear();
-      pendingWakeup = null;
-      selfPacedActive = false;
-      selfPacedExpiresAt = null;
+      lastStatusText = undefined;
+      clearAllState();
       stopTimer();
     });
 
-    pi.on("agent_settled", (_event: AgentSettledEvent, ctx: ExtensionContext) => {
+    pi.on("ui_prompt_start", (_event: UIPromptStartEvent) => {
+      openUiPrompts += 1;
+    });
+
+    pi.on("ui_prompt_end", (_event: UIPromptEndEvent) => {
+      openUiPrompts = Math.max(0, openUiPrompts - 1);
+    });
+
+    pi.on("agent_start", () => {
+      dispatchQueuedInSettled = false;
+    });
+
+    pi.on("agent_settled", (event: AgentSettledEvent, ctx: ExtensionContext) => {
       if (isShutDown) return;
       liveCtx = ctx;
-      onTick();
+      dispatchQueuedInSettled = false;
+      // If a self-paced loop iteration settled without scheduling another wakeup, the loop has ended.
+      if (selfPaced.active && !selfPaced.pending) {
+        clearSelfPacedState();
+        updateStatus(ctx);
+      }
+      if (event.aborted) return;
+      onTick(true);
     });
 
     pi.registerTool({
@@ -541,7 +605,10 @@ export function createLoopExtension<THandle extends TimerHandleLike = ReturnType
       async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
         const obj = assertNoUnknownKeys(params, ["cron", "prompt", "recurring"], "cron_create");
         assertResidentSession(ctx, "cron_create");
-        const recurring = obj.recurring === undefined ? true : Boolean(obj.recurring);
+        if (obj.recurring !== undefined && typeof obj.recurring !== "boolean") {
+          throw new Error("cron_create parameter 'recurring' must be a boolean.");
+        }
+        const recurring = obj.recurring ?? true;
         const { job, otherOneShots } = createCronJob(
           obj.cron as string,
           obj.prompt,
@@ -575,14 +642,15 @@ export function createLoopExtension<THandle extends TimerHandleLike = ReturnType
           recurring: j.recurring,
           nextFireAt: Math.max(nowMs, j.nextFireAt),
         }));
-        if (pendingWakeup) {
+        if (selfPaced.pending) {
+          const noopTag = selfPaced.pending.noop ? " [noop]" : "";
           list.push({
-            id: pendingWakeup.id,
+            id: selfPaced.pending.id,
             cron: "self-paced",
-            humanSchedule: `Self-paced wakeup (${pendingWakeup.clampedDelaySeconds}s): ${pendingWakeup.reason}`,
-            prompt: pendingWakeup.prompt,
+            humanSchedule: `Self-paced wakeup (${selfPaced.pending.clampedDelaySeconds}s): ${selfPaced.pending.reason}${noopTag}`,
+            prompt: selfPaced.pending.prompt,
             recurring: false,
-            nextFireAt: Math.max(nowMs, pendingWakeup.scheduledFor),
+            nextFireAt: Math.max(nowMs, selfPaced.pending.scheduledFor),
           });
         }
         return toolResult({ jobs: list });
@@ -597,7 +665,7 @@ export function createLoopExtension<THandle extends TimerHandleLike = ReturnType
       parameters: CronDeleteParameters,
       async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
         const obj = assertNoUnknownKeys(params, ["id"], "cron_delete");
-        const id = validatePromptText(obj.id, "id");
+        const id = requireNonEmptyString(obj.id, "id");
         const res = stopById(id, ctx);
         return toolResult({ id, ...res });
       },
@@ -619,11 +687,16 @@ export function createLoopExtension<THandle extends TimerHandleLike = ReturnType
         assertResidentSession(ctx, "schedule_wakeup");
         liveCtx = ctx;
 
+        if (obj.stop !== undefined && typeof obj.stop !== "boolean") {
+          throw new Error("schedule_wakeup parameter 'stop' must be a boolean.");
+        }
+        if (obj.noop !== undefined && typeof obj.noop !== "boolean") {
+          throw new Error("schedule_wakeup parameter 'noop' must be a boolean.");
+        }
+
         if (obj.stop === true) {
-          const cancelledWakeups = pendingWakeup ? 1 : 0;
-          pendingWakeup = null;
-          selfPacedActive = false;
-          selfPacedExpiresAt = null;
+          const cancelledWakeups = selfPaced.pending ? 1 : 0;
+          clearSelfPacedState();
           updateStatus(ctx);
           return toolResult({
             stopped: true,
@@ -634,29 +707,30 @@ export function createLoopExtension<THandle extends TimerHandleLike = ReturnType
         if (typeof obj.delaySeconds !== "number" || !Number.isFinite(obj.delaySeconds)) {
           throw new Error("schedule_wakeup requires a finite numeric delaySeconds unless stop is true.");
         }
-        const reason = validatePromptText(obj.reason, "reason");
-        const prompt = validatePromptText(obj.prompt, "prompt");
+        const reason = requireNonEmptyString(obj.reason, "reason");
+        const prompt = requireNonEmptyString(obj.prompt, "prompt");
 
         const rawDelay = Math.round(obj.delaySeconds);
         const clampedDelaySeconds = Math.min(
           MAX_WAKEUP_DELAY_SECONDS,
           Math.max(MIN_WAKEUP_DELAY_SECONDS, rawDelay),
         );
-        const wasClamped = clampedDelaySeconds !== obj.delaySeconds;
+        const wasClamped = clampedDelaySeconds !== rawDelay;
         const nowMs = clock();
         const scheduledFor = nowMs + clampedDelaySeconds * 1_000;
-        const outsideLoop = !selfPacedActive;
-        const id = pendingWakeup?.id ?? generateJobId(allIds());
+        const outsideLoop = !selfPaced.active;
+        const id = selfPaced.pending?.id ?? generateJobId(allIds());
+        const noop = obj.noop === true;
 
-        pendingWakeup = {
+        selfPaced.pending = {
           id,
           prompt,
           reason,
           scheduledFor,
           clampedDelaySeconds,
-          createdAt: pendingWakeup?.createdAt ?? nowMs,
-          expiresAt: selfPacedExpiresAt ?? nowMs + RECURRING_TTL_MS,
-          noop: obj.noop === true,
+          createdAt: selfPaced.active && selfPaced.pending ? selfPaced.pending.createdAt : nowMs,
+          expiresAt: selfPaced.expiresAt ?? nowMs + RECURRING_TTL_MS,
+          noop,
         };
         updateStatus(ctx);
 
@@ -665,6 +739,7 @@ export function createLoopExtension<THandle extends TimerHandleLike = ReturnType
           scheduledFor,
           clampedDelaySeconds,
           wasClamped,
+          ...(noop ? { noop: true } : {}),
           ...(outsideLoop ? { outsideLoop: true } : {}),
         });
       },

@@ -35,15 +35,17 @@ export function parseLoopCommandArgs(rawArgs: string): ParsedLoopCommand {
     return { kind: "stop", target };
   }
 
+  // Bare interval with no prompt (e.g. `/loop 5m`) is a missing-prompt error, not a self-paced prompt.
+  if (/^\d+(?:\.\d+)?(s|m|h|d)$/i.test(trimmed)) {
+    throw new Error(`Missing prompt after interval "${trimmed}". ${LOOP_USAGE}`);
+  }
+
   // Leading shorthand interval: e.g. `5m check deploy`, `30s poll`, `2h review`, `1d digest`
   const leading = trimmed.match(/^(\d+(?:\.\d+)?)(s|m|h|d)\s+([\s\S]+)$/i);
   if (leading && leading[1] !== undefined && leading[2] !== undefined && leading[3] !== undefined) {
     const amount = Number(leading[1]);
     const unit = normalizeUnit(leading[2]);
     const prompt = leading[3].trim();
-    if (prompt.length === 0) {
-      throw new Error("Prompt must not be empty after interval.");
-    }
     return {
       kind: "fixed",
       interval: intervalToCron(amount, unit),
@@ -59,9 +61,6 @@ export function parseLoopCommandArgs(rawArgs: string): ParsedLoopCommand {
     const prompt = trailing[1].trim();
     const amount = Number(trailing[2]);
     const unit = normalizeUnit(trailing[3]);
-    if (prompt.length === 0) {
-      throw new Error("Prompt must not be empty before 'every <interval>'.");
-    }
     return {
       kind: "fixed",
       interval: intervalToCron(amount, unit),
@@ -100,8 +99,9 @@ export function formatLoopList(
   }
   if (wakeup) {
     const nextIn = formatRelativeMs(Math.max(0, wakeup.scheduledFor - nowMs));
+    const noopTag = wakeup.noop ? " [noop]" : "";
     lines.push(
-      `${wakeup.id}  self-paced (${wakeup.clampedDelaySeconds}s: ${wakeup.reason})  [next in ${nextIn}]  ${wakeup.prompt}`,
+      `${wakeup.id}  self-paced (${wakeup.clampedDelaySeconds}s: ${wakeup.reason})${noopTag}  [next in ${nextIn}]  ${wakeup.prompt}`,
     );
   }
   return lines.join("\n");

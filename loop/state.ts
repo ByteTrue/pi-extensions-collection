@@ -30,8 +30,19 @@ export interface SelfPacedWakeup {
   noop: boolean;
 }
 
+export interface SelfPacedState {
+  active: boolean;
+  expiresAt: number | null;
+  pending: SelfPacedWakeup | null;
+}
+
 export interface LoopEntryRecord {
+  sessionId: string;
   jobs: ScheduledLoopJob[];
+}
+
+export function createEmptySelfPacedState(): SelfPacedState {
+  return { active: false, expiresAt: null, pending: null };
 }
 
 export function generateJobId(existing: ReadonlySet<string>): string {
@@ -59,7 +70,7 @@ export function assertNoUnknownKeys(
   return obj;
 }
 
-export function validatePromptText(raw: unknown, fieldName = "prompt"): string {
+export function requireNonEmptyString(raw: unknown, fieldName: string): string {
   if (typeof raw !== "string") {
     throw new Error(`${fieldName} must be a string.`);
   }
@@ -123,14 +134,21 @@ function isValidStoredJob(value: unknown): value is ScheduledLoopJob {
   );
 }
 
+/**
+ * Reconstructs the latest persisted scheduled loops belonging to `sessionId`.
+ * Entries written by a different session (e.g. copied into a forked session file by
+ * `/fork` or `pi --fork`) are ignored so forks never inherit or resurrect parent loops.
+ */
 export function reconstructJobsFromBranch(
   entries: ReadonlyArray<{ type: string; customType?: string; data?: unknown }>,
+  sessionId: string,
 ): ScheduledLoopJob[] {
   let latest: ScheduledLoopJob[] = [];
   for (const entry of entries) {
     if (entry.type !== "custom" || entry.customType !== LOOP_ENTRY_TYPE) continue;
-    const data = entry.data as LoopEntryRecord | undefined;
+    const data = entry.data as Partial<LoopEntryRecord> | undefined;
     if (!data || typeof data !== "object" || !Array.isArray(data.jobs)) continue;
+    if (typeof data.sessionId === "string" && data.sessionId !== sessionId) continue;
     latest = data.jobs.filter(isValidStoredJob).map((j) => ({ ...j }));
   }
   return latest;

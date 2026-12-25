@@ -1,5 +1,6 @@
 import type {
   AgentSettledEvent,
+  AgentStartEvent,
   ExtensionAPI,
   ExtensionCommandContext,
   ExtensionContext,
@@ -10,6 +11,8 @@ import type {
   SessionStartEvent,
   SessionTreeEvent,
   ToolDefinition,
+  UIPromptEndEvent,
+  UIPromptStartEvent,
 } from "@earendil-works/pi-coding-agent";
 
 export interface RecordedUiCalls {
@@ -112,6 +115,17 @@ export function createFakePiHarness(options: FakePiHarnessOptions = {}) {
   const sessionId = options.sessionId ?? "sess-1";
   const sessionFile = options.sessionFile ?? "/tmp/sess-1.jsonl";
 
+  async function emit<TResult = void>(eventName: string, event: any): Promise<TResult | undefined> {
+    const list = handlers.get(eventName) ?? [];
+    let lastResult: any;
+    const ctx = makeCtx();
+    for (const handler of list) {
+      const res = await handler(event, ctx);
+      if (res !== undefined) lastResult = res;
+    }
+    return lastResult;
+  }
+
   const makeCtx = (): ExtensionContext => {
     const ui = {
       setStatus(key: string, text: string | undefined) {
@@ -124,9 +138,26 @@ export function createFakePiHarness(options: FakePiHarnessOptions = {}) {
       },
       async select(title: string, choices: string[], opts?: ExtensionUIDialogOptions) {
         assertLive("ctx.ui.select");
-        const result = selectHandler ? await selectHandler(title, choices, opts) : selectResult;
-        uiCalls.selects.push({ title, options: [...choices], opts, result });
-        return result;
+        await emit("ui_prompt_start", {
+          type: "ui_prompt_start",
+          reason: "ui_prompt",
+          kind: "select",
+          title,
+        } satisfies UIPromptStartEvent);
+        try {
+          const result = selectHandler ? await selectHandler(title, choices, opts) : selectResult;
+          uiCalls.selects.push({ title, options: [...choices], opts, result });
+          return result;
+        } finally {
+          if (!invalidated) {
+            await emit("ui_prompt_end", {
+              type: "ui_prompt_end",
+              reason: "ui_prompt",
+              kind: "select",
+              title,
+            } satisfies UIPromptEndEvent);
+          }
+        }
       },
     };
 
@@ -210,6 +241,10 @@ export function createFakePiHarness(options: FakePiHarnessOptions = {}) {
     sendMessage(message: RecordedSentMessage["message"], options?: RecordedSentMessage["options"]) {
       assertLive("pi.sendMessage");
       sentMessages.push({ message, options });
+      if (options?.triggerTurn) {
+        // Matches Pi's real AgentSession.sendCustomMessage(), which synchronously enters an active run.
+        idle = false;
+      }
       branch.push({
         type: "custom_message",
         id: `entry-${nextEntryId++}`,
@@ -222,17 +257,6 @@ export function createFakePiHarness(options: FakePiHarnessOptions = {}) {
       });
     },
   } as unknown as ExtensionAPI;
-
-  async function emit<TResult = void>(eventName: string, event: any): Promise<TResult | undefined> {
-    const list = handlers.get(eventName) ?? [];
-    let lastResult: any;
-    const ctx = makeCtx();
-    for (const handler of list) {
-      const res = await handler(event, ctx);
-      if (res !== undefined) lastResult = res;
-    }
-    return lastResult;
-  }
 
   const fakeSetInterval = (cb: () => void, intervalMs: number): FakeTimerHandle => {
     const handle: FakeTimerHandle = {
@@ -329,7 +353,28 @@ export function createFakePiHarness(options: FakePiHarnessOptions = {}) {
       await emit("session_shutdown", { type: "session_shutdown", reason });
       invalidated = true;
     },
+    async emitUiPromptStart(kind: UIPromptStartEvent["kind"] = "confirm", title?: string) {
+      await emit("ui_prompt_start", {
+        type: "ui_prompt_start",
+        reason: "ui_prompt",
+        kind,
+        title,
+      } satisfies UIPromptStartEvent);
+    },
+    async emitUiPromptEnd(kind: UIPromptEndEvent["kind"] = "confirm", title?: string) {
+      await emit("ui_prompt_end", {
+        type: "ui_prompt_end",
+        reason: "ui_prompt",
+        kind,
+        title,
+      } satisfies UIPromptEndEvent);
+    },
+    async emitAgentStart() {
+      idle = false;
+      await emit("agent_start", { type: "agent_start" } satisfies AgentStartEvent);
+    },
     async emitAgentSettled(aborted = false) {
+      idle = true;
       await emit("agent_settled", { type: "agent_settled", aborted } satisfies AgentSettledEvent);
     },
   };

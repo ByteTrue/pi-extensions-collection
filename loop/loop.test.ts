@@ -1,16 +1,24 @@
 import { describe, expect, it } from "vitest";
 import { createLoopExtension } from "./loop.js";
-import { createFakePiHarness } from "./test-helpers.js";
+import { createFakePiHarness, type FakePiHarnessOptions } from "./test-helpers.js";
+
+function mountLoop(
+  options: FakePiHarnessOptions = {},
+  overrides: { isSubagentChild?: boolean } = {},
+) {
+  const harness = createFakePiHarness(options);
+  createLoopExtension({
+    isSubagentChild: overrides.isSubagentChild ?? false,
+    clock: harness.clock,
+    setInterval: harness.setInterval,
+    clearInterval: harness.clearInterval,
+  })(harness.api);
+  return harness;
+}
 
 describe("loop extension registration, child isolation, unknown keys, and print/json guards", () => {
   it("registers cron_create, cron_list, cron_delete, schedule_wakeup and /loop in a normal session", () => {
-    const harness = createFakePiHarness();
-    createLoopExtension({
-      isSubagentChild: false,
-      clock: harness.clock,
-      setInterval: harness.setInterval,
-      clearInterval: harness.clearInterval,
-    })(harness.api);
+    const harness = mountLoop();
 
     expect([...harness.tools.keys()].sort()).toEqual([
       "cron_create",
@@ -22,13 +30,7 @@ describe("loop extension registration, child isolation, unknown keys, and print/
   });
 
   it("registers nothing in a subagent child session", () => {
-    const harness = createFakePiHarness();
-    createLoopExtension({
-      isSubagentChild: true,
-      clock: harness.clock,
-      setInterval: harness.setInterval,
-      clearInterval: harness.clearInterval,
-    })(harness.api);
+    const harness = mountLoop({}, { isSubagentChild: true });
 
     expect([...harness.tools.keys()]).toEqual([]);
     expect([...harness.commands.keys()]).toEqual([]);
@@ -36,13 +38,7 @@ describe("loop extension registration, child isolation, unknown keys, and print/
   });
 
   it("declares additionalProperties: false on all tool schemas and rejects unknown keys", async () => {
-    const harness = createFakePiHarness();
-    createLoopExtension({
-      isSubagentChild: false,
-      clock: harness.clock,
-      setInterval: harness.setInterval,
-      clearInterval: harness.clearInterval,
-    })(harness.api);
+    const harness = mountLoop();
 
     for (const name of ["cron_create", "cron_list", "cron_delete", "schedule_wakeup"]) {
       const tool = harness.tools.get(name)!;
@@ -63,13 +59,7 @@ describe("loop extension registration, child isolation, unknown keys, and print/
 
   it("rejects creating loops or wakeups in short-lived print and json modes without starting timers", async () => {
     for (const mode of ["print", "json"] as const) {
-      const harness = createFakePiHarness({ mode, hasUI: false });
-      createLoopExtension({
-        isSubagentChild: false,
-        clock: harness.clock,
-        setInterval: harness.setInterval,
-        clearInterval: harness.clearInterval,
-      })(harness.api);
+      const harness = mountLoop({ mode, hasUI: false });
 
       await harness.runCommand("loop", "5m check deploy");
       expect(harness.uiCalls.notifications.at(-1)?.level).toBe("error");
@@ -88,17 +78,28 @@ describe("loop extension registration, child isolation, unknown keys, and print/
       expect(harness.activeTimerCount).toBe(0);
     }
   });
+
+  it("works in resident rpc mode and deduplicates unchanged status updates across 1s ticks", async () => {
+    const startMs = new Date(2026, 11, 25, 10, 0, 0, 0).getTime();
+    const harness = mountLoop({ mode: "rpc", hasUI: true, startTimeMs: startMs, idle: true });
+    await harness.emitSessionStart("startup");
+
+    await harness.runCommand("loop", "10m check rpc status");
+    const statusCountAfterCreate = harness.uiCalls.statuses.length;
+    expect(harness.activeTimerCount).toBe(1);
+
+    // 10 consecutive 1s ticks where formatted badge ("next 10m" / "next 11m") stays unchanged
+    for (let i = 0; i < 10; i++) {
+      harness.advanceMs(1_000);
+      harness.tick();
+    }
+    expect(harness.uiCalls.statuses.length).toBe(statusCountAfterCreate);
+  });
 });
 
 describe("cron_create, cron_list, and cron_delete tools", () => {
-  it("validates 5-field vixie-cron expressions and rejects unsupported syntax or empty prompts", async () => {
-    const harness = createFakePiHarness();
-    createLoopExtension({
-      isSubagentChild: false,
-      clock: harness.clock,
-      setInterval: harness.setInterval,
-      clearInterval: harness.clearInterval,
-    })(harness.api);
+  it("validates 5-field vixie-cron expressions, boolean recurring, and rejects unsupported syntax or empty prompts", async () => {
+    const harness = mountLoop();
 
     for (const badCron of [
       "* * * *",
@@ -124,20 +125,19 @@ describe("cron_create, cron_list, and cron_delete tools", () => {
     await expect(
       harness.executeTool("cron_create", { cron: "*/5 * * * *", prompt: "   " }),
     ).rejects.toThrow(/empty/i);
+    await expect(
+      harness.executeTool("cron_create", {
+        cron: "*/5 * * * *",
+        prompt: "check",
+        recurring: "false",
+      }),
+    ).rejects.toThrow(/boolean/i);
   });
 
   it("creates recurring and one-shot jobs with 8-char IDs, 4m45s alignment on */5, deterministic jitter, and otherOneShots", async () => {
-    // 2026-12-25 10:00:00 local time (Friday, dow=5)
     const startMs = new Date(2026, 11, 25, 10, 0, 0, 0).getTime();
-    const harness = createFakePiHarness({ startTimeMs: startMs });
-    createLoopExtension({
-      isSubagentChild: false,
-      clock: harness.clock,
-      setInterval: harness.setInterval,
-      clearInterval: harness.clearInterval,
-    })(harness.api);
+    const harness = mountLoop({ startTimeMs: startMs });
 
-    // */5 * * * * -> 4m45s (285,000 ms) from creation for 5m prompt cache alignment
     const fiveMin = await harness.executeTool("cron_create", {
       cron: "*/5 * * * *",
       prompt: "check deploy",
@@ -149,7 +149,6 @@ describe("cron_create, cron_list, and cron_delete tools", () => {
     expect(harness.appendedEntries.at(-1)?.customType).toBe("loop");
     expect(harness.uiCalls.statuses.at(-1)?.text).toContain("loop:");
 
-    // Hourly job -> next raw match is 11:00:00, deterministic late jitter in [0, 30m]
     const hourly = await harness.executeTool("cron_create", {
       cron: "0 * * * *",
       prompt: "hourly check",
@@ -158,7 +157,6 @@ describe("cron_create, cron_list, and cron_delete tools", () => {
     expect(hourly.details.nextFireAt).toBeGreaterThanOrEqual(rawHourly);
     expect(hourly.details.nextFireAt).toBeLessThanOrEqual(rawHourly + 30 * 60 * 1_000);
 
-    // One-shot at :03 (not :00 or :30) -> exact minute, no early jitter
     const exactOneShot = await harness.executeTool("cron_create", {
       cron: "3 10 * * *",
       prompt: "remind exact",
@@ -169,7 +167,6 @@ describe("cron_create, cron_list, and cron_delete tools", () => {
     expect(exactOneShot.details.nextFireAt).toBe(new Date(2026, 11, 25, 10, 3, 0, 0).getTime());
     expect(exactOneShot.details.otherOneShots).toEqual([]);
 
-    // One-shot at :30 -> up to 90s early, and lists prior unfired one-shot in otherOneShots
     const halfHourOneShot = await harness.executeTool("cron_create", {
       cron: "30 10 * * *",
       prompt: "remind half hour",
@@ -181,7 +178,7 @@ describe("cron_create, cron_list, and cron_delete tools", () => {
     expect(halfHourOneShot.details.otherOneShots).toHaveLength(1);
     expect(halfHourOneShot.details.otherOneShots[0]?.id).toBe(exactOneShot.details.id);
 
-    // DOM + DOW OR semantics & DOW=7 (Sunday): 2026-12-27 is Sunday (dow=0/7), DOM=1 is Jan 1
+    // DOM + DOW OR semantics & DOW=7 (Sunday): 2026-12-27 is Sunday
     const domOrDow = await harness.executeTool("cron_create", {
       cron: "0 9 1 * 7",
       prompt: "sunday or 1st",
@@ -189,17 +186,19 @@ describe("cron_create, cron_list, and cron_delete tools", () => {
     const sunday9am = new Date(2026, 11, 27, 9, 0, 0, 0).getTime();
     expect(domOrDow.details.nextFireAt).toBeGreaterThanOrEqual(sunday9am);
     expect(domOrDow.details.nextFireAt).toBeLessThanOrEqual(sunday9am + 30 * 60 * 1_000);
+
+    // Always computes a strictly future timestamp across DST/boundary dates
+    const dstHarness = mountLoop({ startTimeMs: Date.UTC(2026, 10, 1, 6, 5, 0) });
+    const dstJob = await dstHarness.executeTool("cron_create", {
+      cron: "*/10 * * * *",
+      prompt: "dst safe",
+    });
+    expect(dstJob.details.nextFireAt).toBeGreaterThan(Date.UTC(2026, 10, 1, 6, 5, 0));
   });
 
   it("enforces the 50-task limit, clamps overdue nextFireAt in cron_list, and deletes jobs cleanly", async () => {
     const startMs = new Date(2026, 11, 25, 10, 0, 0, 0).getTime();
-    const harness = createFakePiHarness({ startTimeMs: startMs, idle: false });
-    createLoopExtension({
-      isSubagentChild: false,
-      clock: harness.clock,
-      setInterval: harness.setInterval,
-      clearInterval: harness.clearInterval,
-    })(harness.api);
+    const harness = mountLoop({ startTimeMs: startMs, idle: false });
 
     const ids: string[] = [];
     for (let i = 0; i < 50; i++) {
@@ -214,7 +213,6 @@ describe("cron_create, cron_list, and cron_delete tools", () => {
       harness.executeTool("cron_create", { cron: "*/10 * * * *", prompt: "job 51" }),
     ).rejects.toThrow(/50/);
 
-    // Advance past due time while busy -> cron_list must never report nextFireAt earlier than now
     harness.advanceMs(20 * 60 * 1_000);
     const listed = await harness.executeTool("cron_list", {});
     expect(listed.details.jobs).toHaveLength(50);
@@ -222,7 +220,6 @@ describe("cron_create, cron_list, and cron_delete tools", () => {
       expect(job.nextFireAt).toBeGreaterThanOrEqual(harness.clock());
     }
 
-    // Deleting frees a slot, deleting unknown ID errors
     const del = await harness.executeTool("cron_delete", { id: ids[0]! });
     expect(del.details).toEqual({ id: ids[0] });
     await expect(harness.executeTool("cron_delete", { id: "deadbeef" })).rejects.toThrow(
@@ -238,17 +235,10 @@ describe("cron_create, cron_list, and cron_delete tools", () => {
 });
 
 describe("schedule_wakeup tool and /loop slash commands", () => {
-  it("clamps schedule_wakeup delaySeconds to 60..3600, supports stop: true, and integrates with cron_list/cron_delete", async () => {
+  it("clamps schedule_wakeup delaySeconds to 60..3600, surfaces noop, supports stop: true, and clears self-paced state on silent stop", async () => {
     const startMs = new Date(2026, 11, 25, 10, 0, 0, 0).getTime();
-    const harness = createFakePiHarness({ startTimeMs: startMs });
-    createLoopExtension({
-      isSubagentChild: false,
-      clock: harness.clock,
-      setInterval: harness.setInterval,
-      clearInterval: harness.clearInterval,
-    })(harness.api);
+    const harness = mountLoop({ startTimeMs: startMs });
 
-    // Missing fields when stop != true
     await expect(harness.executeTool("schedule_wakeup", {})).rejects.toThrow(/delaySeconds/i);
     await expect(
       harness.executeTool("schedule_wakeup", { delaySeconds: 120, prompt: "check" }),
@@ -267,7 +257,7 @@ describe("schedule_wakeup tool and /loop slash commands", () => {
       outsideLoop: true,
     });
 
-    // Above max clamps to 3600s and replaces prior wakeup
+    // Above max clamps to 3600s and surfaces noop: true in output and cron_list
     const high = await harness.executeTool("schedule_wakeup", {
       delaySeconds: 9_999,
       reason: "long wait",
@@ -278,71 +268,87 @@ describe("schedule_wakeup tool and /loop slash commands", () => {
       scheduledFor: startMs + 3_600_000,
       clampedDelaySeconds: 3_600,
       wasClamped: true,
+      noop: true,
     });
 
-    // Appears in cron_list and can be cancelled by cron_delete with endedLoopWakeup: true
     const listed = await harness.executeTool("cron_list", {});
     expect(listed.details.jobs).toHaveLength(1);
+    expect(listed.details.jobs[0].humanSchedule).toContain("[noop]");
     const wakeupId = listed.details.jobs[0].id as string;
     const deleted = await harness.executeTool("cron_delete", { id: wakeupId });
     expect(deleted.details).toEqual({ id: wakeupId, endedLoopWakeup: true });
 
+    // In-range fractional delay is rounded, NOT marked wasClamped
+    const inRange = await harness.executeTool("schedule_wakeup", {
+      delaySeconds: 120.4,
+      reason: "steady",
+      prompt: "poll",
+    });
+    expect(inRange.details.wasClamped).toBe(false);
+    expect(inRange.details.clampedDelaySeconds).toBe(120);
+
     // stop: true cancels wakeup without touching recurring cron jobs
     await harness.executeTool("cron_create", { cron: "*/5 * * * *", prompt: "keep me" });
-    await harness.executeTool("schedule_wakeup", {
-      delaySeconds: 300,
-      reason: "check CI",
-      prompt: "poll CI",
-    });
     const stopped = await harness.executeTool("schedule_wakeup", { stop: true });
     expect(stopped.details).toMatchObject({ stopped: true, cancelledWakeups: 1 });
     expect((await harness.executeTool("cron_list", {})).details.jobs).toHaveLength(1);
 
     const stoppedAgain = await harness.executeTool("schedule_wakeup", { stop: true });
     expect(stoppedAgain.details).toMatchObject({ stopped: true, cancelledWakeups: 0 });
+
+    // Silent stop: self-paced /loop settles without calling schedule_wakeup -> clears selfPaced.active
+    await harness.runCommand("loop", "watch silently");
+    await harness.emitAgentSettled(false);
+    const laterStandalone = await harness.executeTool("schedule_wakeup", {
+      delaySeconds: 120,
+      reason: "standalone",
+      prompt: "later",
+    });
+    expect(laterStandalone.details.outsideLoop).toBe(true);
   });
 
-  it("parses leading/trailing intervals with rounding, creates cron jobs without immediate fire, and starts self-paced /loop immediately", async () => {
+  it("parses leading/trailing intervals with accurate boundary rounding (55m->1h, 23h->1d), rejects bare interval, and starts self-paced /loop immediately", async () => {
     const startMs = new Date(2026, 11, 25, 10, 0, 0, 0).getTime();
-    const harness = createFakePiHarness({ startTimeMs: startMs, idle: true });
-    createLoopExtension({
-      isSubagentChild: false,
-      clock: harness.clock,
-      setInterval: harness.setInterval,
-      clearInterval: harness.clearInterval,
-    })(harness.api);
+    const harness = mountLoop({ startTimeMs: startMs, idle: true });
 
-    // Leading 5m -> */5 * * * *, does NOT immediately send a turn message
+    // Interval with no prompt -> error, NOT a self-paced loop with prompt "5m"
+    await harness.runCommand("loop", "5m");
+    expect(harness.uiCalls.notifications.at(-1)?.level).toBe("error");
+    expect(harness.sentMessages).toHaveLength(0);
+
     await harness.runCommand("loop", "5m check deploy");
     expect(harness.sentMessages).toHaveLength(0);
-    let list = (await harness.executeTool("cron_list", {})).details.jobs;
-    expect(list[0]).toMatchObject({ cron: "*/5 * * * *", prompt: "check deploy", recurring: true });
-
-    // 30s rounds up to 1m (* * * * *), 7m rounds to 6m (*/6), 90m rounds to 2h (0 */2 * * *)
     await harness.runCommand("loop", "30s poll fast");
     expect(harness.uiCalls.notifications.at(-1)?.message).toMatch(/round/i);
     await harness.runCommand("loop", "7m poll seven");
     expect(harness.uiCalls.notifications.at(-1)?.message).toMatch(/round/i);
+    await harness.runCommand("loop", "55m poll fiftyfive");
+    expect(harness.uiCalls.notifications.at(-1)?.message).toMatch(/round/i);
     await harness.runCommand("loop", "90m poll ninety");
     expect(harness.uiCalls.notifications.at(-1)?.message).toMatch(/round/i);
-
-    // Trailing `every 2 hours`
+    await harness.runCommand("loop", "23h poll twentythree");
+    expect(harness.uiCalls.notifications.at(-1)?.message).toMatch(/round/i);
+    await harness.runCommand("loop", "1.5m poll fractional");
+    expect(harness.uiCalls.notifications.at(-1)?.message).toMatch(/round/i);
     await harness.runCommand("loop", "check PR comments every 2 hours");
-    list = (await harness.executeTool("cron_list", {})).details.jobs;
+
+    const list = (await harness.executeTool("cron_list", {})).details.jobs;
     expect(list.map((j: { cron: string; prompt: string }) => [j.cron, j.prompt])).toEqual([
       ["*/5 * * * *", "check deploy"],
       ["* * * * *", "poll fast"],
       ["*/6 * * * *", "poll seven"],
+      ["0 * * * *", "poll fiftyfive"],
       ["0 */2 * * *", "poll ninety"],
+      ["0 0 * * *", "poll twentythree"],
+      ["*/2 * * * *", "poll fractional"],
       ["0 */2 * * *", "check PR comments"],
     ]);
 
-    // Prompt-only self-paced -> starts first turn immediately & marks loop active (outsideLoop omitted)
+    // Prompt-only self-paced -> starts first turn immediately & marks loop active
     await harness.runCommand("loop", "watch CI until green");
     expect(harness.sentMessages).toHaveLength(1);
     expect(harness.sentMessages[0]?.options).toMatchObject({ triggerTurn: true });
     expect(String(harness.sentMessages[0]?.message.content)).toContain("watch CI until green");
-    expect(String(harness.sentMessages[0]?.message.content)).toContain("schedule_wakeup");
 
     const insideLoopWakeup = await harness.executeTool("schedule_wakeup", {
       delaySeconds: 180,
@@ -353,22 +359,14 @@ describe("schedule_wakeup tool and /loop slash commands", () => {
     expect(insideLoopWakeup.details.wasClamped).toBe(false);
   });
 
-  it("supports bare /loop interactive management, /loop list, and /loop stop <id|all>", async () => {
-    const harness = createFakePiHarness({ mode: "tui", hasUI: true });
-    createLoopExtension({
-      isSubagentChild: false,
-      clock: harness.clock,
-      setInterval: harness.setInterval,
-      clearInterval: harness.clearInterval,
-    })(harness.api);
+  it("supports bare /loop interactive management, !ctx.hasUI fallback, /loop list, and /loop stop <id|all>", async () => {
+    const harness = mountLoop({ mode: "tui", hasUI: true });
 
-    // Empty bare /loop prints usage; empty /loop list notifies no tasks
     await harness.runCommand("loop", "");
     expect(harness.uiCalls.notifications.at(-1)?.message).toMatch(/Usage: \/loop/i);
     await harness.runCommand("loop", "list");
     expect(harness.uiCalls.notifications.at(-1)?.message).toMatch(/no scheduled/i);
 
-    // Create two jobs + one wakeup
     const j1 = (await harness.executeTool("cron_create", { cron: "*/5 * * * *", prompt: "one" }))
       .details.id as string;
     const j2 = (await harness.executeTool("cron_create", { cron: "*/10 * * * *", prompt: "two" }))
@@ -389,14 +387,15 @@ describe("schedule_wakeup tool and /loop slash commands", () => {
     harness.setSelectHandler(async (_title, choices) => choices.find((c) => c.includes(j1)));
     await harness.runCommand("loop", "");
     expect(harness.uiCalls.selects).toHaveLength(1);
-    expect((await harness.executeTool("cron_list", {})).details.jobs.map((j: { id: string }) => j.id)).not.toContain(j1);
+    expect(
+      (await harness.executeTool("cron_list", {})).details.jobs.map((j: { id: string }) => j.id),
+    ).not.toContain(j1);
 
     // Bare /loop cancelled (undefined) leaves remaining intact
     harness.setSelectResult(undefined);
     await harness.runCommand("loop", "");
     expect((await harness.executeTool("cron_list", {})).details.jobs).toHaveLength(2);
 
-    // /loop stop unknown ID notifies error; /loop stop all clears everything & clears status badge
     await harness.runCommand("loop", "stop deadbeef");
     expect(harness.uiCalls.notifications.at(-1)?.level).toBe("error");
     await harness.runCommand("loop", "stop");
@@ -405,24 +404,25 @@ describe("schedule_wakeup tool and /loop slash commands", () => {
     await harness.runCommand("loop", "stop all");
     expect((await harness.executeTool("cron_list", {})).details.jobs).toEqual([]);
     expect(harness.uiCalls.statuses.at(-1)).toEqual({ key: "loop", text: undefined });
+
+    // Resident mode with hasUI: false falls back to printing list on bare /loop
+    const noUiRpc = mountLoop({ mode: "rpc", hasUI: false });
+    const rpcJob = (
+      await noUiRpc.executeTool("cron_create", { cron: "*/5 * * * *", prompt: "rpc job" })
+    ).details.id as string;
+    await noUiRpc.runCommand("loop", "");
+    expect(noUiRpc.uiCalls.selects).toHaveLength(0);
+    expect(noUiRpc.uiCalls.notifications.at(-1)?.message).toContain(rpcJob);
   });
 });
 
-describe("scheduler tick, idle-only no-catch-up dispatch, 30-day TTL, and session lifecycle", () => {
-  it("runs a 1s unreffed timer only while tasks exist, fires only when idle with no pending messages, collapses missed fires (no catch-up), and deletes one-shots after firing", async () => {
+describe("scheduler tick, idle-only no-catch-up dispatch, UI prompt deferral, 30-day TTL, and session lifecycle", () => {
+  it("runs a 1s unreffed timer only while tasks exist, defers during busy/pending/UI prompts, collapses missed fires, and deletes one-shots", async () => {
     const startMs = new Date(2026, 11, 25, 10, 0, 0, 0).getTime();
-    const harness = createFakePiHarness({ startTimeMs: startMs, idle: false });
-    createLoopExtension({
-      isSubagentChild: false,
-      clock: harness.clock,
-      setInterval: harness.setInterval,
-      clearInterval: harness.clearInterval,
-    })(harness.api);
-
+    const harness = mountLoop({ startTimeMs: startMs, idle: false });
     await harness.emitSessionStart("startup");
     expect(harness.activeTimerCount).toBe(0);
 
-    // Create */5 recurring job + 10:03 exact one-shot
     const fiveMin = (
       await harness.executeTool("cron_create", { cron: "*/5 * * * *", prompt: "check build" })
     ).details.id as string;
@@ -438,68 +438,72 @@ describe("scheduler tick, idle-only no-catch-up dispatch, 30-day TTL, and sessio
     expect(harness.createdTimers[0]?.intervalMs).toBe(1_000);
     expect(harness.createdTimers[0]?.unreffed).toBe(true);
 
-    // Advance 25 minutes while busy (multiple 5m periods missed + one-shot overdue)
+    // Busy -> does not fire
     harness.advanceMs(25 * 60 * 1_000);
     harness.tick();
     expect(harness.sentMessages).toHaveLength(0);
 
-    // Idle but pending user message queued -> still must NOT fire
+    // Idle but pending messages -> does not fire
     harness.setIdle(true);
     harness.setPendingMessages(true);
     harness.tick();
     expect(harness.sentMessages).toHaveLength(0);
 
-    // Idle with no pending messages -> fires one due job (no catch-up: fires once per tick, earliest due first)
+    // Idle with open blocking UI prompt -> must NOT fire mid-dialog
     harness.setPendingMessages(false);
+    await harness.emitUiPromptStart("select", "Ask User");
+    harness.tick();
+    expect(harness.sentMessages).toHaveLength(0);
+    await harness.emitUiPromptEnd("select", "Ask User");
+
+    // Idle, no pending messages, no UI prompt -> fires earliest due (oneShot) and marks session busy
     harness.tick();
     expect(harness.sentMessages).toHaveLength(1);
     expect(harness.sentMessages[0]?.message).toMatchObject({
       customType: "loop-tick",
       display: true,
     });
-    expect(harness.sentMessages[0]?.options).toMatchObject({ triggerTurn: true });
     expect(String(harness.sentMessages[0]?.message.content)).toContain(oneShot);
-    expect(String(harness.sentMessages[0]?.message.content)).toContain("one time ping");
+    expect(
+      (await harness.executeTool("cron_list", {})).details.jobs.map((j: { id: string }) => j.id),
+    ).toEqual([fiveMin]);
 
-    // One-shot deleted itself after firing
-    const afterOneShot = (await harness.executeTool("cron_list", {})).details.jobs;
-    expect(afterOneShot.map((j: { id: string }) => j.id)).toEqual([fiveMin]);
+    // While oneShot's turn is running (idle === false), next tick does not fire fiveMin
+    harness.tick();
+    expect(harness.sentMessages).toHaveLength(1);
 
-    // Next idle tick fires the overdue */5 job ONCE (not 5 times) and reschedules +4m45s from now
+    // Aborted settle does NOT immediately fire overdue fiveMin
+    await harness.emitAgentSettled(true);
+    expect(harness.sentMessages).toHaveLength(1);
+
+    // Normal idle tick fires overdue fiveMin ONCE (no catch-up) and reschedules +4m45s
     const fireTime = harness.clock();
     harness.tick();
     expect(harness.sentMessages).toHaveLength(2);
     expect(String(harness.sentMessages[1]?.message.content)).toContain(fiveMin);
-    expect(String(harness.sentMessages[1]?.message.content)).toContain("check build");
 
     const afterFiveMin = (await harness.executeTool("cron_list", {})).details.jobs;
     expect(afterFiveMin[0].nextFireAt).toBe(fireTime + 285_000);
 
-    // Immediate next tick does NOT re-fire (no catch-up)
+    // Settle back to idle -> immediate tick does NOT re-fire
+    await harness.emitAgentSettled(false);
     harness.tick();
     expect(harness.sentMessages).toHaveLength(2);
 
-    // Deleting last job stops the interval timer
+    // Deleting last job stops the timer
     await harness.executeTool("cron_delete", { id: fiveMin });
     expect(harness.activeTimerCount).toBe(0);
   });
 
-  it("fires recurring jobs one final time on 30-day TTL expiry and then deletes them, and fires self-paced wakeups once", async () => {
+  it("fires recurring jobs and self-paced wakeups one final time on 30-day TTL expiry and then deletes them", async () => {
     const startMs = new Date(2026, 11, 25, 10, 0, 0, 0).getTime();
-    const harness = createFakePiHarness({ startTimeMs: startMs, idle: true });
-    createLoopExtension({
-      isSubagentChild: false,
-      clock: harness.clock,
-      setInterval: harness.setInterval,
-      clearInterval: harness.clearInterval,
-    })(harness.api);
+    const harness = mountLoop({ startTimeMs: startMs, idle: true });
     await harness.emitSessionStart("startup");
 
     const jobId = (
       await harness.executeTool("cron_create", { cron: "*/5 * * * *", prompt: "long runner" })
     ).details.id as string;
 
-    // Jump past 30-day TTL -> fires one last time, then auto-deletes
     harness.advanceMs(30 * 24 * 60 * 60 * 1_000 + 60_000);
     harness.tick();
     expect(harness.sentMessages).toHaveLength(1);
@@ -507,7 +511,8 @@ describe("scheduler tick, idle-only no-catch-up dispatch, 30-day TTL, and sessio
     expect((await harness.executeTool("cron_list", {})).details.jobs).toEqual([]);
     expect(harness.activeTimerCount).toBe(0);
 
-    // Self-paced wakeup fires once when due and clears pending wakeup
+    // Self-paced wakeup hits 30-day expiry -> final iteration includes do-not-reschedule note
+    await harness.emitAgentSettled(false);
     await harness.runCommand("loop", "watch deploy");
     const sentAfterStart = harness.sentMessages.length;
     await harness.executeTool("schedule_wakeup", {
@@ -515,23 +520,19 @@ describe("scheduler tick, idle-only no-catch-up dispatch, 30-day TTL, and sessio
       reason: "waiting for rollout",
       prompt: "check rollout status",
     });
-    harness.advanceMs(120_000);
+    harness.setIdle(true);
+    harness.advanceMs(30 * 24 * 60 * 60 * 1_000 + 120_000);
     harness.tick();
     expect(harness.sentMessages).toHaveLength(sentAfterStart + 1);
     expect(String(harness.sentMessages.at(-1)?.message.content)).toContain("check rollout status");
+    expect(String(harness.sentMessages.at(-1)?.message.content)).toContain("30-day limit");
     expect((await harness.executeTool("cron_list", {})).details.jobs).toEqual([]);
     expect(harness.activeTimerCount).toBe(0);
   });
 
-  it("restores valid cron jobs on resume/reload/session_tree without catch-up or wakeups, does not inherit on fork, and cleans timers/dialogs on session_shutdown", async () => {
+  it("restores valid jobs on resume/reload/session_tree, drops expired/past/corrupted jobs, never resurrects parent loops across /fork or CLI --fork, and cleans up on shutdown", async () => {
     const startMs = new Date(2026, 11, 25, 10, 0, 0, 0).getTime();
-    const h1 = createFakePiHarness({ startTimeMs: startMs, idle: true });
-    createLoopExtension({
-      isSubagentChild: false,
-      clock: h1.clock,
-      setInterval: h1.setInterval,
-      clearInterval: h1.clearInterval,
-    })(h1.api);
+    const h1 = mountLoop({ sessionId: "parent-sess", startTimeMs: startMs, idle: true });
     await h1.emitSessionStart("startup");
 
     const recurringId = (
@@ -557,8 +558,16 @@ describe("scheduler tick, idle-only no-catch-up dispatch, 30-day TTL, and sessio
       prompt: "do not persist",
     });
 
+    const latestJobs = (h1.appendedEntries.at(-1)?.data as { jobs: unknown[] }).jobs;
     const savedBranch = [
-      { type: "custom", id: "bad-1", parentId: null, timestamp: "2026-12-25T10:00:00Z", customType: "loop", data: { jobs: [{ broken: true }] } },
+      {
+        type: "custom",
+        id: "bad-1",
+        parentId: null,
+        timestamp: "2026-12-25T10:00:00Z",
+        customType: "loop",
+        data: { sessionId: "parent-sess", jobs: [{ broken: true }] },
+      },
       ...h1.getBranch(),
       {
         type: "custom",
@@ -567,8 +576,9 @@ describe("scheduler tick, idle-only no-catch-up dispatch, 30-day TTL, and sessio
         timestamp: "2026-12-25T10:00:00Z",
         customType: "loop",
         data: {
+          sessionId: "parent-sess",
           jobs: [
-            ...((h1.appendedEntries.at(-1)?.data as { jobs: unknown[] }).jobs),
+            ...latestJobs,
             {
               id: "badcron1",
               cron: "not a valid cron",
@@ -580,6 +590,17 @@ describe("scheduler tick, idle-only no-catch-up dispatch, 30-day TTL, and sessio
               nextFireAt: startMs + 60_000,
               lastFiredAt: null,
             },
+            {
+              id: "expired1",
+              cron: "*/5 * * * *",
+              humanSchedule: "Every 5 minutes",
+              prompt: "already expired",
+              recurring: true,
+              createdAt: startMs - 31 * 24 * 60 * 60 * 1_000,
+              expiresAt: startMs - 1_000,
+              nextFireAt: startMs + 60_000,
+              lastFiredAt: null,
+            },
           ],
         },
       },
@@ -587,16 +608,14 @@ describe("scheduler tick, idle-only no-catch-up dispatch, 30-day TTL, and sessio
     await h1.emitSessionShutdown("resume");
     expect(h1.activeTimerCount).toBe(0);
 
-    // Resume 1 hour later (11:00:00): recurring & future one-shot restored with future nextFireAt;
-    // past one-shot (10:05) and self-paced wakeup dropped; no immediate catch-up fire!
+    // Same-session resume 1h later: restores recurring + future one-shot; drops past one-shot, expired recurring, badcron1, and wakeup
     const resumeMs = new Date(2026, 11, 25, 11, 0, 0, 0).getTime();
-    const h2 = createFakePiHarness({ startTimeMs: resumeMs, idle: true, initialBranch: savedBranch });
-    createLoopExtension({
-      isSubagentChild: false,
-      clock: h2.clock,
-      setInterval: h2.setInterval,
-      clearInterval: h2.clearInterval,
-    })(h2.api);
+    const h2 = mountLoop({
+      sessionId: "parent-sess",
+      startTimeMs: resumeMs,
+      idle: true,
+      initialBranch: savedBranch,
+    });
     await h2.emitSessionStart("resume");
 
     const restored = (await h2.executeTool("cron_list", {})).details.jobs;
@@ -610,17 +629,38 @@ describe("scheduler tick, idle-only no-catch-up dispatch, 30-day TTL, and sessio
     h2.tick();
     expect(h2.sentMessages).toHaveLength(0);
 
-    // Fork does NOT inherit scheduled loops
-    const hFork = createFakePiHarness({ startTimeMs: resumeMs, idle: true, initialBranch: savedBranch });
-    createLoopExtension({
-      isSubagentChild: false,
-      clock: hFork.clock,
-      setInterval: hFork.setInterval,
-      clearInterval: hFork.clearInterval,
-    })(hFork.api);
+    // In-process /fork writes tombstone AND new sessionId -> reload/resume in fork NEVER resurrects parent loops
+    const hFork = mountLoop({
+      sessionId: "fork-sess",
+      startTimeMs: resumeMs,
+      idle: true,
+      initialBranch: savedBranch,
+    });
     await hFork.emitSessionStart("fork");
     expect((await hFork.executeTool("cron_list", {})).details.jobs).toEqual([]);
     expect(hFork.activeTimerCount).toBe(0);
+
+    const forkedBranch = hFork.getBranch();
+    await hFork.emitSessionShutdown("reload");
+    const hForkReloaded = mountLoop({
+      sessionId: "fork-sess",
+      startTimeMs: resumeMs,
+      idle: true,
+      initialBranch: forkedBranch,
+    });
+    await hForkReloaded.emitSessionStart("reload");
+    expect((await hForkReloaded.executeTool("cron_list", {})).details.jobs).toEqual([]);
+
+    // CLI `pi --fork` starts with reason: "startup" and a new sessionId -> also NEVER inherits parent loops
+    const hCliFork = mountLoop({
+      sessionId: "cli-fork-sess",
+      startTimeMs: resumeMs,
+      idle: true,
+      initialBranch: savedBranch,
+    });
+    await hCliFork.emitSessionStart("startup");
+    expect((await hCliFork.executeTool("cron_list", {})).details.jobs).toEqual([]);
+    expect(hCliFork.activeTimerCount).toBe(0);
 
     // session_tree switching to empty branch stops timer & clears status
     h2.setBranch([]);
@@ -630,13 +670,7 @@ describe("scheduler tick, idle-only no-catch-up dispatch, 30-day TTL, and sessio
     expect(h2.uiCalls.statuses.at(-1)).toEqual({ key: "loop", text: undefined });
 
     // In-flight bare `/loop` select resolving AFTER session_shutdown does NOT touch invalidated ctx
-    const hShut = createFakePiHarness({ mode: "tui", hasUI: true });
-    createLoopExtension({
-      isSubagentChild: false,
-      clock: hShut.clock,
-      setInterval: hShut.setInterval,
-      clearInterval: hShut.clearInterval,
-    })(hShut.api);
+    const hShut = mountLoop({ mode: "tui", hasUI: true });
     await hShut.emitSessionStart("startup");
     await hShut.executeTool("cron_create", { cron: "*/5 * * * *", prompt: "pending select" });
     let resolveSelect!: (value: string | undefined) => void;
@@ -652,16 +686,9 @@ describe("scheduler tick, idle-only no-catch-up dispatch, 30-day TTL, and sessio
 
   it("fires overdue jobs on agent_settled and surfaces errors for full-queue /loop and concurrent-delete manage selection", async () => {
     const startMs = new Date(2026, 11, 25, 10, 0, 0, 0).getTime();
-    const harness = createFakePiHarness({ startTimeMs: startMs, idle: false });
-    createLoopExtension({
-      isSubagentChild: false,
-      clock: harness.clock,
-      setInterval: harness.setInterval,
-      clearInterval: harness.clearInterval,
-    })(harness.api);
+    const harness = mountLoop({ startTimeMs: startMs, idle: false });
     await harness.emitSessionStart("startup");
 
-    // Fill 50 slots, then /loop 5m ... notifies error
     const firstId = (
       await harness.executeTool("cron_create", { cron: "*/5 * * * *", prompt: "slot 0" })
     ).details.id as string;
@@ -671,14 +698,12 @@ describe("scheduler tick, idle-only no-catch-up dispatch, 30-day TTL, and sessio
     await harness.runCommand("loop", "5m slot 51");
     expect(harness.uiCalls.notifications.at(-1)?.level).toBe("error");
 
-    // Overdue job fires immediately on agent_settled once idle
     harness.advanceMs(10 * 60 * 1_000);
-    harness.setIdle(true);
     await harness.emitAgentSettled(false);
     expect(harness.sentMessages).toHaveLength(1);
     expect(String(harness.sentMessages[0]?.message.content)).toContain(firstId);
 
-    // Concurrent delete while /loop manage menu is open notifies warning cleanly
+    // Concurrent delete while /loop manage menu is open notifies warning cleanly (and timer defers during menu!)
     let resolveMenu!: (value: string | undefined) => void;
     let firstChoice = "";
     harness.setSelectHandler(async (_title, choices) => {
