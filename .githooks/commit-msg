@@ -1,0 +1,9 @@
+#!/bin/sh
+# Reject commit messages starting with a UTF-8 BOM (e.g. PowerShell 5.1 Set-Content -Encoding utf8).
+# Enabling: npm run hooks. Bypass once: git commit --no-verify.
+set -e
+if ! command -v node >/dev/null 2>&1; then
+  echo "commit-msg: node not found, skipping" >&2
+  exit 0
+fi
+node "$(dirname "$0")/../scripts/check-commit-msg.mjs" "$1"
