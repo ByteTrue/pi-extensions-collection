@@ -47,4 +47,4 @@ Every `create*()` factory owns its own caches and tracking collections; reserve 
 
 ## Contract and README co-update
 
-When a change modifies a tool's parameters, tool `details` shape, slash command arguments, RPC status payload, a built-in tool interaction (`tool_call`, `tool_result`, or `context` hooks altering built-ins), or a boundary guarantee / deliberate limit documented in `<workspace>/README.md`, update `<workspace>/README.md` in the same diff.
+When a change modifies a tool's parameters, tool `details` shape, slash command arguments, RPC status payload, a built-in tool interaction (`tool_call`, `tool_result`, or `context` hooks altering built-ins), or a boundary guarantee / deliberate limit documented in `<workspace>/README.md`, update `<workspace>/README.md` in the same diff. When removing an entire extension workspace, check `git grep <workspace-name>` (excluding `docs/research/` and historical `docs/adr/` entries) so root `AGENTS.md`, `evals/`, and other active docs do not retain stale workspace lists or constant counts.

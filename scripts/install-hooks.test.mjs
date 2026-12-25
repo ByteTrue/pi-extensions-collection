@@ -70,3 +70,27 @@ test("fails when the hook is still not executable afterwards", () => {
   assert.equal(code, 1);
   assert.match(messages[0], /still not executable; commits will skip it/);
 });
+
+test("makes every listed hook executable and fails if any stays non-executable", () => {
+  const modes = new Map([
+    ["/repo/.githooks/pre-commit", 0o755],
+    ["/repo/.githooks/commit-msg", 0o644],
+  ]);
+  const ok = harness({
+    preCommit: undefined,
+    hooks: [...modes.keys()],
+    stat: (file) => ({ mode: modes.get(file) }),
+    chmod: (file, mode) => modes.set(file, mode),
+  });
+  assert.equal(ok.code, 0);
+  assert.equal(modes.get("/repo/.githooks/commit-msg"), 0o755);
+
+  const stuck = harness({
+    preCommit: undefined,
+    hooks: ["/repo/.githooks/pre-commit", "/repo/.githooks/commit-msg"],
+    stat: (file) => ({ mode: file.endsWith("commit-msg") ? 0o644 : 0o755 }),
+    chmod: silent,
+  });
+  assert.equal(stuck.code, 1);
+  assert.match(stuck.messages[0], /commit-msg is still not executable/);
+});

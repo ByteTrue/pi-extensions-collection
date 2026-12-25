@@ -1,7 +1,8 @@
 #!/usr/bin/env node
-// Measures the four budget constants against real Pi runs instead of guesses:
-//   goal MAX_ROUNDS (50), goal MAX_STALLS (3), subagent's stall watchdog (10 min),
-//   auto-compact COMPACT_AT_TOKENS (400k).
+// Measures the three active budget constants against real Pi runs instead of guesses:
+//   goal MAX_ROUNDS (50), goal MAX_STALLS (3), subagent's stall watchdog (10 min).
+// Context/compaction metrics are still recorded for historical comparison with the removed
+// auto-compact 400k threshold (see docs/adr/0008-drop-auto-compact-extension.md).
 //
 // Every number here comes from the event stream of a real run: `turn_end` counts a round,
 // `tool_execution_start` counts a tool call, an assistant message's input+cacheRead is the
@@ -142,7 +143,7 @@ function seedWorkspace(profile) {
   return root;
 }
 
-/** One real run. Returns the metrics the four constants are judged on. */
+/** One real run. Returns the metrics the budget constants (and context usage) are judged on. */
 async function measure(task, attempt) {
   const cwd = seedWorkspace(task.seed);
   const sessions = mkdtempSync(join(tmpdir(), "pi-budget-sessions-"));

@@ -4,7 +4,7 @@ Extensions target the current Pi release. CI installs `@earendil-works/pi-coding
 
 ## Read the host source
 
-Installed releases live at `~/.pi/agent/install/releases/<version>/node_modules/@earendil-works/pi-coding-agent/dist`; inside this checkout, the locked host packages also live under `node_modules/@earendil-works/`:
+Installed releases live at `~/.pi/agent/install/releases/<version>/node_modules/@earendil-works/pi-coding-agent/dist` (pick the newest version directory when verifying live host behavior). When `node_modules/` is present in this checkout (fresh worktrees omit it), the locked host packages also live under `node_modules/@earendil-works/`:
 
 - Declarations: `pi-coding-agent/dist/index.d.ts` and `pi-coding-agent/dist/**/*.d.ts`
 - Implementation: `pi-coding-agent/dist/**/*.js`, plus `pi-agent-core/dist/**/*.js` for the agent/tool execution loop (`runToolCall`, `createErrorToolResult`)
@@ -52,3 +52,7 @@ Hosts that do answer dialogs also run `--mode rpc`, so `ctx.mode` cannot tell a 
 - Detect a child through the environment: `process.env.PI_SUBAGENT_CHILD === "1"`. A tool that must not run in a child returns before `pi.registerTool` (ask-user does), and an execute path that can still be reached answers with an error result instead of opening a dialog.
 - Fire-and-forget UI methods (`notify`, `setStatus`, `setWidget`, `setTitle`, `set_editor_text`) are emitted as `extension_ui_request` events with an id as well; `ctx.ui.custom()` returns `undefined` in RPC.
 - A launcher that drives a child over RPC has to answer every `extension_ui_request` with `{"type":"extension_ui_response","id":<id>,"cancelled":true}`. `cancelled` settles `select` / `input` / `editor` with `undefined` and `confirm` with `false`, and Pi drops a response to an id it is not waiting on. `subagent` dismisses every request from its children (`dismissExtensionUiRequest` in `subagent/subagent.ts`).
+
+## Compaction & provider overrides
+
+`ctx.compact()` begins with `await this.abort()` and `await this.waitForIdle()`, so calling it inside `turn_end`, `agent_end`, `before_agent_start`, or `agent_before_settle` aborts or deadlocks the active run. Per-model thresholds belong in Pi's `compaction.modelOverrides` (`reserveTokens`), not in `pi.registerProvider()` model replacements or lowered `contextWindow` values; see `docs/adr/0008-drop-auto-compact-extension.md`.
