@@ -2,7 +2,7 @@
 
 Codex-aligned **Session Goal** extension for Pi. Persists one durable objective per session across turns through a six-state lifecycle (`active`, `paused`, `blocked`, `usage_limited`, `budget_limited`, `complete`), injecting **Goal Continuation** turns automatically at Pi's settle boundary until the agent verifies completion, hits a guard/budget limit, or the user pauses or clears it.
 
-See [ADR 0008](../docs/adr/0008-codex-aligned-goal-architecture.md) for why this extension aligns with OpenAI Codex's `/goal` architecture and keeps time-driven scheduling separate.
+See [ADR 0009](../docs/adr/0009-codex-aligned-goal-architecture.md) for why this extension aligns with OpenAI Codex's `/goal` architecture and keeps time-driven scheduling separate.
 
 ## Install
 

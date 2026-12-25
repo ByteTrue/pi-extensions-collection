@@ -2,7 +2,7 @@
 
 Claude Code-aligned session-scoped **Scheduled Loop** and **Self-Paced Wakeup** extension for Pi. Runs recurring or one-shot prompts on a 5-field local-time cron schedule, or lets the model pick dynamic next-turn wakeups (`60`–`3600` seconds), firing only while the session is idle with no catch-up.
 
-See [ADR 0009](../docs/adr/0009-claude-aligned-loop-extension.md) for why `/loop` is separate from `goal`, uses Pi session-branch persistence instead of disk cron files, and keeps bare `/loop` as the session management UI.
+See [ADR 0010](../docs/adr/0010-claude-aligned-loop-extension.md) for why `/loop` is separate from `goal`, uses Pi session-branch persistence instead of disk cron files, and keeps bare `/loop` as the session management UI.
 
 ## Install
 

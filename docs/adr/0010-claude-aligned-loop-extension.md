@@ -1,4 +1,4 @@
-# ADR 0009: Claude Code-aligned `loop` extension
+# ADR 0010: Claude Code-aligned `loop` extension
 
 - Status: Accepted
 - Date: 2026-12-25

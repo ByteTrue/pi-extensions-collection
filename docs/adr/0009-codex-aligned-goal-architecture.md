@@ -1,4 +1,4 @@
-# ADR 0008: Codex-aligned Session Goal architecture
+# ADR 0009: Codex-aligned Session Goal architecture
 
 - Status: Accepted
 - Date: 2026-12-25
