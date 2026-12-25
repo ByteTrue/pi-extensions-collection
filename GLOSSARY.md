@@ -51,3 +51,11 @@ _Avoid_: Ralph loop, autopilot, goal task
 **Goal Continuation**:
 An automatic steering turn injected when an active **Session Goal** reaches idle with no in-flight **Background Work**, carrying current budget accounting and completion or blocked audit rules.
 _Avoid_: Nudge, reminder turn, auto-prompt
+
+**Scheduled Loop**:
+A session-scoped recurring or one-shot prompt scheduled via a 5-field local-time cron expression in the `loop` extension, firing only while the session is idle with no catch-up.
+_Avoid_: Cron daemon, background loop
+
+**Self-Paced Wakeup**:
+A single dynamic next-turn timer (`60`–`3600` seconds) scheduled by the model via `schedule_wakeup` inside a prompt-only `/loop`, cleared on cancellation, completion, or session restart.
+_Avoid_: Sleep timer, polling callback

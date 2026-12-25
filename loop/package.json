@@ -1,0 +1,20 @@
+{
+  "name": "loop",
+  "version": "0.0.0",
+  "private": true,
+  "description": "Pi extension (never published to npm): Claude Code-aligned /loop — session-scoped 5-field cron scheduling (cron_create/cron_list/cron_delete) and self-paced wakeups (schedule_wakeup), idle-only firing with no catch-up, deterministic jitter with 4m45s alignment for */5, 50-task cap, and 30-day TTL.",
+  "type": "module",
+  "scripts": {
+    "test": "vitest run",
+    "typecheck": "tsc --noEmit"
+  },
+  "peerDependencies": {
+    "@earendil-works/pi-coding-agent": "*",
+    "typebox": "*"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "typescript": "^5.0.0",
+    "vitest": "^4.1.11"
+  }
+}

@@ -9,6 +9,7 @@
     "background-terminal",
     "bash-timeout",
     "goal",
+    "loop",
     "subagent"
   ],
   "pi": {
@@ -17,6 +18,7 @@
       "./background-terminal/background-terminal.ts",
       "./bash-timeout/bash-timeout.ts",
       "./goal/goal.ts",
+      "./loop/loop.ts",
       "./subagent/subagent.ts"
     ]
   },

@@ -28,9 +28,12 @@ try {
   assert.deepEqual(paths(extensions), expectedPaths);
   assert.deepEqual(names(extensions, "tools"), [
     "ask_user", "background_kill", "background_run", "background_status",
-    "goal_create", "goal_get", "goal_update", "subagent", "subagent_status", "subagent_steer", "subagent_stop",
+    "cron_create", "cron_delete", "cron_list",
+    "goal_create", "goal_get", "goal_update",
+    "schedule_wakeup",
+    "subagent", "subagent_status", "subagent_steer", "subagent_stop",
   ]);
-  assert.deepEqual(names(extensions, "commands"), ["background", "goal", "subagent", "subagent-config"]);
+  assert.deepEqual(names(extensions, "commands"), ["background", "goal", "loop", "subagent", "subagent-config"]);
 
   // A subagent child session loads the same package but exposes neither a dialog tool
   // nobody can answer, nor goal management, nor a second level of subagents.
