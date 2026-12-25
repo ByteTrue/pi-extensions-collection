@@ -84,16 +84,23 @@ describe("loop extension registration, child isolation, unknown keys, and print/
     const harness = mountLoop({ mode: "rpc", hasUI: true, startTimeMs: startMs, idle: true });
     await harness.emitSessionStart("startup");
 
-    await harness.runCommand("loop", "10m check rpc status");
+    // */5 uses a deterministic 285s (4m45s) interval with no random jitter,
+    // so 10 x 1s ticks (284s..275s) all format as "next 5m" and must emit zero extra setStatus calls.
+    await harness.runCommand("loop", "5m check rpc status");
     const statusCountAfterCreate = harness.uiCalls.statuses.length;
     expect(harness.activeTimerCount).toBe(1);
 
-    // 10 consecutive 1s ticks where formatted badge ("next 10m" / "next 11m") stays unchanged
     for (let i = 0; i < 10; i++) {
       harness.advanceMs(1_000);
       harness.tick();
     }
     expect(harness.uiCalls.statuses.length).toBe(statusCountAfterCreate);
+
+    // Crossing the rounding boundary into "next 4m" emits exactly one update.
+    harness.advanceMs(20_000);
+    harness.tick();
+    expect(harness.uiCalls.statuses.length).toBe(statusCountAfterCreate + 1);
+    expect(harness.uiCalls.statuses.at(-1)?.text).toContain("next 4m");
   });
 });
 
