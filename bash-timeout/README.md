@@ -4,22 +4,22 @@ Optional opencode-style default timeout for Pi's built-in `bash` and `powershell
 tools — one extension in this repo.
 
 Pi's built-in `bash` runs with no timeout unless the model passes one, so a single
-runaway foreground command (`find /`) can wedge the agent for hours. opencode's
-`shell` tool defaults foreground calls to 2 minutes and treats `timeout: 0` as an
-explicit opt-out. This extension applies that behavior through one `tool_call` hook,
-and discloses it to the model through one `before_agent_start` section:
+runaway foreground command (`find /`) can wedge the agent for hours. This extension
+enforces a fixed 120-second kill on every `bash`/`powershell` call through one
+`tool_call` hook, and discloses it through one `before_agent_start` section:
 
-- **Default** — a `tool_call` hook injects `timeout: 120` when a `bash`/`powershell`
-  call passes none.
-- **Opt-out** — an explicit `timeout: 0` removes the parameter, because Pi's
-  built-in shell rejects `<= 0`; removing the parameter lets it run without a timeout.
-- **Explicit timeout** — positive values are respected up to Pi's platform maximum
-  of 2,147,483 seconds.
-- **Disclosure** — a `before_agent_start` hook puts the default in a system-prompt
-  section, telling the model to omit `timeout` for ordinary commands instead of
-  guessing smaller values, and to pass seconds (not milliseconds) when extending
-  it or `0` to disable it. The text names no other extension's tool: this entry
-  stays self-contained.
+- **Fixed timeout** — a `tool_call` hook unconditionally writes `timeout: 120`
+  into every `bash`/`powershell` call. Whatever the model passed is overwritten:
+  omitted, `0`, negative, non-finite, non-number, a shorter guess like `30`, a
+  longer guess like `600`/`1800`, milliseconds read as seconds like `10000`/
+  `120000`/`600000`, or a platform-sized value — all become `120`. There is no
+  branch, no clamp, no opt-out, and no negotiation: every foreground call is
+  killed after 120 seconds.
+- **Disclosure** — the system-prompt section tells the model every bash and
+  powershell call is killed after 120 seconds and that the `timeout` parameter is
+  ignored. When `background_run` is active it also says to use `background_run` for
+  commands that need longer; with `background-terminal` absent the section names no
+  other extension's tool and stays self-contained.
 
 The extension registers no tools or commands and leaves tool results unchanged.
 
@@ -66,8 +66,8 @@ package.json           private, never published — exists only so workspace CI 
 
 ## Deliberate limits
 
-- No configurable default value (120s is fixed, matching opencode; pass `timeout` per call to change it)
-- No per-tool or per-project opt-out, and no runtime switch — an install either applies the default or it does not
+- No configurable timeout (120s is written unconditionally; the model's `timeout` parameter is ignored)
+- No per-call, per-tool, or per-project opt-out, and no runtime switch — an install either enforces the fixed 120s kill or it does not; disable the entry in `pi config` to remove it
 - No override of any built-in tool; no tool registration at all
 - No npm publishing or separate extension releases — updates and tag/commit pinning use the git package
 - Independent of `background-terminal`: enable either entry, or both, through `pi config`

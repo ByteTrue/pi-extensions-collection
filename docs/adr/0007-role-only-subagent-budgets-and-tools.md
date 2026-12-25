@@ -38,3 +38,5 @@ Neither Claude Code (`Agent`) nor OpenCode (`subagent` and background shell) exp
 - Per-run tuning of budgets or tool allowlists now goes through a custom or overridden **Subagent Role** (e.g. via `/subagent-config`).
 - Cross-repo test fixtures in `byspace` that previously passed `maxTurns: 1` on the `subagent` tool call must instead declare `maxTurns: 1` in a temporary `agents/explore.md` role file (backward-compatible with older revisions of this repository).
 - ADR 0002's Decisions #1, #2, #4, and #6 are amended so budgets are opt-in strictly via role frontmatter rather than per call or persisted in `continuation.json`.
+
+*Amended by [ADR 0011](./0011-fixed-foreground-shell-timeout.md) (2026-12-24):* bash-timeout's prompt disclosure (decision 4) now states that every foreground call is killed after a fixed 120s; the hook writes `timeout: 120` unconditionally and ignores whatever timeout the model passes (including `timeout: 0`).

@@ -3,7 +3,7 @@
 <p align="center">Pure background execution: <code>background_run</code> starts a command, returns a task id immediately, and notifies you when it exits.</p>
 
 > [!IMPORTANT]
-> The optional 120s foreground shell default is **not part of this extension** — Pi ships with no foreground timeout, and this extension does not add one. The default lives in the separate [`bash-timeout`](../bash-timeout) extension, installed by the same package; disable that entry in `pi config` if you don't want it.
+> The fixed 120s foreground shell timeout is **not part of this extension** — Pi ships with no foreground timeout, and this extension does not add one. It lives in the separate [`bash-timeout`](../bash-timeout) extension, installed by the same package; disable that entry in `pi config` if you don't want it.
 
 Pi's built-in `bash` stays the foreground executor — this extension never overrides or replaces it (on a timed-out `bash` error it only appends a `background_run` hint to the error text). It adds one standalone tool for the other half of the decision:
 
@@ -44,7 +44,7 @@ No built-in tool is overridden, shadowed, or registered under a built-in name.
 
 ## Staying out of the built-ins' way
 
-- The optional 120s default for Pi's built-in `bash` and `powershell` lives in the separate [`bash-timeout`](../bash-timeout) extension.
+- The fixed 120s timeout for Pi's built-in `bash` and `powershell` lives in the separate [`bash-timeout`](../bash-timeout) extension.
 - The `background_run` path applies your `shellPath` / `shellCommandPrefix` settings (read through Pi's own `SettingsManager`, honoring project trust) and the same session environment the built-in tools set (`PI_*` variables plus the agent bin dir on `PATH`).
 - Uninstalling removes exactly the three tools above and stops the `tool_result` timeout hint; no built-in tool definition or execution path was replaced.
 
@@ -69,7 +69,7 @@ Recovery runs asynchronously on every session start (deduplicated while a pass i
 ## Deliberate limits
 
 - Pure background: no foreground wait, no inline output (that is `bash`'s job)
-- No override of any built-in tool, and no foreground shell timeout hook (see the [`bash-timeout`](../bash-timeout) extension for the optional 120s default)
+- No override of any built-in tool, and no foreground shell timeout hook (see the [`bash-timeout`](../bash-timeout) extension for the fixed 120s timeout)
 - No PTY or interactive stdin
 - No custom `cwd` or environment input
 - No configurable defaults (no task lifetime cap / 50 MiB output cap); per-call `timeout` is rejected — use `background_kill` or shell `timeout` inside the command

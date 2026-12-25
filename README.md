@@ -70,7 +70,7 @@ file, tests, and README. Follow the links for the full reference.
 | Extension | What it does |
 | --- | --- |
 | [`background-terminal`](./background-terminal/) | Pure-background command execution: `background_run` returns immediately, and the exit wakes the agent with a `<shell>` notice. No lifetime cap; tasks are killed at session exit. Built-in `bash`/`powershell` stay untouched |
-| [`bash-timeout`](./bash-timeout/) | Optional 120s default timeout for the built-in `bash`/`powershell` tools. Explicit `timeout: 0` disables it, larger values are honored, and the model is told the default exists |
+| [`bash-timeout`](./bash-timeout/) | Fixed, unconditional 120s timeout for the built-in `bash`/`powershell` tools — whatever `timeout` the model passes (including `0`, milliseconds, or huge guesses) is overwritten with 120; a `before_agent_start` section tells the model the kill is fixed and, when `background_run` is active, points longer commands there (two event hooks; registers no tools) |
 | [`ask-user`](./ask-user/) | `ask_user` tool for single- or multi-select decision questions, with an in-place checklist and back-navigation |
 | [`goal`](./goal/) | Codex-aligned **Session Goal**: one durable objective per session with a six-state lifecycle, token/wall-clock accounting, budget guards, and automatic continuation turns until completion is verified |
 | [`loop`](./loop/) | Claude Code-aligned **Scheduled Loop** and **Self-Paced Wakeup**: recurring or one-shot prompts on a 5-field local-time cron schedule, dispatched only while the session is idle, with no catch-up |
