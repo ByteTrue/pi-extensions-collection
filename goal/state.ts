@@ -40,6 +40,7 @@ export interface UsageLike {
   input?: number;
   output?: number;
   cacheRead?: number;
+  cacheWrite?: number;
 }
 
 export function isTerminalStatus(status: GoalStatus): boolean {
@@ -94,14 +95,17 @@ export function validateTokenBudget(raw: unknown): number | null {
 
 export function parseBudgetTokenString(raw: string): number {
   const trimmed = raw.trim().toLowerCase().replaceAll("_", "").replaceAll(",", "");
-  const match = trimmed.match(/^(\d+(?:\.\d+)?)(k|m)?$/);
+  // Plain counts must be whole integers; decimals are allowed only with k/m shorthand (e.g. 1.5m).
+  const match = trimmed.match(/^(?:(\d+)|(\d+(?:\.\d+)?)(k|m))$/);
   if (!match) {
-    throw new Error(`Invalid token budget "${raw}". Use a positive integer or shorthand like 500k or 2m.`);
+    throw new Error(
+      `Invalid token budget "${raw}". Use a positive integer or shorthand like 500k or 2m.`,
+    );
   }
-  const base = Number(match[1]);
-  const unit = match[2];
+  const rawNumber = match[1] ?? match[2] ?? "";
+  const unit = match[3];
   const multiplier = unit === "k" ? 1_000 : unit === "m" ? 1_000_000 : 1;
-  const computed = Math.round(base * multiplier);
+  const computed = Math.round(Number(rawNumber) * multiplier);
   if (!Number.isSafeInteger(computed) || computed <= 0) {
     throw new Error(`Invalid token budget "${raw}". Budget must be a positive integer.`);
   }
@@ -111,6 +115,10 @@ export function parseBudgetTokenString(raw: string): number {
 export function remainingTokensFor(goal: SessionGoal | null): number | null {
   if (!goal || goal.tokenBudget === null) return null;
   return Math.max(0, goal.tokenBudget - goal.tokensUsed);
+}
+
+export function isBudgetExhausted(goal: SessionGoal): boolean {
+  return goal.tokenBudget !== null && goal.tokensUsed >= goal.tokenBudget;
 }
 
 export function createNewGoal(
@@ -139,8 +147,9 @@ export function applyModelStatusUpdate(
   nowMs: number,
 ): SessionGoal {
   const nowSec = Math.floor(nowMs / 1_000);
-  // Codex guard: budget_limited takes precedence over paused/blocked; only complete overrides it.
-  if (current.status === "budget_limited" && targetStatus !== "complete") {
+  // Terminal statuses (complete, budget_limited) cannot be downgraded to paused/blocked;
+  // only budget_limited -> complete is permitted.
+  if (isTerminalStatus(current.status) && targetStatus !== "complete") {
     return { ...current };
   }
   return {
@@ -150,13 +159,17 @@ export function applyModelStatusUpdate(
   };
 }
 
+/**
+ * Counts non-cached tokens under Pi's normalized Usage contract (`@earendil-works/pi-ai`),
+ * where `usage.input` already excludes both `cacheRead` and `cacheWrite`.
+ * Equivalent to Codex's `(input_tokens - cached_input_tokens) + output_tokens`.
+ */
 export function computeTokenDelta(usage: UsageLike | undefined): number {
   if (!usage) return 0;
   const input = Math.max(0, Math.floor(usage.input ?? 0));
-  const cacheRead = Math.max(0, Math.floor(usage.cacheRead ?? 0));
+  const cacheWrite = Math.max(0, Math.floor(usage.cacheWrite ?? 0));
   const output = Math.max(0, Math.floor(usage.output ?? 0));
-  const nonCachedInput = Math.max(0, input - cacheRead);
-  return nonCachedInput + output;
+  return input + cacheWrite + output;
 }
 
 export function applyTurnAccounting(
@@ -219,7 +232,7 @@ export function formatStatusBadge(goal: SessionGoal | null, waitingBackgroundCou
 
 export function isUsageLimitError(errorMessage: string | undefined): boolean {
   if (!errorMessage) return false;
-  return /\b429\b|rate[\s_-]*limit|usage[\s_-]*limit|quota[\s_-]*exceeded|too many requests|credit balance|insufficient_quota/i.test(
+  return /\b429\b|rate[\s_-]*limit|usage[\s_-]*limit|\bquota\b|insufficient_quota|too many requests|credit balance/i.test(
     errorMessage,
   );
 }
@@ -254,13 +267,12 @@ export function reconstructGoalFromBranch(
   let latest: SessionGoal | null = null;
   for (const entry of entries) {
     if (entry.type !== "custom" || entry.customType !== GOAL_ENTRY_TYPE) continue;
-    const data = entry.data as GoalEntryRecord | SessionGoal | null | undefined;
-    if (data === null) {
+    const data = entry.data as GoalEntryRecord | undefined;
+    if (!data || typeof data !== "object" || !("goal" in data)) continue;
+    if (data.goal === null) {
       latest = null;
-    } else if (data && typeof data === "object" && "goal" in data) {
-      latest = data.goal && isValidGoalRecord(data.goal) ? { ...data.goal } : null;
-    } else if (isValidGoalRecord(data)) {
-      latest = { ...data };
+    } else if (isValidGoalRecord(data.goal)) {
+      latest = { ...data.goal };
     }
   }
   return latest;

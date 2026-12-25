@@ -35,7 +35,9 @@ import {
   createNewGoal,
   formatStatusBadge,
   GOAL_ENTRY_TYPE,
+  isBudgetExhausted,
   isModelGoalStatus,
+  isTerminalStatus,
   isUsageLimitError,
   reconstructGoalFromBranch,
   remainingTokensFor,
@@ -141,18 +143,22 @@ export function createGoalExtension(deps: GoalExtensionDeps = {}) {
     const getRunningBackgroundWork = deps.runningBackgroundWork ?? runningBackgroundWork;
 
     let currentGoal: SessionGoal | null = null;
+    let isShutDown = false;
     let activeTurnStartedAtMs: number | null = null;
     let activeTurnGoalId: string | null = null;
-    let budgetLimitReportedGoalId: string | null = null;
+    let lastTurnErrorMessage: string | undefined;
     let consecutiveExecFailures = 0;
     let consecutiveEmptyTurns = 0;
     let inAutomaticContinuation = false;
     let turnHadToolSuccess = false;
     let turnHadToolFailure = false;
 
+    const nowSeconds = () => Math.floor(clock() / 1_000);
+
     const resetRuntimeCounters = () => {
       activeTurnStartedAtMs = null;
       activeTurnGoalId = null;
+      lastTurnErrorMessage = undefined;
       consecutiveExecFailures = 0;
       consecutiveEmptyTurns = 0;
       inAutomaticContinuation = false;
@@ -167,11 +173,28 @@ export function createGoalExtension(deps: GoalExtensionDeps = {}) {
       ctx.ui.setStatus("goal", formatStatusBadge(currentGoal));
     };
 
+    const transitionGoal = (status: GoalStatus, ctx: ExtensionContext) => {
+      if (!currentGoal) return;
+      persistGoal({ ...currentGoal, status, updatedAt: nowSeconds() }, ctx);
+    };
+
     const syncFromBranch = (ctx: ExtensionContext) => {
+      isShutDown = false;
       resetRuntimeCounters();
-      budgetLimitReportedGoalId = null;
       currentGoal = reconstructGoalFromBranch(ctx.sessionManager.getBranch());
       ctx.ui.setStatus("goal", formatStatusBadge(currentGoal));
+    };
+
+    const triggerIdleGoalTurn = async (
+      customType: string,
+      content: string,
+      ctx: ExtensionCommandContext,
+    ) => {
+      pi.sendMessage({ customType, content, display: false }, { triggerTurn: true });
+      // In print/json modes, runPrintMode exits as soon as the slash command returns unless we wait.
+      if (ctx.mode === "print" || ctx.mode === "json") {
+        await ctx.waitForIdle();
+      }
     };
 
     const handleGoalCommand = async (rawArgs: string, ctx: ExtensionCommandContext) => {
@@ -199,7 +222,6 @@ export function createGoalExtension(deps: GoalExtensionDeps = {}) {
             return;
           }
           resetRuntimeCounters();
-          budgetLimitReportedGoalId = null;
           persistGoal(null, ctx);
           ctx.ui.notify("Session goal cleared.", "info");
           return;
@@ -214,7 +236,7 @@ export function createGoalExtension(deps: GoalExtensionDeps = {}) {
             ctx.ui.notify("Session goal is already paused.", "info");
             return;
           }
-          if (currentGoal.status === "complete" || currentGoal.status === "budget_limited") {
+          if (isTerminalStatus(currentGoal.status)) {
             ctx.ui.notify(
               `Cannot pause a goal in terminal status "${currentGoal.status}".`,
               "warning",
@@ -222,10 +244,7 @@ export function createGoalExtension(deps: GoalExtensionDeps = {}) {
             return;
           }
           inAutomaticContinuation = false;
-          persistGoal(
-            { ...currentGoal, status: "paused", updatedAt: Math.floor(clock() / 1_000) },
-            ctx,
-          );
+          transitionGoal("paused", ctx);
           ctx.ui.notify("Session goal paused. Run /goal resume to continue.", "info");
           return;
         }
@@ -242,15 +261,9 @@ export function createGoalExtension(deps: GoalExtensionDeps = {}) {
             );
             return;
           }
-          if (
-            currentGoal.tokenBudget !== null &&
-            currentGoal.tokensUsed >= currentGoal.tokenBudget
-          ) {
+          if (isBudgetExhausted(currentGoal)) {
             if (currentGoal.status !== "budget_limited") {
-              persistGoal(
-                { ...currentGoal, status: "budget_limited", updatedAt: Math.floor(clock() / 1_000) },
-                ctx,
-              );
+              transitionGoal("budget_limited", ctx);
             }
             ctx.ui.notify(
               `Session goal has exhausted its token budget (${currentGoal.tokensUsed}/${currentGoal.tokenBudget}) and remains budget_limited.`,
@@ -263,21 +276,13 @@ export function createGoalExtension(deps: GoalExtensionDeps = {}) {
             return;
           }
           resetRuntimeCounters();
-          const resumed: SessionGoal = {
-            ...currentGoal,
-            status: "active",
-            updatedAt: Math.floor(clock() / 1_000),
-          };
-          persistGoal(resumed, ctx);
+          transitionGoal("active", ctx);
           ctx.ui.notify("Session goal resumed.", "info");
-          if (ctx.isIdle()) {
-            pi.sendMessage(
-              {
-                customType: "goal-continuation",
-                content: renderContinuationPrompt(resumed),
-                display: false,
-              },
-              { triggerTurn: true },
+          if (ctx.isIdle() && currentGoal) {
+            await triggerIdleGoalTurn(
+              "goal-continuation",
+              renderContinuationPrompt(currentGoal),
+              ctx,
             );
           }
           return;
@@ -288,6 +293,7 @@ export function createGoalExtension(deps: GoalExtensionDeps = {}) {
             ctx.ui.notify("No session goal is set to edit.", "warning");
             return;
           }
+          const expectedGoalId = currentGoal.goalId;
           let nextRaw: string | undefined = parsed.inlineObjective;
           if (nextRaw === undefined) {
             if (!ctx.hasUI) {
@@ -295,7 +301,12 @@ export function createGoalExtension(deps: GoalExtensionDeps = {}) {
               return;
             }
             nextRaw = await ctx.ui.editor("Edit goal", currentGoal.objective);
+            if (isShutDown) return;
             if (nextRaw === undefined) return;
+            if (!currentGoal || currentGoal.goalId !== expectedGoalId) {
+              ctx.ui.notify("Session goal changed while editor was open; edit cancelled.", "warning");
+              return;
+            }
           }
           let validated: string;
           try {
@@ -306,21 +317,30 @@ export function createGoalExtension(deps: GoalExtensionDeps = {}) {
           }
           let nextStatus: GoalStatus = currentGoal.status;
           if (currentGoal.status === "complete") {
-            nextStatus = "active";
-          } else if (
-            currentGoal.status === "budget_limited" &&
-            (currentGoal.tokenBudget === null || currentGoal.tokensUsed < currentGoal.tokenBudget)
-          ) {
-            nextStatus = "active";
+            if (isBudgetExhausted(currentGoal)) {
+              nextStatus = "budget_limited";
+            } else {
+              nextStatus = "active";
+              consecutiveExecFailures = 0;
+              consecutiveEmptyTurns = 0;
+              inAutomaticContinuation = false;
+            }
           }
           const edited: SessionGoal = {
             ...currentGoal,
             objective: validated,
             status: nextStatus,
-            updatedAt: Math.floor(clock() / 1_000),
+            updatedAt: nowSeconds(),
           };
           persistGoal(edited, ctx);
-          ctx.ui.notify("Session goal updated.", "info");
+          if (nextStatus === "budget_limited") {
+            ctx.ui.notify(
+              "Session goal objective updated, but its token budget is already exhausted (status: budget_limited).",
+              "warning",
+            );
+          } else {
+            ctx.ui.notify("Session goal updated.", "info");
+          }
           if (edited.status === "active" && !ctx.isIdle()) {
             pi.sendMessage(
               {
@@ -340,25 +360,18 @@ export function createGoalExtension(deps: GoalExtensionDeps = {}) {
               "Replace goal?",
               `Replace the current ${currentGoal.status} goal ("${currentGoal.objective}") with the new objective?`,
             );
+            if (isShutDown) return;
             if (!confirmed) {
               ctx.ui.notify("Kept existing session goal.", "info");
               return;
             }
           }
           resetRuntimeCounters();
-          budgetLimitReportedGoalId = null;
           const created = createNewGoal(parsed.objective, parsed.tokenBudget, clock());
           persistGoal(created, ctx);
           ctx.ui.notify("Session goal started.", "info");
           if (ctx.isIdle()) {
-            pi.sendMessage(
-              {
-                customType: "goal-start",
-                content: renderGoalStartPrompt(created),
-                display: false,
-              },
-              { triggerTurn: true },
-            );
+            await triggerIdleGoalTurn("goal-start", renderGoalStartPrompt(created), ctx);
           } else {
             pi.sendMessage(
               {
@@ -383,8 +396,8 @@ export function createGoalExtension(deps: GoalExtensionDeps = {}) {
     });
 
     pi.on("session_shutdown", (_event: SessionShutdownEvent) => {
+      isShutDown = true;
       currentGoal = null;
-      budgetLimitReportedGoalId = null;
       resetRuntimeCounters();
     });
 
@@ -426,7 +439,8 @@ export function createGoalExtension(deps: GoalExtensionDeps = {}) {
 
       const msg = event.message as AssistantLikeMessage | undefined;
 
-      if (currentGoal.status === "active" || turnGoalId === currentGoal.goalId) {
+      // Only bill turns that belonged to this goalId (prevents charging an old in-flight turn to a newly replaced goal).
+      if (turnGoalId === currentGoal.goalId) {
         const tokenDelta = msg?.role === "assistant" ? computeTokenDelta(msg.usage) : 0;
         const elapsedSeconds =
           startedAt !== null ? Math.max(0, Math.floor((clock() - startedAt) / 1_000)) : 0;
@@ -439,13 +453,12 @@ export function createGoalExtension(deps: GoalExtensionDeps = {}) {
             clock(),
           );
           persistGoal(updated, ctx);
-          if (hitBudgetLimit && event.outcome === "completed") {
+          if (hitBudgetLimit) {
             ctx.ui.notify(
               `Session goal reached its token budget (${updated.tokensUsed}/${updated.tokenBudget}).`,
               "warning",
             );
-            if (event.toolResults.length > 0 && budgetLimitReportedGoalId !== updated.goalId) {
-              budgetLimitReportedGoalId = updated.goalId;
+            if (event.outcome === "completed" && event.toolResults.length > 0) {
               return {
                 entries: [
                   {
@@ -463,37 +476,20 @@ export function createGoalExtension(deps: GoalExtensionDeps = {}) {
 
       if (event.outcome === "aborted") {
         if (currentGoal.status === "active") {
-          persistGoal(
-            { ...currentGoal, status: "paused", updatedAt: Math.floor(clock() / 1_000) },
-            ctx,
-          );
+          transitionGoal("paused", ctx);
           ctx.ui.notify("Session goal paused after turn interrupt.", "info");
         }
         return undefined;
       }
 
       if (event.outcome === "error") {
-        if (currentGoal.status === "active" || currentGoal.status === "budget_limited") {
-          if (isUsageLimitError(msg?.errorMessage)) {
-            persistGoal(
-              { ...currentGoal, status: "usage_limited", updatedAt: Math.floor(clock() / 1_000) },
-              ctx,
-            );
-            ctx.ui.notify(
-              "Session goal paused due to usage/rate limit (status: usage_limited).",
-              "warning",
-            );
-          } else if (currentGoal.status === "active") {
-            persistGoal(
-              { ...currentGoal, status: "blocked", updatedAt: Math.floor(clock() / 1_000) },
-              ctx,
-            );
-            ctx.ui.notify("Session goal marked blocked after turn error.", "warning");
-          }
-        }
+        // Defer error status transition to agent_before_settle so Pi's built-in auto-retry
+        // and overflow auto-compaction can recover transient errors before stopping the goal.
+        lastTurnErrorMessage = msg?.errorMessage;
         return undefined;
       }
 
+      lastTurnErrorMessage = undefined;
       if (currentGoal.status !== "active") return undefined;
 
       // 3-consecutive-turn execution failure guard
@@ -502,10 +498,7 @@ export function createGoalExtension(deps: GoalExtensionDeps = {}) {
       } else if (turnHadToolFailure) {
         consecutiveExecFailures += 1;
         if (consecutiveExecFailures >= CONSECUTIVE_FAILURE_LIMIT) {
-          persistGoal(
-            { ...currentGoal, status: "blocked", updatedAt: Math.floor(clock() / 1_000) },
-            ctx,
-          );
+          transitionGoal("blocked", ctx);
           ctx.ui.notify(
             `Session goal marked blocked after ${CONSECUTIVE_FAILURE_LIMIT} consecutive turns of tool failures.`,
             "warning",
@@ -515,18 +508,14 @@ export function createGoalExtension(deps: GoalExtensionDeps = {}) {
       }
 
       // 3-consecutive-turn empty automatic continuation guard
+      const hadActivity = turnHadToolSuccess || turnHadToolFailure || hasAssistantActivity(msg);
       if (wasAutoContinuation) {
-        const hadActivity =
-          turnHadToolSuccess || turnHadToolFailure || hasAssistantActivity(msg);
         if (hadActivity) {
           consecutiveEmptyTurns = 0;
         } else {
           consecutiveEmptyTurns += 1;
           if (consecutiveEmptyTurns >= CONSECUTIVE_EMPTY_LIMIT) {
-            persistGoal(
-              { ...currentGoal, status: "blocked", updatedAt: Math.floor(clock() / 1_000) },
-              ctx,
-            );
+            transitionGoal("blocked", ctx);
             ctx.ui.notify(
               `Session goal marked blocked after ${CONSECUTIVE_EMPTY_LIMIT} consecutive empty continuation turns.`,
               "warning",
@@ -534,7 +523,7 @@ export function createGoalExtension(deps: GoalExtensionDeps = {}) {
             return undefined;
           }
         }
-      } else if (turnHadToolSuccess || turnHadToolFailure || hasAssistantActivity(msg)) {
+      } else if (hadActivity) {
         consecutiveEmptyTurns = 0;
       }
 
@@ -544,8 +533,28 @@ export function createGoalExtension(deps: GoalExtensionDeps = {}) {
     pi.on(
       "agent_before_settle",
       (event: AgentBeforeSettleEvent, ctx: ExtensionContext): AgentBeforeSettleEventResult | undefined => {
+        if (!currentGoal) return undefined;
+
+        if (event.outcome === "error") {
+          const errMsg = lastTurnErrorMessage;
+          lastTurnErrorMessage = undefined;
+          if (currentGoal.status === "active") {
+            if (isUsageLimitError(errMsg)) {
+              transitionGoal("usage_limited", ctx);
+              ctx.ui.notify(
+                "Session goal paused due to usage/rate limit (status: usage_limited).",
+                "warning",
+              );
+            } else {
+              transitionGoal("blocked", ctx);
+              ctx.ui.notify("Session goal marked blocked after turn error.", "warning");
+            }
+          }
+          return undefined;
+        }
+
         if (event.outcome !== "completed") return undefined;
-        if (!currentGoal || currentGoal.status !== "active") return undefined;
+        if (currentGoal.status !== "active") return undefined;
 
         const running = getRunningBackgroundWork(
           ctx.sessionManager.getSessionId(),
@@ -577,10 +586,7 @@ export function createGoalExtension(deps: GoalExtensionDeps = {}) {
       activeTurnGoalId = null;
       inAutomaticContinuation = false;
       if (event.aborted && currentGoal?.status === "active") {
-        persistGoal(
-          { ...currentGoal, status: "paused", updatedAt: Math.floor(clock() / 1_000) },
-          ctx,
-        );
+        transitionGoal("paused", ctx);
         ctx.ui.notify("Session goal paused after run interrupt.", "info");
       }
     });
@@ -615,14 +621,13 @@ export function createGoalExtension(deps: GoalExtensionDeps = {}) {
             `An unfinished session goal already exists (status: ${currentGoal.status}). Complete or clear it before creating a new goal.`,
           );
         }
-        resetRuntimeCounters();
-        budgetLimitReportedGoalId = null;
         const nowMs = clock();
         const created = createNewGoal(
           obj.objective as string,
           (obj.token_budget as number | undefined) ?? null,
           nowMs,
         );
+        resetRuntimeCounters();
         activeTurnStartedAtMs = nowMs;
         activeTurnGoalId = created.goalId;
         persistGoal(created, ctx);

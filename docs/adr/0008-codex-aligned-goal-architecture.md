@@ -3,7 +3,7 @@
 - Status: Accepted
 - Date: 2026-12-25
 
-We align the `goal` extension with OpenAI Codex's `/goal` architecture — a session-scoped six-state lifecycle (`active`, `paused`, `blocked`, `usage_limited`, `budget_limited`, `complete`), three model-callable tools (`goal_get`, `goal_create`, `goal_update`), prompt-enforced completion and blocked audits, and token/time budget accounting — rather than Claude Code's separate-judge Stop hook or an outer fresh-context loop, and we keep time-driven `/loop` scheduling out of `goal` as a separate concern.
+We align the `goal` extension with OpenAI Codex's `/goal` architecture — a session-scoped six-state lifecycle (`active`, `paused`, `blocked`, `usage_limited`, `budget_limited`, `complete`), three model-callable tools (`goal_get`, `goal_create`, `goal_update`), prompt-enforced completion and blocked audits, and token/time budget accounting — rather than Claude Code's separate-judge Stop hook or an outer fresh-context loop, and we keep time-driven `/loop` scheduling out of `goal` as a separate concern. See [docs/research/goal-and-loop-benchmark-design.md](../research/goal-and-loop-benchmark-design.md) for the primary-source benchmark comparison.
 
 ## Considered Options
 
@@ -14,5 +14,5 @@ We align the `goal` extension with OpenAI Codex's `/goal` architecture — a ses
 ## Consequences
 
 - `goal` exposes `goal_get`, `goal_create`, and `goal_update` alongside `/goal [<objective>|edit|pause|resume|clear]` and relies on structured evidence-based self-audit plus deterministic runtime guards (3-turn execution failure, 3-turn empty continuation, token budget, and `Background Work` deferral) rather than an external judge call.
-- `goal` is completely disabled in child sessions (`PI_SUBAGENT_CHILD=1`) and coordinates with `background-terminal` and `subagent` solely through `shared/background-work.ts` and `shared/completion-delivery.ts`, without rolling up child subagent tokens.
+- `goal` is completely disabled in child sessions (`PI_SUBAGENT_CHILD=1`) and coordinates with `background-terminal` and `subagent` by querying `shared/background-work.ts` to hold continuation until their **Completion Notices** wake the session, without rolling up child subagent tokens.
 - Any future time-driven `/loop` feature belongs in its own extension modeled after Claude Code's `/loop`.

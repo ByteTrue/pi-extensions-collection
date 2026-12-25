@@ -8,6 +8,7 @@ import type {
   ExtensionCommandContext,
   ExtensionContext,
   ExtensionToolContext,
+  ExtensionUIDialogOptions,
   RegisteredCommand,
   SessionShutdownEvent,
   SessionStartEvent,
@@ -22,7 +23,12 @@ import type {
 export interface RecordedUiCalls {
   statuses: Array<{ key: string; text: string | undefined }>;
   notifications: Array<{ message: string; level: string | undefined }>;
-  confirms: Array<{ title: string; message: string; result: boolean }>;
+  confirms: Array<{
+    title: string;
+    message: string;
+    opts: ExtensionUIDialogOptions | undefined;
+    result: boolean;
+  }>;
   editors: Array<{ title: string; prefill: string | undefined; result: string | undefined }>;
 }
 
@@ -75,6 +81,13 @@ export function createFakePiHarness(options: FakePiHarnessOptions = {}) {
   let confirmResult = options.confirmResult ?? true;
   let editorResult = options.editorResult;
   let nextEntryId = 1;
+  let waitForIdleCalls = 0;
+
+  let confirmHandler:
+    | ((title: string, message: string, opts?: ExtensionUIDialogOptions) => Promise<boolean>)
+    | null = null;
+  let editorHandler: ((title: string, prefill?: string) => Promise<string | undefined>) | null =
+    null;
 
   const uiCalls: RecordedUiCalls = {
     statuses: [],
@@ -107,15 +120,19 @@ export function createFakePiHarness(options: FakePiHarnessOptions = {}) {
         assertLive("ctx.ui.notify");
         uiCalls.notifications.push({ message, level });
       },
-      async confirm(title: string, message: string) {
+      async confirm(title: string, message: string, opts?: ExtensionUIDialogOptions) {
         assertLive("ctx.ui.confirm");
-        uiCalls.confirms.push({ title, message, result: confirmResult });
-        return confirmResult;
+        const result = confirmHandler
+          ? await confirmHandler(title, message, opts)
+          : confirmResult;
+        uiCalls.confirms.push({ title, message, opts, result });
+        return result;
       },
       async editor(title: string, prefill?: string) {
         assertLive("ctx.ui.editor");
-        uiCalls.editors.push({ title, prefill, result: editorResult });
-        return editorResult;
+        const result = editorHandler ? await editorHandler(title, prefill) : editorResult;
+        uiCalls.editors.push({ title, prefill, result });
+        return result;
       },
     };
 
@@ -158,6 +175,10 @@ export function createFakePiHarness(options: FakePiHarnessOptions = {}) {
       isIdle() {
         assertLive("ctx.isIdle");
         return idle;
+      },
+      async waitForIdle() {
+        assertLive("ctx.waitForIdle");
+        waitForIdleCalls += 1;
       },
     } as unknown as ExtensionContext;
   };
@@ -227,14 +248,29 @@ export function createFakePiHarness(options: FakePiHarnessOptions = {}) {
     uiCalls,
     sentMessages,
     appendedEntries,
+    get waitForIdleCalls() {
+      return waitForIdleCalls;
+    },
     setIdle(value: boolean) {
       idle = value;
     },
     setConfirmResult(value: boolean) {
+      confirmHandler = null;
       confirmResult = value;
     },
+    setConfirmHandler(
+      fn: ((title: string, message: string, opts?: ExtensionUIDialogOptions) => Promise<boolean>) | null,
+    ) {
+      confirmHandler = fn;
+    },
     setEditorResult(value: string | undefined) {
+      editorHandler = null;
       editorResult = value;
+    },
+    setEditorHandler(
+      fn: ((title: string, prefill?: string) => Promise<string | undefined>) | null,
+    ) {
+      editorHandler = fn;
     },
     setBranch(next: FakeSessionEntry[]) {
       branch = [...next];
@@ -264,7 +300,11 @@ export function createFakePiHarness(options: FakePiHarnessOptions = {}) {
       await emit("session_shutdown", { type: "session_shutdown", reason });
       invalidated = true;
     },
-    async emitBeforeAgentStart(prompt = "hi") {
+    async emitBeforeAgentStart(
+      promptOrCustom:
+        | string
+        | { customType: string; content: string; display: boolean } = "hi",
+    ) {
       const systemPromptOptions = {
         cwd: "/repo",
         selectedTools: [],
@@ -277,13 +317,28 @@ export function createFakePiHarness(options: FakePiHarnessOptions = {}) {
         contextFiles: [],
         skills: [],
       };
-      const event: BeforeAgentStartEvent = {
-        type: "before_agent_start",
-        messageType: "user",
-        prompt,
-        systemPrompt: "",
-        systemPromptOptions,
-      };
+      const event: BeforeAgentStartEvent =
+        typeof promptOrCustom === "string"
+          ? {
+              type: "before_agent_start",
+              messageType: "user",
+              prompt: promptOrCustom,
+              systemPrompt: "",
+              systemPromptOptions,
+            }
+          : {
+              type: "before_agent_start",
+              messageType: "custom",
+              message: {
+                role: "custom",
+                customType: promptOrCustom.customType,
+                content: promptOrCustom.content,
+                display: promptOrCustom.display,
+                timestamp: 0,
+              },
+              systemPrompt: "",
+              systemPromptOptions,
+            };
       const result = await emit<BeforeAgentStartEventResult>("before_agent_start", event);
       return { event, result };
     },
@@ -303,7 +358,9 @@ export function createFakePiHarness(options: FakePiHarnessOptions = {}) {
       turnIndex?: number;
       outcome?: "completed" | "aborted" | "error";
       text?: string;
+      rawContent?: string;
       thinking?: string;
+      toolCall?: { id: string; name: string };
       errorMessage?: string;
       usage?: {
         input: number;
@@ -314,12 +371,21 @@ export function createFakePiHarness(options: FakePiHarnessOptions = {}) {
       };
       toolResults?: any[];
     } = {}) {
-      const content: any[] = [];
-      if (input.thinking !== undefined) {
-        content.push({ type: "thinking", thinking: input.thinking });
-      }
-      if (input.text !== undefined) {
-        content.push({ type: "text", text: input.text });
+      let content: unknown;
+      if (input.rawContent !== undefined) {
+        content = input.rawContent;
+      } else {
+        const blocks: any[] = [];
+        if (input.thinking !== undefined) {
+          blocks.push({ type: "thinking", thinking: input.thinking });
+        }
+        if (input.text !== undefined) {
+          blocks.push({ type: "text", text: input.text });
+        }
+        if (input.toolCall !== undefined) {
+          blocks.push({ type: "toolCall", id: input.toolCall.id, name: input.toolCall.name, arguments: {} });
+        }
+        content = blocks;
       }
       const usage = input.usage
         ? {

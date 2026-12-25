@@ -31,18 +31,14 @@ export function parseGoalCommandArgs(rawArgs: string): ParsedGoalCommand {
   let rest = trimmed;
   let tokenBudget: number | null = null;
 
-  const eqBudget = rest.match(/^--budget=(\S+)(?:\s+([\s\S]*))?$/);
-  if (eqBudget && eqBudget[1] !== undefined) {
-    tokenBudget = parseBudgetTokenString(eqBudget[1]);
-    rest = (eqBudget[2] ?? "").trim();
-  } else {
-    const spBudget = rest.match(/^--budget\s+(\S+)(?:\s+([\s\S]*))?$/);
-    if (spBudget && spBudget[1] !== undefined) {
-      tokenBudget = parseBudgetTokenString(spBudget[1]);
-      rest = (spBudget[2] ?? "").trim();
-    } else if (rest === "--budget") {
-      throw new Error("Missing value after --budget. Example: /goal --budget 500k <objective>");
-    }
+  if (rest === "--budget" || /^--budget=(?:\s|$)/.test(rest)) {
+    throw new Error("Missing value after --budget. Example: /goal --budget 500k <objective>");
+  }
+
+  const budgetMatch = rest.match(/^--budget(?:=|\s+)(\S+)(?:\s+([\s\S]*))?$/);
+  if (budgetMatch && budgetMatch[1] !== undefined) {
+    tokenBudget = parseBudgetTokenString(budgetMatch[1]);
+    rest = (budgetMatch[2] ?? "").trim();
   }
 
   const objective = validateObjective(rest);
