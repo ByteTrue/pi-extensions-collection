@@ -484,7 +484,7 @@ describe("subagent isolation: continuation (ADR 0005)", () => {
     }
   });
 
-  it("does not deliver a delayed startup status to the session switched in during recovery", async () => {
+  it("delivers delayed startup status to the session active after recovery", async () => {
     let finishRecovery!: () => void;
     const recovery = new Promise<void>((resolveRecovery) => { finishRecovery = resolveRecovery; });
     const recover = vi.spyOn(defaultTaskCoordinator, "recoverOrphans").mockReturnValue(recovery);
@@ -505,7 +505,10 @@ describe("subagent isolation: continuation (ADR 0005)", () => {
       await starting;
 
       expect(startupStatuses.some(({ text }) => text?.includes("leftover"))).toBe(false);
-      expect(switchedStatuses.some(({ text }) => text?.includes("leftover"))).toBe(false);
+      expect(switchedStatuses).toContainEqual({
+        id: "subagent",
+        text: "sub: 1 leftover worktree needs review",
+      });
       expect(sweep).toHaveBeenCalledOnce();
     } finally {
       recover.mockRestore();

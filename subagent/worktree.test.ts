@@ -529,7 +529,7 @@ describe("worktrees a crash left behind", () => {
       writeFileSync(lease, JSON.stringify({ pid: process.pid, token: "live-owner" }));
       renameSync(info.path, quarantine);
 
-      expect(await sweepOrphanedWorktrees(root)).toContainEqual({ path: quarantine, repo });
+      expect(await sweepOrphanedWorktrees(root)).not.toContainEqual({ path: quarantine, repo });
       expect(existsSync(info.path + ".pi-removal.json")).toBe(true);
       expect(existsSync(quarantine)).toBe(true);
 
@@ -539,6 +539,54 @@ describe("worktrees a crash left behind", () => {
     } finally {
       removeDir(info.path);
       removeDir(quarantine);
+      removeDir(repo);
+    }
+  });
+
+  it("does not run Git removal when contents change after the journal is written", async () => {
+    const repo = makeRepo();
+    const root = makeWorktreeRoot();
+    const info = await createWorktree(repo, "sub_recover_journal_race", { worktreeRoot: root });
+    const journal = info.path + ".pi-removal.json";
+    const added = join(info.path, "after-journal.txt");
+    const realWrite = vi.mocked(writeFileSync).getMockImplementation()!;
+    let injected = false;
+    try {
+      vi.mocked(writeFileSync).mockImplementation((path, data, options) => {
+        realWrite(path, data, options);
+        if (!injected && String(path) === journal && (options as { flag?: string } | undefined)?.flag === "wx") {
+          injected = true;
+          realWrite(added, "keep me\n");
+        }
+      });
+
+      await expect(cleanupWorktree(repo, info, "changed during cleanup")).resolves.toMatchObject({ kind: "kept" });
+      vi.mocked(writeFileSync).mockImplementation(realWrite);
+      expect(injected).toBe(true);
+      expect(gitSync(repo, "worktree", "list", "--porcelain")).toContain(basename(info.path));
+      expect(readFileSync(added, "utf8")).toBe("keep me\n");
+    } finally {
+      vi.mocked(writeFileSync).mockImplementation(realWrite);
+      await discardWorktree(repo, info.path);
+      removeDir(info.path);
+      removeDir(repo);
+    }
+  });
+
+  it("keeps a replaced .git pointer even when the new pointer has identical bytes", async () => {
+    const { repo, root, info, admin } = await makeLockedWorktree("sub_recover_replaced_git_pointer");
+    const gitPointer = join(info.path, ".git");
+    try {
+      await expectKeptCleanup(repo, info);
+      const pointerText = readFileSync(gitPointer, "utf8");
+      removeDir(admin);
+      rmSync(gitPointer);
+      writeFileSync(gitPointer, pointerText);
+
+      expect(await sweepOrphanedWorktrees(root)).toContainEqual({ path: info.path, repo });
+      expect(readFileSync(gitPointer, "utf8")).toBe(pointerText);
+    } finally {
+      removeDir(info.path);
       removeDir(repo);
     }
   });
@@ -571,7 +619,7 @@ describe("worktrees a crash left behind", () => {
       removeDir(admin);
       writeFileSync(lease, JSON.stringify({ pid: 42_424, token: "inaccessible-owner" }));
 
-      expect(await sweepOrphanedWorktrees(root)).toContainEqual({ path: info.path, repo });
+      expect(await sweepOrphanedWorktrees(root)).not.toContainEqual({ path: info.path, repo });
       expect(existsSync(info.path)).toBe(true);
     } finally {
       kill.mockRestore();
@@ -605,6 +653,61 @@ describe("worktrees a crash left behind", () => {
     }
   });
 
+  it("stops cleanup when a new removal lease cannot be created", async () => {
+    const repo = makeRepo();
+    const root = makeWorktreeRoot();
+    const info = await createWorktree(repo, "sub_recover_cleanup_lease_denied", { worktreeRoot: root });
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const realLink = vi.mocked(linkSync).getMockImplementation()!;
+    try {
+      vi.mocked(linkSync).mockImplementation((oldPath, newPath) => {
+        if (String(newPath) === info.path + ".pi-removal.lock") {
+          throw Object.assign(new Error("denied"), { code: "EACCES" });
+        }
+        return realLink(oldPath, newPath);
+      });
+
+      await expect(cleanupWorktree(repo, info, "lease denied")).resolves.toMatchObject({ kind: "kept" });
+      expect(warn).toHaveBeenCalledWith(expect.stringContaining("Cannot lock worktree removal"));
+      expect(gitSync(repo, "worktree", "list", "--porcelain")).toContain(basename(info.path));
+    } finally {
+      vi.mocked(linkSync).mockImplementation(realLink);
+      await discardWorktree(repo, info.path);
+      removeDir(info.path);
+      removeDir(repo);
+    }
+  });
+
+  it("adopts a removal journal created by a competing writer", async () => {
+    const repo = makeRepo();
+    const root = makeWorktreeRoot();
+    const info = await createWorktree(repo, "sub_recover_journal_eexist", { worktreeRoot: root });
+    const journal = info.path + ".pi-removal.json";
+    const realWrite = vi.mocked(writeFileSync).getMockImplementation()!;
+    let raced = false;
+    try {
+      gitSync(repo, "worktree", "lock", info.path);
+      vi.mocked(writeFileSync).mockImplementation((path, data, options) => {
+        if (!raced && String(path) === journal && (options as { flag?: string } | undefined)?.flag === "wx") {
+          raced = true;
+          realWrite(path, data, options);
+          throw Object.assign(new Error("exists"), { code: "EEXIST" });
+        }
+        return realWrite(path, data, options);
+      });
+
+      await expect(cleanupWorktree(repo, info, "raced journal")).resolves.toMatchObject({ kind: "kept" });
+      vi.mocked(writeFileSync).mockImplementation(realWrite);
+      expect(raced).toBe(true);
+      expect(existsSync(journal)).toBe(true);
+      expect(gitSync(repo, "worktree", "list", "--porcelain")).toContain(basename(info.path));
+    } finally {
+      vi.mocked(writeFileSync).mockImplementation(realWrite);
+      removeDir(info.path);
+      removeDir(repo);
+    }
+  });
+
   it("reclaims a malformed removal lease and resumes safe cleanup", async () => {
     const { repo, root, info, admin } = await makeLockedWorktree("sub_recover_malformed_lease");
     const lease = info.path + ".pi-removal.lock";
@@ -617,6 +720,68 @@ describe("worktrees a crash left behind", () => {
       expect(existsSync(info.path)).toBe(false);
       expect(existsSync(lease)).toBe(false);
     } finally {
+      removeDir(info.path);
+      removeDir(repo);
+    }
+  });
+
+  it("keeps a claimed lease when reclaiming its original name fails", async () => {
+    const { repo, root, info, admin } = await makeLockedWorktree("sub_recover_claim_restore_denied");
+    const lease = info.path + ".pi-removal.lock";
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const realRename = vi.mocked(renameSync).getMockImplementation()!;
+    try {
+      await expectKeptCleanup(repo, info);
+      removeDir(admin);
+      writeFileSync(lease, JSON.stringify({ pid: process.pid, token: "owner" }));
+      const stale = new Date(Date.now() - 60_000);
+      utimesSync(lease, stale, stale);
+      vi.mocked(renameSync).mockImplementation((oldPath, newPath) => {
+        if (String(oldPath) === lease && String(newPath).includes(".stale-")) {
+          realRename(oldPath, newPath);
+          writeFileSync(String(newPath), "changed lease generation");
+          return;
+        }
+        if (String(newPath) === lease && String(oldPath).includes(".stale-")) {
+          throw Object.assign(new Error("denied"), { code: "EACCES" });
+        }
+        return realRename(oldPath, newPath);
+      });
+
+      expect(await sweepOrphanedWorktrees(root)).toContainEqual({ path: info.path, repo });
+      expect(warn).toHaveBeenCalledWith(expect.stringContaining("Cannot restore claimed worktree lease"));
+      expect(existsSync(info.path)).toBe(true);
+    } finally {
+      vi.mocked(renameSync).mockImplementation(realRename);
+      warn.mockRestore();
+      removeDir(root);
+      removeDir(info.path);
+      removeDir(repo);
+    }
+  });
+
+  it("reports the residue when a lease cannot be renamed for stale-claim recovery", async () => {
+    const { repo, root, info, admin } = await makeLockedWorktree("sub_recover_claim_rename_denied");
+    const lease = info.path + ".pi-removal.lock";
+    const realRename = vi.mocked(renameSync).getMockImplementation()!;
+    try {
+      await expectKeptCleanup(repo, info);
+      removeDir(admin);
+      writeFileSync(lease, JSON.stringify({ pid: 999_999_999, token: "stale-owner" }));
+      const stale = new Date(Date.now() - 60_000);
+      utimesSync(lease, stale, stale);
+      vi.mocked(renameSync).mockImplementation((oldPath, newPath) => {
+        if (String(oldPath) === lease && String(newPath).includes(".stale-")) {
+          throw Object.assign(new Error("denied"), { code: "EACCES" });
+        }
+        return realRename(oldPath, newPath);
+      });
+
+      expect(await sweepOrphanedWorktrees(root)).toContainEqual({ path: info.path, repo });
+      expect(existsSync(info.path)).toBe(true);
+    } finally {
+      vi.mocked(renameSync).mockImplementation(realRename);
+      removeDir(lease);
       removeDir(info.path);
       removeDir(repo);
     }
@@ -660,7 +825,7 @@ describe("worktrees a crash left behind", () => {
         return result;
       });
 
-      expect(await sweepOrphanedWorktrees(root)).toContainEqual({ path: info.path, repo });
+      expect(await sweepOrphanedWorktrees(root)).not.toContainEqual({ path: info.path, repo });
       expect(JSON.parse(readFileSync(lease, "utf8"))).toEqual({ pid: process.pid, token: "fresh-owner" });
       expect(existsSync(info.path)).toBe(true);
     } finally {
@@ -1004,6 +1169,18 @@ describe("worktrees a crash left behind", () => {
     }
   });
 
+  it("reports directories with malformed linked-worktree pointers", async () => {
+    const root = makeWorktreeRoot();
+    const path = join(root, "pi-agent-sub_malformed_pointer-12345678");
+    mkdirSync(path);
+    writeFileSync(join(path, ".git"), "gitdir: relative-but-not-a-worktree\n");
+    try {
+      expect(await sweepOrphanedWorktrees(root)).toContainEqual({ path, repo: "" });
+    } finally {
+      removeDir(path);
+    }
+  });
+
   it("retries removeWorktree after transient locks and clears existing removal journals", async () => {
     const repo = makeRepo();
     const root = makeWorktreeRoot();
@@ -1081,7 +1258,7 @@ describe("worktrees a crash left behind", () => {
       try {
         removeDir(gitSync(infoC.path, "rev-parse", "--absolute-git-dir"));
         writeFileSync(infoC.path + ".pi-reported", "");
-        vi.mocked(unlinkSync).mockImplementationOnce((p) => {
+      vi.mocked(unlinkSync).mockImplementation((p) => {
           if (String(p) === infoC.path + ".pi-reported") removeDir(infoC.path);
           return realUnlink(p);
         });

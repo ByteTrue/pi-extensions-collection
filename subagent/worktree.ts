@@ -348,16 +348,6 @@ function directoryIdentity(path: string): string | undefined {
   }
 }
 
-function directoryRecordIdentity(path: string): string | undefined {
-  try {
-    const stat = lstatSync(path, { bigint: true, throwIfNoEntry: false });
-    if (stat?.isDirectory() && stat.ino !== 0n) return [stat.dev, stat.ino, stat.birthtimeNs].join(":");
-    return undefined;
-  } catch {
-    return undefined;
-  }
-}
-
 function directoryPresence(path: string): "present" | "missing" | "unknown" {
   try {
     return lstatSync(path, { throwIfNoEntry: false }) ? "present" : "missing";
@@ -378,7 +368,7 @@ function contentEntryMetadata(stat: BigIntStats): string {
 }
 
 function matchesRemovalDirectory(path: string, record: RemovalRecord): boolean {
-  return directoryRecordIdentity(path) === record.identity;
+  return directoryIdentity(path) === record.identity;
 }
 
 function originalWorktreePath(path: string): string {
@@ -399,10 +389,14 @@ function restoreQuarantinedWorktree(path: string, originalPath: string): string 
 }
 
 function findQuarantinedWorktree(root: string, originalPath: string, record: RemovalRecord): string | undefined {
-  for (const name of readdirSync(root)) {
-    const candidate = join(root, name);
-    if (candidate !== originalPath && originalWorktreePath(candidate) === originalPath &&
-        matchesRemovalDirectory(candidate, record)) return candidate;
+  try {
+    for (const name of readdirSync(root)) {
+      const candidate = join(root, name);
+      if (candidate !== originalPath && originalWorktreePath(candidate) === originalPath &&
+          matchesRemovalDirectory(candidate, record)) return candidate;
+    }
+  } catch (error) {
+    console.warn(`Cannot scan quarantined worktrees in ${root}: ${(error as Error).message}`);
   }
   return undefined;
 }
@@ -474,10 +468,11 @@ function acquireRemovalLease(originalPath: string): RemovalLease | undefined {
           const now = new Date();
           utimesSync(lock, now, now);
         } catch (error) {
-          if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
+          if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+            clearInterval(timer);
+          } else {
             console.warn(`Cannot renew worktree removal lease ${lock}: ${(error as Error).message}`);
           }
-          clearInterval(timer);
         }
       }, REMOVAL_LEASE_HEARTBEAT_MS);
       timer.unref?.();
@@ -505,6 +500,12 @@ function acquireRemovalLease(originalPath: string): RemovalLease | undefined {
       }
       try {
         if (readFileSync(claim, "utf8") !== observed) {
+          restoreClaimedLease(claim, lock);
+          return undefined;
+        }
+        const claimedStat = lstatSync(claim);
+        const currentOwner = parseRemovalLease(observed);
+        if (currentOwner && Date.now() - claimedStat.mtimeMs <= REMOVAL_LEASE_STALE_MS && processIsAlive(currentOwner.pid)) {
           restoreClaimedLease(claim, lock);
           return undefined;
         }
@@ -580,7 +581,11 @@ async function worktreeContentSnapshot(root: string): Promise<WorktreeContentSna
       if (!gitPointerStat.isFile()) return undefined;
       const pointerHash = createHash("sha256");
       for await (const chunk of createReadStream(gitPointerPath)) pointerHash.update(chunk);
-      gitPointerFingerprint = pointerHash.digest("hex") as ContentFingerprint;
+      gitPointerFingerprint = createHash("sha256")
+        .update(contentEntryMetadata(gitPointerStat))
+        .update(":")
+        .update(pointerHash.digest("hex"))
+        .digest("hex") as ContentFingerprint;
       observed.push({ path: gitPointerPath, metadata: contentEntryMetadata(gitPointerStat), kind: "file" });
     }
     if (!(await visit(root, ""))) return undefined;
@@ -641,7 +646,7 @@ async function finishRemoval(
   record: RemovalRecord,
   retries: number,
   lease: RemovalLease,
-  originalPath = originalWorktreePath(path),
+  originalPath: string,
 ): Promise<boolean> {
   try {
     for (let attempt = 0; ; attempt++) {
@@ -705,6 +710,9 @@ async function removeWorktree(repoCwd: string, worktreePath: string): Promise<st
       (!admin || !repo || (existing.repo === repo && existing.admin === admin))
       ? existing
       : undefined;
+  if (existing && !recorded) return "worktree removal journal does not match this directory; worktree kept for inspection";
+  const lease = recorded || (admin && repo && identity) ? acquireRemovalLease(worktreePath) : undefined;
+  if ((recorded || (admin && repo && identity)) && !lease) return "another process is already removing this worktree";
   if (!recorded && admin && repo && identity && !existing) {
     try {
       const snapshot = await worktreeContentSnapshot(worktreePath);
@@ -721,12 +729,24 @@ async function removeWorktree(repoCwd: string, worktreePath: string): Promise<st
       recorded = record;
     } catch (error) {
       console.warn(`Cannot journal removal of ${worktreePath}: ${(error as Error).message}`);
+      const concurrentRecord = pendingRemoval(worktreePath);
+      recorded = concurrentRecord && matchesRemovalDirectory(worktreePath, concurrentRecord) &&
+        concurrentRecord.repo === repo && concurrentRecord.admin === admin
+        ? concurrentRecord
+        : undefined;
+      if (!recorded || !lease) return "could not record this worktree removal safely";
     }
   }
-  const lease = recorded ? acquireRemovalLease(worktreePath) : undefined;
-  if (recorded && !lease) return "another process is already removing this worktree";
   let failure = "Git left the directory on disk";
   try {
+    if (recorded && !admin && lease) {
+      return await finishRemoval(worktreePath, recorded, 5, lease, worktreePath)
+        ? undefined
+        : "worktree contents could not be safely removed; worktree kept for inspection";
+    }
+    if (recorded && lease && !await isSafeRemovalCandidate(worktreePath, recorded)) {
+      return "worktree contents changed after the removal journal was recorded; worktree kept for inspection";
+    }
     try {
       await git(repoCwd, ["worktree", "remove", "--force", worktreePath], 10000);
     } catch (error) {
@@ -791,7 +811,7 @@ export function findOrphanedWorktrees(rootOrOptions?: string | WorktreeRootOptio
       continue;
     }
     const repo = repositoryForAdmin(admin);
-    if (repo) found.push({ path, repo });
+    found.push({ path, repo: repo ?? "" });
   }
   return found;
 }
@@ -857,7 +877,9 @@ export async function sweepOrphanedWorktrees(rootOrOptions?: string | WorktreeRo
     let candidatePath = item.path;
     if (pending && removalLeaseActive(originalPath)) {
       candidatePath = findQuarantinedWorktree(root, originalPath, pending) ?? candidatePath;
-      reports.push({ path: candidatePath, repo: item.repo });
+      if (isReportable(candidatePath) && !removalLeaseActive(originalPath)) {
+        reports.push({ path: candidatePath, repo: item.repo });
+      }
       continue;
     }
     if (pending) {
@@ -867,7 +889,9 @@ export async function sweepOrphanedWorktrees(rootOrOptions?: string | WorktreeRo
           if (await finishRemoval(candidatePath, pending, 1, lease, originalPath)) continue;
         } else {
           candidatePath = findQuarantinedWorktree(root, originalPath, pending) ?? candidatePath;
-          reports.push({ path: candidatePath, repo: item.repo });
+          if (isReportable(candidatePath) && !removalLeaseActive(originalPath)) {
+            reports.push({ path: candidatePath, repo: item.repo });
+          }
           continue;
         }
       }
