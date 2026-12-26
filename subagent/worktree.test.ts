@@ -704,6 +704,62 @@ describe("worktrees a crash left behind", () => {
     }
   });
 
+  it("stops Git cleanup if lease ownership changes before the destructive command", async () => {
+    const repo = makeRepo();
+    const root = makeWorktreeRoot();
+    const info = await createWorktree(repo, "sub_recover_lost_lease", { worktreeRoot: root });
+    const lease = info.path + ".pi-removal.lock";
+    const realRead = vi.mocked(readFileSync).getMockImplementation()!;
+    let returnedOtherOwner = false;
+    try {
+      vi.mocked(readFileSync).mockImplementation((path, options) => {
+        if (!returnedOtherOwner && String(path) === lease) {
+          returnedOtherOwner = true;
+          return JSON.stringify({ pid: process.pid, token: "other-owner" }) as never;
+        }
+        return realRead(path, options);
+      });
+
+      await expect(cleanupWorktree(repo, info, "lease stolen")).resolves.toMatchObject({ kind: "kept" });
+      expect(returnedOtherOwner).toBe(true);
+      expect(gitSync(repo, "worktree", "list", "--porcelain")).toContain(basename(info.path));
+      expect(existsSync(info.path)).toBe(true);
+    } finally {
+      vi.mocked(readFileSync).mockImplementation(realRead);
+      await discardWorktree(repo, info.path);
+      removeDir(info.path);
+      removeDir(repo);
+    }
+  });
+
+  it("preserves cleanup state when lease ownership cannot be read", async () => {
+    const repo = makeRepo();
+    const root = makeWorktreeRoot();
+    const info = await createWorktree(repo, "sub_recover_lost_lease_read", { worktreeRoot: root });
+    const lease = info.path + ".pi-removal.lock";
+    const realRead = vi.mocked(readFileSync).getMockImplementation()!;
+    let denied = false;
+    try {
+      vi.mocked(readFileSync).mockImplementation((path, options) => {
+        if (!denied && String(path) === lease) {
+          denied = true;
+          throw Object.assign(new Error("denied"), { code: "EACCES" });
+        }
+        return realRead(path, options);
+      });
+
+      await expect(cleanupWorktree(repo, info, "lease read denied")).resolves.toMatchObject({ kind: "kept" });
+      expect(denied).toBe(true);
+      expect(gitSync(repo, "worktree", "list", "--porcelain")).toContain(basename(info.path));
+      expect(existsSync(info.path)).toBe(true);
+    } finally {
+      vi.mocked(readFileSync).mockImplementation(realRead);
+      await discardWorktree(repo, info.path);
+      removeDir(info.path);
+      removeDir(repo);
+    }
+  });
+
   it("adopts a removal journal created by a competing writer", async () => {
     const repo = makeRepo();
     const root = makeWorktreeRoot();

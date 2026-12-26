@@ -321,7 +321,7 @@ interface RemovalRecord {
   contentFingerprint?: ContentFingerprint;
   gitPointerFingerprint?: ContentFingerprint | null;
 }
-interface RemovalLease { path: string; token: string; timer: NodeJS.Timeout }
+interface RemovalLease { lockPath: string; token: string; timer: NodeJS.Timeout }
 interface RemovalLeaseRecord { pid: number; token: string }
 type ContentEntryKind = "directory" | "file" | "link";
 interface ContentEntryObservation { path: string; metadata: string; kind: ContentEntryKind }
@@ -460,7 +460,7 @@ function acquireRemovalLease(originalPath: string): RemovalLease | undefined {
     try {
       createLeaseFile(lock, contents, token);
       const timer = setInterval(() => {
-        if (!ownsRemovalLease({ path: lock, token, timer })) {
+        if (!ownsRemovalLease({ lockPath: lock, token, timer })) {
           clearInterval(timer);
           return;
         }
@@ -476,7 +476,7 @@ function acquireRemovalLease(originalPath: string): RemovalLease | undefined {
         }
       }, REMOVAL_LEASE_HEARTBEAT_MS);
       timer.unref?.();
-      return { path: lock, token, timer };
+      return { lockPath: lock, token, timer };
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== "EEXIST") {
         console.warn(`Cannot lock worktree removal ${originalPath}: ${(error as Error).message}`);
@@ -524,7 +524,7 @@ function acquireRemovalLease(originalPath: string): RemovalLease | undefined {
 
 function ownsRemovalLease(lease: RemovalLease): boolean {
   try {
-    return parseRemovalLease(readFileSync(lease.path, "utf8"))?.token === lease.token;
+    return parseRemovalLease(readFileSync(lease.lockPath, "utf8"))?.token === lease.token;
   } catch {
     return false;
   }
@@ -532,7 +532,7 @@ function ownsRemovalLease(lease: RemovalLease): boolean {
 
 function releaseRemovalLease(lease: RemovalLease): void {
   clearInterval(lease.timer);
-  if (ownsRemovalLease(lease)) removeMarker(lease.path);
+  if (ownsRemovalLease(lease)) removeMarker(lease.lockPath);
 }
 
 /** Fingerprints a stable directory snapshot without following links. */
