@@ -760,6 +760,7 @@ describe("worktrees a crash left behind", () => {
     }
   });
 
+
   it("adopts a removal journal created by a competing writer", async () => {
     const repo = makeRepo();
     const root = makeWorktreeRoot();
