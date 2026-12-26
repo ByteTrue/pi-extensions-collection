@@ -9,9 +9,9 @@ On Windows, Git can remove a worktree's administrative entry while leaving part 
 
 ## Decision
 
-- After a requested Git removal leaves a directory behind, record a content fingerprint of the remaining directory. Recovery may recursively remove that residue only after Git's administrative entry is gone, the directory identity still matches, and the content fingerprint is unchanged.
+- After a requested Git removal leaves a directory behind, record a content fingerprint of the remaining directory. Recovery may recursively remove that residue only after Git's administrative entry is gone, the directory identity still matches, and the content fingerprint is unchanged. Recovery atomically renames the directory to a temporary quarantine name and checks identity and content again before deletion.
 - Empty directories continue to use the existing identity and registration checks. Changed directories, unreadable directories, and non-empty legacy journals without a content fingerprint remain on disk for inspection.
-- Startup summarizes retained directories in the Pi `subagent` status slot. The existing per-directory daily reminder limit remains. Later subagent task status may replace the startup summary.
+- Every startup scan summarizes retained directories in the Pi `subagent` status slot. Later subagent task status may replace the startup summary.
 
 ## Considered options
 

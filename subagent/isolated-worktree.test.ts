@@ -443,8 +443,10 @@ describe("subagent isolation: continuation (ADR 0005)", () => {
     try {
       mkdirSync(first);
       writeFileSync(join(first, ".git"), `gitdir: ${join(repo, ".git", "worktrees", "missing-a")}\n`);
+      writeFileSync(first + ".pi-reported", "");
       mkdirSync(second);
       writeFileSync(join(second, ".git"), `gitdir: ${join(repo, ".git", "worktrees", "missing-b")}\n`);
+      writeFileSync(second + ".pi-reported", "");
       await handlers.get("session_start")?.({}, {
         ...CTX,
         ui: { setStatus: (id: string, text?: string) => statuses.push({ id, text }) },
@@ -452,6 +454,18 @@ describe("subagent isolation: continuation (ADR 0005)", () => {
       const calls = warn.mock.calls.map(args => String(args[0])).filter(msg => msg.includes("isolated worktree"));
       expect(calls).toHaveLength(0);
       expect(statuses.at(-1)).toEqual({
+        id: "subagent",
+        text: "sub: 2 leftover worktrees need review",
+      });
+      expect(existsSync(first + ".pi-reported")).toBe(false);
+
+      const restartedStatuses: Array<{ id: string; text: string | undefined }> = [];
+      const restarted = registerTools();
+      await restarted.handlers.get("session_start")?.({}, {
+        ...CTX,
+        ui: { setStatus: (id: string, text?: string) => restartedStatuses.push({ id, text }) },
+      });
+      expect(restartedStatuses.at(-1)).toEqual({
         id: "subagent",
         text: "sub: 2 leftover worktrees need review",
       });

@@ -7,6 +7,7 @@ import {
   readdirSync,
   readFileSync,
   readlinkSync,
+  renameSync,
   unlinkSync,
   utimesSync,
   writeFileSync,
@@ -306,8 +307,9 @@ function removeMarker(path: string): void {
 const PENDING_SUFFIX = ".pi-removal.json";
 const REPORTED_SUFFIX = ".pi-reported";
 const REMINDER_LOCK_SUFFIX = ".pi-reported.lock";
-const REMINDER_LOCK_STALE_MS = 60_000;
-interface RemovalRecord { repo: string; admin: string; identity: string; contentIdentity?: string }
+declare const contentFingerprintBrand: unique symbol;
+type ContentFingerprint = string & { readonly [contentFingerprintBrand]: true };
+interface RemovalRecord { repo: string; admin: string; identity: string; contentFingerprint?: ContentFingerprint }
 
 function repositoryForAdmin(admin: string, path?: string): string | undefined {
   const worktrees = dirname(admin);
@@ -323,16 +325,60 @@ function directoryIdentity(path: string): string | undefined {
   return undefined;
 }
 
-/** Fingerprints a directory without following links so recovery can detect later edits. */
-async function worktreeContentIdentity(root: string): Promise<string | undefined> {
+function matchesRemovalDirectory(path: string, record: RemovalRecord): boolean {
+  return directoryIdentity(path) === record.identity;
+}
+
+function removalMarkerPath(path: string): string {
+  const name = basename(path);
+  const base = name.replace(/(?:\.pi-removing-[0-9a-f]{8})+$/i, "");
+  return base === name ? path : join(dirname(path), base);
+}
+
+function restoreQuarantinedWorktree(path: string, markerPath: string): string {
+  if (path === markerPath || !existsSync(path) || existsSync(markerPath)) return path;
+  try {
+    renameSync(path, markerPath);
+    return markerPath;
+  } catch {
+    return path;
+  }
+}
+
+/** Fingerprints a stable directory snapshot without following links. */
+async function worktreeContentFingerprint(root: string): Promise<ContentFingerprint | undefined> {
   const hash = createHash("sha256");
+  const observed: Array<{
+    path: string;
+    dev: bigint;
+    ino: bigint;
+    mode: bigint;
+    size: bigint;
+    birthtimeNs: bigint;
+    mtimeNs: bigint;
+    ctimeNs: bigint;
+    kind: "directory" | "file" | "link";
+  }> = [];
   const visit = async (directory: string, relative: string): Promise<boolean> => {
     const entries = readdirSync(directory).sort();
     for (const name of entries) {
       const path = join(directory, name);
       const childRelative = relative ? `${relative}/${name}` : name;
-      const stat = lstatSync(path, { throwIfNoEntry: false });
+      const stat = lstatSync(path, { bigint: true, throwIfNoEntry: false });
       if (!stat) return false;
+      const kind = stat.isDirectory() ? "directory" : stat.isSymbolicLink() ? "link" : stat.isFile() ? "file" : undefined;
+      if (!kind) return false;
+      observed.push({
+        path,
+        dev: stat.dev,
+        ino: stat.ino,
+        mode: stat.mode,
+        size: stat.size,
+        birthtimeNs: stat.birthtimeNs,
+        mtimeNs: stat.mtimeNs,
+        ctimeNs: stat.ctimeNs,
+        kind,
+      });
       if (stat.isDirectory()) {
         hash.update(`d\0${childRelative}\0`);
         if (!(await visit(path, childRelative))) return false;
@@ -351,10 +397,39 @@ async function worktreeContentIdentity(root: string): Promise<string | undefined
   };
 
   try {
-    return (await visit(root, "")) ? hash.digest("hex") : undefined;
+    const rootStat = lstatSync(root, { bigint: true, throwIfNoEntry: false });
+    if (!rootStat?.isDirectory()) return undefined;
+    observed.push({
+      path: root,
+      dev: rootStat.dev,
+      ino: rootStat.ino,
+      mode: rootStat.mode,
+      size: rootStat.size,
+      birthtimeNs: rootStat.birthtimeNs,
+      mtimeNs: rootStat.mtimeNs,
+      ctimeNs: rootStat.ctimeNs,
+      kind: "directory",
+    });
+    if (!(await visit(root, ""))) return undefined;
+    for (const before of observed) {
+      const after = lstatSync(before.path, { bigint: true, throwIfNoEntry: false });
+      if (!after || after.dev !== before.dev || after.ino !== before.ino || after.mode !== before.mode ||
+          after.size !== before.size || after.birthtimeNs !== before.birthtimeNs || after.mtimeNs !== before.mtimeNs ||
+          after.ctimeNs !== before.ctimeNs ||
+          (after.isDirectory() ? "directory" : after.isSymbolicLink() ? "link" : after.isFile() ? "file" : undefined) !== before.kind) {
+        return undefined;
+      }
+    }
+    return hash.digest("hex") as ContentFingerprint;
   } catch {
     return undefined;
   }
+}
+
+function parseContentFingerprint(value: unknown): ContentFingerprint | undefined {
+  return typeof value === "string" && /^[a-f0-9]{64}$/i.test(value)
+    ? (value as ContentFingerprint)
+    : undefined;
 }
 
 function pendingRemoval(path: string): RemovalRecord | undefined {
@@ -363,13 +438,12 @@ function pendingRemoval(path: string): RemovalRecord | undefined {
     const record = JSON.parse(readFileSync(path + PENDING_SUFFIX, "utf8"));
     if (typeof record.repo === "string" && typeof record.admin === "string" && typeof record.identity === "string" &&
         repositoryForAdmin(record.admin, path) === record.repo) {
+      const contentFingerprint = parseContentFingerprint(record.contentFingerprint);
       return {
         repo: record.repo,
         admin: record.admin,
         identity: record.identity,
-        ...(typeof record.contentIdentity === "string" && /^[a-f0-9]{64}$/i.test(record.contentIdentity)
-          ? { contentIdentity: record.contentIdentity }
-          : {}),
+        ...(contentFingerprint ? { contentFingerprint } : {}),
       };
     }
   } catch {
@@ -380,20 +454,56 @@ function pendingRemoval(path: string): RemovalRecord | undefined {
 
 function clearRemovalMarkers(path: string): void {
   removeMarker(path + PENDING_SUFFIX);
-  removeMarker(path + REPORTED_SUFFIX);
+  clearReminderMarkers(path);
 }
 
-async function finishRemoval(path: string, record: RemovalRecord, retries: number): Promise<boolean> {
+function clearReminderMarkers(path: string): void {
+  removeMarker(path + REPORTED_SUFFIX);
+  removeMarker(path + REMINDER_LOCK_SUFFIX);
+}
+
+async function finishRemoval(
+  path: string,
+  record: RemovalRecord,
+  retries: number,
+  markerPath = removalMarkerPath(path),
+): Promise<boolean> {
   for (let attempt = 0; ; attempt++) {
     try {
-      if (lstatSync(record.admin, { throwIfNoEntry: false }) || directoryIdentity(path) !== record.identity) return false;
-      if (readdirSync(path).length === 0) {
-        await rmdir(path); // Atomic empty-only removal, even if a writer races recovery.
-      } else {
-        if (!record.contentIdentity || (await worktreeContentIdentity(path)) !== record.contentIdentity) return false;
-        await rm(path, { recursive: true, maxRetries: retries, retryDelay: 100 });
+      if (lstatSync(record.admin, { throwIfNoEntry: false }) || !matchesRemovalDirectory(path, record)) return false;
+      const empty = readdirSync(path).length === 0;
+      if (!empty && (!record.contentFingerprint || (await worktreeContentFingerprint(path)) !== record.contentFingerprint)) {
+        return false;
       }
-      clearRemovalMarkers(path);
+      let quarantinePath: string;
+      do {
+        quarantinePath = `${path}.pi-removing-${randomUUID().slice(0, 8)}`;
+      } while (existsSync(quarantinePath));
+      renameSync(path, quarantinePath);
+      let removed = false;
+      try {
+        const quarantineEmpty = readdirSync(quarantinePath).length === 0;
+        if (quarantineEmpty) {
+          if (!matchesRemovalDirectory(quarantinePath, record)) return false;
+          await rmdir(quarantinePath);
+        } else {
+          const fingerprint = record.contentFingerprint && await worktreeContentFingerprint(quarantinePath);
+          if (!fingerprint || fingerprint !== record.contentFingerprint ||
+              !matchesRemovalDirectory(quarantinePath, record)) return false;
+          await rm(quarantinePath, { recursive: true, maxRetries: retries, retryDelay: 100 });
+        }
+        removed = !existsSync(quarantinePath);
+        if (!removed) return false;
+      } finally {
+        if (!removed && existsSync(quarantinePath) && !existsSync(path)) {
+          try {
+            renameSync(quarantinePath, path);
+          } catch {
+            // A failed restore leaves the journal beside a discoverable quarantine directory.
+          }
+        }
+      }
+      clearRemovalMarkers(markerPath);
       return true;
     } catch (error) {
       if (attempt >= retries || !["EBUSY", "EPERM", "EACCES"].includes((error as NodeJS.ErrnoException).code ?? "")) return false;
@@ -408,7 +518,8 @@ async function removeWorktree(repoCwd: string, worktreePath: string): Promise<st
   const existing = pendingRemoval(worktreePath);
   const identity = directoryIdentity(worktreePath);
   let recorded: RemovalRecord | undefined =
-    existing && identity && existing.identity === identity && (!admin || !repo || (existing.repo === repo && existing.admin === admin))
+    existing && identity && matchesRemovalDirectory(worktreePath, existing) &&
+      (!admin || !repo || (existing.repo === repo && existing.admin === admin))
       ? existing
       : undefined;
   let createdRecord = false;
@@ -433,10 +544,10 @@ async function removeWorktree(repoCwd: string, worktreePath: string): Promise<st
     if (recorded || existing) clearRemovalMarkers(worktreePath);
     return undefined;
   }
-  if (recorded && createdRecord && directoryIdentity(worktreePath) === recorded.identity) {
-    const contentIdentity = await worktreeContentIdentity(worktreePath);
-    if (contentIdentity) {
-      const updated = { ...recorded, contentIdentity };
+  if (recorded && createdRecord && matchesRemovalDirectory(worktreePath, recorded)) {
+    const contentFingerprint = await worktreeContentFingerprint(worktreePath);
+    if (contentFingerprint) {
+      const updated = { ...recorded, contentFingerprint };
       try {
         writeFileSync(worktreePath + PENDING_SUFFIX, JSON.stringify(updated), { mode: 0o600 });
         recorded = updated;
@@ -472,6 +583,14 @@ export function findOrphanedWorktrees(rootOrOptions?: string | WorktreeRootOptio
   for (const name of names) {
     if (!name.startsWith("pi-agent-")) continue;
     const path = join(root, name);
+    const markerPath = removalMarkerPath(path);
+    if (markerPath !== path) {
+      const record = pendingRemoval(markerPath);
+      if (record) {
+        found.push({ path, repo: record.repo });
+        continue;
+      }
+    }
     const admin = linkedWorktreeAdminDir(path);
     if (!admin) {
       const record = pendingRemoval(path);
@@ -496,18 +615,26 @@ export async function sweepOrphanedWorktrees(rootOrOptions?: string | WorktreeRo
   // marker, one file per repository so concurrent processes never overwrite each other.
   const repos = new Set(orphaned.filter(item => linkedWorktreeAdminDir(item.path)).map(item => item.repo));
   let markers: string[] = [];
+  let names: string[] = [];
   try {
-    for (const name of readdirSync(root)) {
+    names = readdirSync(root);
+    for (const name of names) {
       const suffix = [PENDING_SUFFIX, REPORTED_SUFFIX, REMINDER_LOCK_SUFFIX].find(ext => name.endsWith(ext));
       if (suffix) {
         const stem = name.slice(0, -suffix.length);
-        if (stem.startsWith("pi-agent-") && !existsSync(join(root, stem))) removeMarker(join(root, name));
+        const path = join(root, stem);
+        const hasQuarantine = names.some((candidate) => {
+          const candidatePath = join(root, candidate);
+          return candidate !== stem && removalMarkerPath(candidatePath) === path && existsSync(candidatePath);
+        });
+        if (stem.startsWith("pi-agent-") && !existsSync(path) && !hasQuarantine) removeMarker(join(root, name));
       } else if (name.startsWith(REPO_MARKER_PREFIX) && name.endsWith(".json")) {
         markers.push(name);
       }
     }
   } catch {
     markers = [];
+    names = [];
   }
   for (const name of markers) {
     const marker = join(root, name);
@@ -531,20 +658,27 @@ export async function sweepOrphanedWorktrees(rootOrOptions?: string | WorktreeRo
   for (const repo of repos) await pruneWorktrees(repo);
   const reports: OrphanedWorktree[] = [];
   for (const item of orphaned) {
-    const pending = pendingRemoval(item.path);
+    const markerPath = removalMarkerPath(item.path);
+    const pending = pendingRemoval(markerPath);
     if (pending) {
-      if (directoryIdentity(item.path) !== pending.identity) {
-        clearRemovalMarkers(item.path);
-        if (!linkedWorktreeAdminDir(item.path)) continue;
+      if (!matchesRemovalDirectory(item.path, pending)) {
+        if (markerPath === item.path) {
+          clearRemovalMarkers(markerPath);
+          if (!linkedWorktreeAdminDir(item.path)) continue;
+        }
       } else {
-        if (await finishRemoval(item.path, pending, 1)) continue;
-        if (directoryIdentity(item.path) !== pending.identity) {
-          clearRemovalMarkers(item.path);
+        if (await finishRemoval(item.path, pending, 1, markerPath)) continue;
+        if (!matchesRemovalDirectory(item.path, pending) && markerPath === item.path) {
+          clearRemovalMarkers(markerPath);
           if (!linkedWorktreeAdminDir(item.path)) continue;
         }
       }
     }
-    if (shouldReport(item)) reports.push(item);
+    const reportPath = restoreQuarantinedWorktree(item.path, markerPath);
+    if (!existsSync(reportPath) || hasLiveOwner(reportPath)) continue;
+    clearReminderMarkers(markerPath);
+    if (!existsSync(reportPath) || hasLiveOwner(reportPath)) continue;
+    reports.push({ path: reportPath, repo: item.repo });
   }
   return reports;
 }
@@ -562,41 +696,6 @@ function hasLiveOwner(path: string): boolean {
   } catch {
     return false;
   }
-}
-
-function shouldReport(item: OrphanedWorktree): boolean {
-  if (!existsSync(item.path) || hasLiveOwner(item.path)) return false;
-  const reminder = item.path + REPORTED_SUFFIX;
-  try {
-    const reminderStat = lstatSync(reminder, { throwIfNoEntry: false });
-    if (!reminderStat) {
-      writeFileSync(reminder, "", { flag: "wx", mode: 0o600 });
-      if (existsSync(item.path)) return true;
-      removeMarker(reminder);
-      return false;
-    }
-    if (Date.now() - reminderStat.mtimeMs < 86_400_000) return false;
-    const lock = item.path + REMINDER_LOCK_SUFFIX;
-    const lockStat = lstatSync(lock, { throwIfNoEntry: false });
-    if (lockStat && Date.now() - lockStat.mtimeMs > REMINDER_LOCK_STALE_MS) removeMarker(lock);
-    writeFileSync(lock, "", { flag: "wx", mode: 0o600 });
-    try {
-      const current = lstatSync(reminder, { throwIfNoEntry: false });
-      if (current && Date.now() - current.mtimeMs < 86_400_000) return false;
-      if (!existsSync(item.path)) {
-        removeMarker(reminder);
-        return false;
-      }
-      if (current) utimesSync(reminder, new Date(), new Date());
-      else writeFileSync(reminder, "", { flag: "wx", mode: 0o600 });
-      return true;
-    } finally {
-      removeMarker(lock);
-    }
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "EEXIST") return false;
-  }
-  return existsSync(item.path);
 }
 
 const REPO_MARKER_PREFIX = "pi-agent-repo-";
