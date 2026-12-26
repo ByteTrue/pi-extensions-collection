@@ -1,4 +1,4 @@
-# ADR 0011: Recover unchanged subagent worktree residue
+# ADR 0012: Recover unchanged subagent worktree residue
 
 - Status: Accepted
 - Date: 2026-12-26
