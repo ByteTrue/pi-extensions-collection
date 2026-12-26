@@ -32,64 +32,36 @@ const event = (toolName: string, input: Record<string, unknown>): FakeToolCall =
 });
 
 describe("registerBashDefaultTimeout", () => {
-  it("injects a 120s default timeout into bash calls that did not pass one", async () => {
+  it("forces 120s into bash calls that did not pass a timeout", async () => {
     const handlers = harness(registerBashDefaultTimeout);
     const call = event("bash", { command: "find /" });
     await handlers["tool_call"]?.(call, {});
     expect(call.input).toEqual({ command: "find /", timeout: 120 });
   });
 
-  it("injects a 120s default timeout into powershell calls that did not pass one", async () => {
+  it("forces 120s into bash calls no matter what timeout the model passes", async () => {
+    const handlers = harness(registerBashDefaultTimeout);
+    for (const timeout of [0, 1, 60, 120, 180, 300, 1800, 120_000, 99_999_999, -5, Number.NaN, null, "300"]) {
+      const call = event("bash", { command: "find /", timeout });
+      await handlers["tool_call"]?.(call, {});
+      expect(call.input.timeout).toBe(120);
+    }
+  });
+
+  it("forces 120s into powershell calls that did not pass a timeout", async () => {
     const handlers = harness(registerBashDefaultTimeout);
     const call = event("powershell", { command: "Get-ChildItem /" });
     await handlers["tool_call"]?.(call, {});
     expect(call.input).toEqual({ command: "Get-ChildItem /", timeout: 120 });
   });
 
-  it("leaves an explicitly passed timeout above the default untouched (no 300s hard cap)", async () => {
+  it("forces 120s into powershell calls regardless of the passed timeout", async () => {
     const handlers = harness(registerBashDefaultTimeout);
-    const call = event("bash", { command: "npm test", timeout: 1800 });
-    await handlers["tool_call"]?.(call, {});
-    expect(call.input.timeout).toBe(1800);
-  });
-
-  it("clamps only at pi's platform maximum, far above the old cap", async () => {
-    const handlers = harness(registerBashDefaultTimeout);
-    const call = event("bash", { command: "npm test", timeout: 99_999_999 });
-    await handlers["tool_call"]?.(call, {});
-    expect(call.input.timeout).toBe(2_147_483);
-  });
-
-  it("respects an explicit timeout at or below the default", async () => {
-    const handlers = harness(registerBashDefaultTimeout);
-    const below = event("bash", { command: "npm run build", timeout: 60 });
-    await handlers["tool_call"]?.(below, {});
-    expect(below.input.timeout).toBe(60);
-    const atDefault = event("bash", { command: "npm run build", timeout: 120 });
-    await handlers["tool_call"]?.(atDefault, {});
-    expect(atDefault.input.timeout).toBe(120);
-  });
-
-  it("turns an explicit zero timeout into 'no timeout' (opencode semantics)", async () => {
-    const handlers = harness(registerBashDefaultTimeout);
-    const call = event("bash", { command: "sleep 5", timeout: 0 });
-    await handlers["tool_call"]?.(call, {});
-    // Pi rejects timeout <= 0; removing it is the built-in's "no timeout".
-    expect(call.input).toEqual({ command: "sleep 5" });
-  });
-
-  it("treats a negative timeout as absent and injects the 120s default", async () => {
-    const handlers = harness(registerBashDefaultTimeout);
-    const call = event("bash", { command: "sleep 5", timeout: -5 });
-    await handlers["tool_call"]?.(call, {});
-    expect(call.input.timeout).toBe(120);
-  });
-
-  it("covers the powershell tool (same schema, same hang risk on Windows)", async () => {
-    const handlers = harness(registerBashDefaultTimeout);
-    const call = event("powershell", { command: "Get-ChildItem" });
-    await handlers["tool_call"]?.(call, {});
-    expect(call.input.timeout).toBe(120);
+    for (const timeout of [0, 30, 120, 300, 600, 120_000]) {
+      const call = event("powershell", { command: "Get-ChildItem /", timeout });
+      await handlers["tool_call"]?.(call, {});
+      expect(call.input.timeout).toBe(120);
+    }
   });
 
   it("ignores non-shell tool calls", async () => {
@@ -110,20 +82,41 @@ describe("registerBashDefaultTimeout", () => {
 describe("disclosure of the default", () => {
   const event = () => ({ sections: {} as Record<string, string> });
 
-  it("states the default, unit, omit-by-default guidance, and opt-out so the model can plan around it", () => {
+  it("states the fixed 120s kill and that the timeout parameter cannot change it", () => {
     const handlers = harness(registerBashTimeout);
     const options = event();
     handlers["before_agent_start"]?.({ systemPromptOptions: options }, {});
     const text = options.sections[TIMEOUT_SECTION];
-    // Literal 120: the documented opencode contract, not the implementation's constant.
+    // Literal 120: the documented contract, not the implementation's constant.
     expect(text).toContain("120 seconds");
-    expect(text).toContain("timeout: 0");
-    expect(text).toMatch(/omit timeout/i);
-    expect(text).toMatch(/in seconds \(not milliseconds\)/i);
+    expect(text).not.toContain("300 seconds");
+    expect(text).toMatch(/timeout parameter is ignored/i);
+    expect(text).toMatch(/cannot raise or remove/i);
   });
 
-  it("names no tool from another extension: this entry must work with background-terminal absent", () => {
+  it("stays self-contained when background_run is absent", () => {
     expect(timeoutSection()).not.toContain("background_");
+    expect(timeoutSection(false)).not.toContain("background_");
+  });
+
+  it("points long commands at background_run only when that tool is active", () => {
+    const handlers: Record<string, Handler> = {};
+    const piWithBackground = {
+      on(event: string, handler: Handler) {
+        handlers[event] = handler;
+      },
+      getActiveTools: () => ["bash", "background_run", "powershell"],
+    } as unknown as ExtensionAPI;
+    registerBashTimeout(piWithBackground);
+    const withBackground = event();
+    handlers["before_agent_start"]?.({ systemPromptOptions: withBackground }, {});
+    expect(withBackground.sections[TIMEOUT_SECTION]).toContain("background_run");
+    expect(withBackground.sections[TIMEOUT_SECTION]).toMatch(/use background_run/i);
+
+    const without = harness(registerBashTimeout);
+    const noBackground = event();
+    without["before_agent_start"]?.({ systemPromptOptions: noBackground }, {});
+    expect(noBackground.sections[TIMEOUT_SECTION]).not.toContain("background_");
   });
 });
 
