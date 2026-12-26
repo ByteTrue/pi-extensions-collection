@@ -713,32 +713,32 @@ async function removeWorktree(repoCwd: string, worktreePath: string): Promise<st
   if (existing && !recorded) return "worktree removal journal does not match this directory; worktree kept for inspection";
   const lease = recorded || (admin && repo && identity) ? acquireRemovalLease(worktreePath) : undefined;
   if ((recorded || (admin && repo && identity)) && !lease) return "another process is already removing this worktree";
-  if (!recorded && admin && repo && identity && !existing) {
-    try {
-      const snapshot = await worktreeContentSnapshot(worktreePath);
-      const record: RemovalRecord = {
-        repo,
-        admin,
-        identity,
-        ...(snapshot ? {
-          contentFingerprint: snapshot.contentFingerprint,
-          gitPointerFingerprint: snapshot.gitPointerFingerprint,
-        } : {}),
-      };
-      writeFileSync(worktreePath + PENDING_SUFFIX, JSON.stringify(record), { flag: "wx", mode: 0o600 });
-      recorded = record;
-    } catch (error) {
-      console.warn(`Cannot journal removal of ${worktreePath}: ${(error as Error).message}`);
-      const concurrentRecord = pendingRemoval(worktreePath);
-      recorded = concurrentRecord && matchesRemovalDirectory(worktreePath, concurrentRecord) &&
-        concurrentRecord.repo === repo && concurrentRecord.admin === admin
-        ? concurrentRecord
-        : undefined;
-      if (!recorded || !lease) return "could not record this worktree removal safely";
-    }
-  }
-  let failure = "Git left the directory on disk";
   try {
+    if (!recorded && admin && repo && identity && !existing) {
+      try {
+        const snapshot = await worktreeContentSnapshot(worktreePath);
+        const record: RemovalRecord = {
+          repo,
+          admin,
+          identity,
+          ...(snapshot ? {
+            contentFingerprint: snapshot.contentFingerprint,
+            gitPointerFingerprint: snapshot.gitPointerFingerprint,
+          } : {}),
+        };
+        writeFileSync(worktreePath + PENDING_SUFFIX, JSON.stringify(record), { flag: "wx", mode: 0o600 });
+        recorded = record;
+      } catch (error) {
+        console.warn(`Cannot journal removal of ${worktreePath}: ${(error as Error).message}`);
+        const concurrentRecord = pendingRemoval(worktreePath);
+        recorded = concurrentRecord && matchesRemovalDirectory(worktreePath, concurrentRecord) &&
+          concurrentRecord.repo === repo && concurrentRecord.admin === admin
+          ? concurrentRecord
+          : undefined;
+        if (!recorded || !lease) return "could not record this worktree removal safely";
+      }
+    }
+    let failure = "Git left the directory on disk";
     if (recorded && !admin && lease) {
       return await finishRemoval(worktreePath, recorded, 5, lease, worktreePath)
         ? undefined
@@ -747,6 +747,7 @@ async function removeWorktree(repoCwd: string, worktreePath: string): Promise<st
     if (recorded && lease && !await isSafeRemovalCandidate(worktreePath, recorded)) {
       return "worktree contents changed after the removal journal was recorded; worktree kept for inspection";
     }
+    if (lease && !ownsRemovalLease(lease)) return "worktree removal lease was lost; worktree kept for inspection";
     try {
       await git(repoCwd, ["worktree", "remove", "--force", worktreePath], 10000);
     } catch (error) {
@@ -754,6 +755,9 @@ async function removeWorktree(repoCwd: string, worktreePath: string): Promise<st
       await pruneWorktrees(repoCwd);
     }
     if (!existsSync(worktreePath)) {
+      if (lease && !ownsRemovalLease(lease)) {
+        return "worktree removal lease was lost during Git cleanup; inspect the preserved branch and worktree state";
+      }
       if (recorded || existing) clearRemovalMarkers(worktreePath);
       return undefined;
     }
@@ -826,7 +830,7 @@ export async function sweepOrphanedWorktrees(rootOrOptions?: string | WorktreeRo
   // A repository whose every worktree directory is gone cannot be found from disk, and its
   // administrative entries then live forever. Each repository this extension has used leaves one
   // marker, one file per repository so concurrent processes never overwrite each other.
-  const repos = new Set(orphaned.filter(item => linkedWorktreeAdminDir(item.path)).map(item => item.repo));
+  const repos = new Set(orphaned.filter(item => item.repo && linkedWorktreeAdminDir(item.path)).map(item => item.repo));
   let markers: string[] = [];
   try {
     const names = readdirSync(root);
