@@ -6,6 +6,7 @@ import { tmpdir } from "node:os";
 import { writeFakePiScript } from "./test-helpers/fake-pi.js";
 import { gitSync, makeRepo } from "./test-helpers/git-repo.js";
 import { removeIsolatedTmpdir } from "./test-helpers/isolated-tmpdir.js";
+import { defaultTaskCoordinator } from "./task-coordinator.js";
 
 vi.mock("node:os", async (importOriginal) => (await import("./test-helpers/isolated-tmpdir.js")).isolatedTmpdir(importOriginal));
 afterAll(removeIsolatedTmpdir);
@@ -437,6 +438,7 @@ describe("subagent isolation: continuation (ADR 0005)", () => {
     const repo = makeRepo();
     const first = join(tmpdir(), "pi-agent-sub_warn_a-11111111");
     const second = join(tmpdir(), "pi-agent-sub_warn_b-22222222");
+    const unjournaled = join(tmpdir(), "pi-agent-sub_warn_c-33333333");
     const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
     const { handlers } = registerTools();
     const statuses: Array<{ id: string; text: string | undefined }> = [];
@@ -447,6 +449,8 @@ describe("subagent isolation: continuation (ADR 0005)", () => {
       mkdirSync(second);
       writeFileSync(join(second, ".git"), `gitdir: ${join(repo, ".git", "worktrees", "missing-b")}\n`);
       writeFileSync(second + ".pi-reported", "");
+      mkdirSync(unjournaled);
+      writeFileSync(join(unjournaled, "unsaved.txt"), "keep me");
       await handlers.get("session_start")?.({}, {
         ...CTX,
         ui: { setStatus: (id: string, text?: string) => statuses.push({ id, text }) },
@@ -455,7 +459,7 @@ describe("subagent isolation: continuation (ADR 0005)", () => {
       expect(calls).toHaveLength(0);
       expect(statuses.at(-1)).toEqual({
         id: "subagent",
-        text: "sub: 2 leftover worktrees need review",
+        text: "sub: 3 leftover worktrees need review",
       });
       expect(existsSync(first + ".pi-reported")).toBe(false);
 
@@ -467,15 +471,45 @@ describe("subagent isolation: continuation (ADR 0005)", () => {
       });
       expect(restartedStatuses.at(-1)).toEqual({
         id: "subagent",
-        text: "sub: 2 leftover worktrees need review",
+        text: "sub: 3 leftover worktrees need review",
       });
     } finally {
       warn.mockRestore();
       removeDir(first + ".pi-reported");
       removeDir(second + ".pi-reported");
+      removeDir(unjournaled);
       removeDir(first);
       removeDir(second);
       removeDir(repo);
+    }
+  });
+
+  it("does not deliver a delayed startup status to the session switched in during recovery", async () => {
+    let finishRecovery!: () => void;
+    const recovery = new Promise<void>((resolveRecovery) => { finishRecovery = resolveRecovery; });
+    const recover = vi.spyOn(defaultTaskCoordinator, "recoverOrphans").mockReturnValue(recovery);
+    const sweep = vi.spyOn(defaultTaskCoordinator, "sweepWorktrees").mockResolvedValue([
+      { path: "C:/temp/retained", repo: "C:/repo" },
+    ]);
+    const { handlers } = registerTools();
+    const startupStatuses: Array<{ id: string; text: string | undefined }> = [];
+    const switchedStatuses: Array<{ id: string; text: string | undefined }> = [];
+    const ctxFor = (id: string, file: string, statuses: Array<{ id: string; text: string | undefined }>) => ({
+      sessionManager: { getSessionId: () => id, getSessionFile: () => file },
+      ui: { setStatus: (statusId: string, text?: string) => statuses.push({ id: statusId, text }) },
+    });
+    try {
+      const starting = handlers.get("session_start")?.({}, ctxFor("session-a", "a.jsonl", startupStatuses));
+      await handlers.get("session_switch")?.({}, ctxFor("session-b", "b.jsonl", switchedStatuses));
+      finishRecovery();
+      await starting;
+
+      expect(startupStatuses.some(({ text }) => text?.includes("leftover"))).toBe(false);
+      expect(switchedStatuses.some(({ text }) => text?.includes("leftover"))).toBe(false);
+      expect(sweep).toHaveBeenCalledOnce();
+    } finally {
+      recover.mockRestore();
+      sweep.mockRestore();
     }
   });
 });

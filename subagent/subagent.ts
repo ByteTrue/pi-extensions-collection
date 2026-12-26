@@ -416,6 +416,13 @@ export default function subagentExtension(pi: {
           );
         },
         onSessionStart: async (_event, ctx) => {
+          const startupUi = ctx?.ui ?? activeUi;
+          const startupSessionId = ctx?.sessionManager?.getSessionId?.() ?? completions.sessionId();
+          const startupSessionFile = ctx?.sessionManager?.getSessionFile?.();
+          const stillOwnsSession = () =>
+            activeUi === startupUi &&
+            completions.sessionId() === startupSessionId &&
+            activeParentSessionFile === startupSessionFile;
           trackSessionModel(ctx?.model);
           syncContext(ctx);
           updateStatus();
@@ -423,9 +430,10 @@ export default function subagentExtension(pi: {
           if (!recoveredOrphans) {
             recoveredOrphans = true;
             const leftovers = await coordinator.sweepWorktrees();
-            if (leftovers.length) {
+            if (leftovers.length && stillOwnsSession()) {
               const noun = leftovers.length === 1 ? "worktree" : "worktrees";
-              activeUi?.setStatus?.("subagent", `sub: ${leftovers.length} leftover ${noun} need review`);
+              const verb = leftovers.length === 1 ? "needs" : "need";
+              startupUi?.setStatus?.("subagent", `sub: ${leftovers.length} leftover ${noun} ${verb} review`);
             }
           }
         },

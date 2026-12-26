@@ -9,7 +9,7 @@ On Windows, Git can remove a worktree's administrative entry while leaving part 
 
 ## Decision
 
-- Before requesting Git removal, record a stable content fingerprint with the removal journal; the worktree's root `.git` pointer is excluded because Git may remove it during partial cleanup. Recovery may recursively remove residue only after Git's administrative entry is gone, the directory identity still matches, and the content fingerprint is unchanged. A per-directory process lease prevents concurrent recovery; recovery atomically renames the directory to a temporary quarantine name and checks identity and content again before deletion.
+- Before requesting Git removal, record a stable content fingerprint with the removal journal and separately fingerprint the root `.git` pointer. Recovery accepts that pointer only unchanged or absent (Git may remove it during partial cleanup); a new or changed `.git` entry is retained. Recovery may recursively remove residue only after Git's administrative entry is gone, the directory identity still matches, and the content fingerprint is unchanged. A per-directory process lease with a heartbeat serializes cleanup; recovery atomically renames the directory to a temporary quarantine name and checks identity and content again before deletion.
 - Empty directories continue to use the existing identity and registration checks. Changed directories, unreadable directories, and non-empty legacy journals without a content fingerprint remain on disk for inspection.
 - Every startup scan summarizes retained directories in the Pi `subagent` status slot. Later subagent task status may replace the startup summary.
 
