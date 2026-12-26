@@ -9,7 +9,7 @@ On Windows, Git can remove a worktree's administrative entry while leaving part 
 
 ## Decision
 
-- After a requested Git removal leaves a directory behind, record a content fingerprint of the remaining directory. Recovery may recursively remove that residue only after Git's administrative entry is gone, the directory identity still matches, and the content fingerprint is unchanged. Recovery atomically renames the directory to a temporary quarantine name and checks identity and content again before deletion.
+- Before requesting Git removal, record a stable content fingerprint with the removal journal; the worktree's root `.git` pointer is excluded because Git may remove it during partial cleanup. Recovery may recursively remove residue only after Git's administrative entry is gone, the directory identity still matches, and the content fingerprint is unchanged. A per-directory process lease prevents concurrent recovery; recovery atomically renames the directory to a temporary quarantine name and checks identity and content again before deletion.
 - Empty directories continue to use the existing identity and registration checks. Changed directories, unreadable directories, and non-empty legacy journals without a content fingerprint remain on disk for inspection.
 - Every startup scan summarizes retained directories in the Pi `subagent` status slot. Later subagent task status may replace the startup summary.
 
@@ -20,4 +20,4 @@ On Windows, Git can remove a worktree's administrative entry while leaving part 
 
 ## Consequences
 
-Legacy removal records without a content fingerprint cannot authorize removal of non-empty directories. New content fingerprints require a directory read when a Git removal leaves residue. A retained-directory status contains a count and no paths; the directory remains available for manual inspection.
+Legacy removal records without a content fingerprint cannot authorize removal of non-empty directories. New content fingerprints require a directory read before each requested Git removal. A retained-directory status contains a count and no paths; the directory remains available for manual inspection.

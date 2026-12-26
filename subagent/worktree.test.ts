@@ -1,6 +1,6 @@
 import { afterEach, describe, it, expect, vi } from "vitest";
 import { spawn, spawnSync } from "node:child_process";
-import { chmodSync, createReadStream, existsSync, mkdirSync, mkdtempSync, readdirSync, renameSync, unlinkSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import { chmodSync, createReadStream, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, renameSync, unlinkSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { rmdir } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
 import { tmpdir } from "node:os";
@@ -12,7 +12,9 @@ vi.mock("node:fs", async (original) => {
   return {
     ...fs,
     createReadStream: vi.fn(fs.createReadStream),
+    lstatSync: vi.fn(fs.lstatSync),
     readdirSync: vi.fn(fs.readdirSync),
+    renameSync: vi.fn(fs.renameSync),
     utimesSync: vi.fn(fs.utimesSync),
     unlinkSync: vi.fn(fs.unlinkSync),
     writeFileSync: vi.fn(fs.writeFileSync),
@@ -487,6 +489,7 @@ describe("worktrees a crash left behind", () => {
       expect(existsSync(info.path)).toBe(true);
 
       removeDir(admin);
+      rmSync(join(info.path, ".git"));
 
       expect(await sweepOrphanedWorktrees(root)).not.toContainEqual({ path: info.path, repo });
       expect(existsSync(info.path)).toBe(false);
@@ -515,6 +518,135 @@ describe("worktrees a crash left behind", () => {
     }
   });
 
+  it("keeps the journal while another process owns the removal lease", async () => {
+    const { repo, root, info, admin } = await makeLockedWorktree("sub_recover_leased");
+    const lease = info.path + ".pi-removal.lock";
+    const quarantine = `${info.path}.pi-removing-1234abcd`;
+    try {
+      await expectKeptCleanup(repo, info);
+      removeDir(admin);
+      writeFileSync(lease, JSON.stringify({ pid: process.pid }));
+      renameSync(info.path, quarantine);
+
+      expect(await sweepOrphanedWorktrees(root)).toContainEqual({ path: quarantine, repo });
+      expect(existsSync(info.path + ".pi-removal.json")).toBe(true);
+      expect(existsSync(quarantine)).toBe(true);
+
+      rmSync(lease);
+      expect(await sweepOrphanedWorktrees(root)).not.toContainEqual({ path: quarantine, repo });
+      expect(existsSync(quarantine)).toBe(false);
+    } finally {
+      removeDir(info.path);
+      removeDir(quarantine);
+      removeDir(repo);
+    }
+  });
+
+  it("reports retained residue when a removal lease cannot be acquired", async () => {
+    const { repo, root, info, admin } = await makeLockedWorktree("sub_recover_lease_denied");
+    const lease = info.path + ".pi-removal.lock";
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const realWrite = vi.mocked(writeFileSync).getMockImplementation()!;
+    try {
+      await expectKeptCleanup(repo, info);
+      removeDir(admin);
+      vi.mocked(writeFileSync).mockImplementation((path, data, options) => {
+        if (String(path) === lease) throw Object.assign(new Error("denied"), { code: "EACCES" });
+        return realWrite(path, data, options);
+      });
+
+      expect(await sweepOrphanedWorktrees(root)).toContainEqual({ path: info.path, repo });
+      expect(warn).toHaveBeenCalledWith(expect.stringContaining("Cannot lock worktree removal"));
+      expect(existsSync(info.path)).toBe(true);
+    } finally {
+      vi.mocked(writeFileSync).mockImplementation(realWrite);
+      warn.mockRestore();
+      removeDir(info.path);
+      removeDir(repo);
+    }
+  });
+
+  it("reclaims a malformed removal lease and resumes safe cleanup", async () => {
+    const { repo, root, info, admin } = await makeLockedWorktree("sub_recover_malformed_lease");
+    const lease = info.path + ".pi-removal.lock";
+    try {
+      await expectKeptCleanup(repo, info);
+      removeDir(admin);
+      writeFileSync(lease, "not-json");
+
+      expect(await sweepOrphanedWorktrees(root)).not.toContainEqual({ path: info.path, repo });
+      expect(existsSync(info.path)).toBe(false);
+      expect(existsSync(lease)).toBe(false);
+    } finally {
+      removeDir(info.path);
+      removeDir(repo);
+    }
+  });
+
+  it("reports a quarantine directory when restoring its name fails", async () => {
+    const { repo, root, info, admin } = await makeLockedWorktree("sub_recover_restore_failed");
+    const quarantine = `${info.path}.pi-removing-1234abcd`;
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const realRename = vi.mocked(renameSync).getMockImplementation()!;
+    try {
+      await expectKeptCleanup(repo, info);
+      removeDir(admin);
+      renameSync(info.path, quarantine);
+      writeFileSync(join(quarantine, "README.md"), "changed while quarantined\n");
+      vi.mocked(renameSync).mockImplementation((oldPath, newPath) => {
+        if (String(newPath) === info.path) throw Object.assign(new Error("denied"), { code: "EACCES" });
+        return realRename(oldPath, newPath);
+      });
+
+      expect(await sweepOrphanedWorktrees(root)).toContainEqual({ path: quarantine, repo });
+      expect(warn).toHaveBeenCalledWith(expect.stringContaining("Cannot restore quarantined worktree"));
+      expect(existsSync(quarantine)).toBe(true);
+      expect(existsSync(info.path)).toBe(false);
+    } finally {
+      vi.mocked(renameSync).mockImplementation(realRename);
+      warn.mockRestore();
+      removeDir(info.path);
+      removeDir(quarantine);
+      removeDir(repo);
+    }
+  });
+
+  it("reports an un-restored quarantine when rollback fails after content changes", async () => {
+    const { repo, root, info, admin } = await makeLockedWorktree("sub_recover_rollback_failed");
+    const realRename = vi.mocked(renameSync).getMockImplementation()!;
+    const realStream = vi.mocked(createReadStream).getMockImplementation()!;
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    let changed = false;
+    try {
+      await expectKeptCleanup(repo, info);
+      removeDir(admin);
+      vi.mocked(createReadStream).mockImplementation((path, ...args) => {
+        if (!changed && String(path).includes(".pi-removing-") && String(path).endsWith("README.md")) {
+          changed = true;
+          writeFileSync(String(path), "changed during recovery\n");
+        }
+        return realStream(path, ...args);
+      });
+      vi.mocked(renameSync).mockImplementation((oldPath, newPath) => {
+        if (String(newPath) === info.path) throw Object.assign(new Error("denied"), { code: "EACCES" });
+        return realRename(oldPath, newPath);
+      });
+
+      const reports = await sweepOrphanedWorktrees(root);
+      expect(reports).toHaveLength(1);
+      expect(reports[0]?.path).toContain(".pi-removing-");
+      expect(changed).toBe(true);
+      expect(warn.mock.calls.filter(([message]) => String(message).includes("Cannot restore quarantined worktree"))).toHaveLength(2);
+    } finally {
+      vi.mocked(renameSync).mockImplementation(realRename);
+      vi.mocked(createReadStream).mockImplementation(realStream);
+      warn.mockRestore();
+      removeDir(info.path);
+      removeDir(root);
+      removeDir(repo);
+    }
+  });
+
   it("keeps non-empty legacy removal journals without a content fingerprint", async () => {
     const { repo, root, info, admin } = await makeLockedWorktree("sub_recover_legacy");
     try {
@@ -527,6 +659,9 @@ describe("worktrees a crash left behind", () => {
 
       expect(await sweepOrphanedWorktrees(root)).toContainEqual({ path: info.path, repo });
       expect(existsSync(info.path)).toBe(true);
+      record.contentFingerprint = "not-a-sha256-fingerprint";
+      writeFileSync(journal, JSON.stringify(record));
+      expect(await sweepOrphanedWorktrees(root)).toContainEqual({ path: info.path, repo });
     } finally {
       removeDir(info.path);
       removeDir(repo);
@@ -550,20 +685,41 @@ describe("worktrees a crash left behind", () => {
     }
   });
 
-  it("keeps non-empty residue when the content fingerprint cannot be journaled", async () => {
+  it("still reports a retained directory whose identity cannot be read", async () => {
+    const { repo, root, info, admin } = await makeLockedWorktree("sub_recover_metadata_denied");
+    const realLstat = vi.mocked(lstatSync).getMockImplementation()!;
+    try {
+      await expectKeptCleanup(repo, info);
+      removeDir(admin);
+      vi.mocked(lstatSync).mockImplementation((path, options) => {
+        if (String(path) === info.path) throw Object.assign(new Error("denied"), { code: "EACCES" });
+        return realLstat(path, options);
+      });
+
+      expect(await sweepOrphanedWorktrees(root)).toContainEqual({ path: info.path, repo });
+      expect(existsSync(info.path + ".pi-removal.json")).toBe(true);
+      expect(existsSync(info.path)).toBe(true);
+    } finally {
+      vi.mocked(lstatSync).mockImplementation(realLstat);
+      removeDir(info.path);
+      removeDir(repo);
+    }
+  });
+
+  it("keeps non-empty residue when the fingerprint journal cannot be written", async () => {
     const { repo, root, info, admin } = await makeLockedWorktree("sub_recover_unjournaled");
     const journal = info.path + ".pi-removal.json";
     const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
     const realWrite = vi.mocked(writeFileSync).getMockImplementation()!;
     try {
       vi.mocked(writeFileSync).mockImplementation((path, data, options) => {
-        if (String(path) === journal && (options as { flag?: string } | undefined)?.flag !== "wx") {
+        if (String(path) === journal && (options as { flag?: string } | undefined)?.flag === "wx") {
           throw Object.assign(new Error("denied"), { code: "EACCES" });
         }
         return realWrite(path, data, options);
       });
       await expectKeptCleanup(repo, info);
-      expect(warn).toHaveBeenCalledWith(expect.stringContaining("Cannot fingerprint removal residue"));
+      expect(warn).toHaveBeenCalledWith(expect.stringContaining("Cannot journal removal"));
       vi.mocked(writeFileSync).mockImplementation(realWrite);
       removeDir(admin);
 
@@ -572,6 +728,35 @@ describe("worktrees a crash left behind", () => {
     } finally {
       vi.mocked(writeFileSync).mockImplementation(realWrite);
       warn.mockRestore();
+      removeDir(info.path);
+      removeDir(repo);
+    }
+  });
+
+  it("preserves files added after journaling and before Git removal", async () => {
+    const { repo, root, info, admin } = await makeLockedWorktree("sub_recover_during_removal");
+    const journal = info.path + ".pi-removal.json";
+    const added = join(info.path, "added-after-removal-request.txt");
+    const realWrite = vi.mocked(writeFileSync).getMockImplementation()!;
+    let journalWritten = false;
+    try {
+      vi.mocked(writeFileSync).mockImplementation((path, data, options) => {
+        realWrite(path, data, options);
+        if (!journalWritten && String(path) === journal && (options as { flag?: string } | undefined)?.flag === "wx") {
+          journalWritten = true;
+          realWrite(added, "preserve me\n");
+        }
+      });
+
+      await expectKeptCleanup(repo, info);
+      vi.mocked(writeFileSync).mockImplementation(realWrite);
+      expect(journalWritten).toBe(true);
+      expect(readFileSync(added, "utf8")).toBe("preserve me\n");
+      removeDir(admin);
+      expect(await sweepOrphanedWorktrees(root)).toContainEqual({ path: info.path, repo });
+      expect(readFileSync(added, "utf8")).toBe("preserve me\n");
+    } finally {
+      vi.mocked(writeFileSync).mockImplementation(realWrite);
       removeDir(info.path);
       removeDir(repo);
     }
@@ -633,16 +818,12 @@ describe("worktrees a crash left behind", () => {
   });
 
   it("detects a file changed after its stream was read during quarantine validation", async () => {
-    const repo = makeRepo();
-    const root = makeWorktreeRoot();
-    const info = await createWorktree(repo, "sub_recover_late_change", { worktreeRoot: root });
-    const admin = gitSync(info.path, "rev-parse", "--absolute-git-dir");
+    const { repo, root, info, admin } = await makeLockedWorktree("sub_recover_late_change");
     const lateFile = join(info.path, "zz-after-read.txt");
     const readme = join(info.path, "README.md");
     const realStream = vi.mocked(createReadStream).getMockImplementation()!;
     let changed = false;
     try {
-      gitSync(repo, "worktree", "lock", info.path);
       writeFileSync(lateFile, "tail\n");
       await expectKeptCleanup(repo, info);
       removeDir(admin);

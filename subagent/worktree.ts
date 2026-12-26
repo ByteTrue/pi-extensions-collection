@@ -11,6 +11,7 @@ import {
   unlinkSync,
   utimesSync,
   writeFileSync,
+  type BigIntStats,
 } from "node:fs";
 import { rm, rmdir } from "node:fs/promises";
 import { setTimeout as delay } from "node:timers/promises";
@@ -307,9 +308,12 @@ function removeMarker(path: string): void {
 const PENDING_SUFFIX = ".pi-removal.json";
 const REPORTED_SUFFIX = ".pi-reported";
 const REMINDER_LOCK_SUFFIX = ".pi-reported.lock";
+const REMOVAL_LOCK_SUFFIX = ".pi-removal.lock";
 declare const contentFingerprintBrand: unique symbol;
 type ContentFingerprint = string & { readonly [contentFingerprintBrand]: true };
 interface RemovalRecord { repo: string; admin: string; identity: string; contentFingerprint?: ContentFingerprint }
+type ContentEntryKind = "directory" | "file" | "link";
+interface ContentEntryObservation { path: string; metadata: string; kind: ContentEntryKind }
 
 function repositoryForAdmin(admin: string, path?: string): string | undefined {
   const worktrees = dirname(admin);
@@ -320,65 +324,128 @@ function repositoryForAdmin(admin: string, path?: string): string | undefined {
 }
 
 function directoryIdentity(path: string): string | undefined {
-  const stat = lstatSync(path, { bigint: true, throwIfNoEntry: false });
-  if (stat?.isDirectory() && stat.ino !== 0n) return [stat.dev, stat.ino, stat.birthtimeNs].join(":");
+  try {
+    const stat = lstatSync(path, { bigint: true, throwIfNoEntry: false });
+    if (stat?.isDirectory() && stat.ino !== 0n) return [stat.dev, stat.ino, stat.birthtimeNs].join(":");
+    return undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function directoryPresence(path: string): "present" | "missing" | "unknown" {
+  try {
+    return lstatSync(path, { throwIfNoEntry: false }) ? "present" : "missing";
+  } catch {
+    return "unknown";
+  }
+}
+
+function contentEntryKind(stat: BigIntStats): ContentEntryKind | undefined {
+  if (stat.isDirectory()) return "directory";
+  if (stat.isSymbolicLink()) return "link";
+  if (stat.isFile()) return "file";
   return undefined;
+}
+
+function contentEntryMetadata(stat: BigIntStats): string {
+  return [stat.dev, stat.ino, stat.mode, stat.size, stat.birthtimeNs, stat.mtimeNs, stat.ctimeNs].join(":");
 }
 
 function matchesRemovalDirectory(path: string, record: RemovalRecord): boolean {
   return directoryIdentity(path) === record.identity;
 }
 
-function removalMarkerPath(path: string): string {
+function journalOwnerPath(path: string): string {
   const name = basename(path);
   const base = name.replace(/(?:\.pi-removing-[0-9a-f]{8})+$/i, "");
   return base === name ? path : join(dirname(path), base);
 }
 
-function restoreQuarantinedWorktree(path: string, markerPath: string): string {
-  if (path === markerPath || !existsSync(path) || existsSync(markerPath)) return path;
+function restoreQuarantinedWorktree(path: string, journalOwner: string): string {
+  if (path === journalOwner || !existsSync(path) || existsSync(journalOwner)) return path;
   try {
-    renameSync(path, markerPath);
-    return markerPath;
-  } catch {
+    renameSync(path, journalOwner);
+    return journalOwner;
+  } catch (error) {
+    console.warn(`Cannot restore quarantined worktree ${path}: ${(error as Error).message}`);
     return path;
+  }
+}
+
+function findQuarantinedWorktree(root: string, journalOwner: string, record: RemovalRecord): string | undefined {
+  for (const name of readdirSync(root)) {
+    const candidate = join(root, name);
+    if (candidate !== journalOwner && journalOwnerPath(candidate) === journalOwner &&
+        matchesRemovalDirectory(candidate, record)) return candidate;
+  }
+  return undefined;
+}
+
+function acquireRemovalLease(journalOwner: string): boolean {
+  const lock = journalOwner + REMOVAL_LOCK_SUFFIX;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      writeFileSync(lock, JSON.stringify({ pid: process.pid }), { flag: "wx", mode: 0o600 });
+      return true;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "EEXIST") {
+        console.warn(`Cannot lock worktree removal ${journalOwner}: ${(error as Error).message}`);
+        return false;
+      }
+      try {
+        const owner = JSON.parse(readFileSync(lock, "utf8")) as { pid?: unknown };
+        if (typeof owner.pid === "number" && Number.isSafeInteger(owner.pid) && owner.pid > 0) {
+          try {
+            process.kill(owner.pid, 0);
+            return false;
+          } catch (probeError) {
+            if ((probeError as NodeJS.ErrnoException).code === "EPERM") return false;
+          }
+        }
+      } catch {
+        // A malformed or unreadable lock cannot establish a live owner.
+      }
+      removeMarker(lock);
+      if (existsSync(lock)) return false;
+    }
+  }
+  return false;
+}
+
+function removalLeaseActive(journalOwner: string): boolean {
+  const lock = journalOwner + REMOVAL_LOCK_SUFFIX;
+  if (!existsSync(lock)) return false;
+  try {
+    const owner = JSON.parse(readFileSync(lock, "utf8")) as { pid?: unknown };
+    if (typeof owner.pid !== "number" || !Number.isSafeInteger(owner.pid) || owner.pid <= 0) return false;
+    try {
+      process.kill(owner.pid, 0);
+      return true;
+    } catch (error) {
+      return (error as NodeJS.ErrnoException).code === "EPERM";
+    }
+  } catch {
+    return false;
   }
 }
 
 /** Fingerprints a stable directory snapshot without following links. */
 async function worktreeContentFingerprint(root: string): Promise<ContentFingerprint | undefined> {
   const hash = createHash("sha256");
-  const observed: Array<{
-    path: string;
-    dev: bigint;
-    ino: bigint;
-    mode: bigint;
-    size: bigint;
-    birthtimeNs: bigint;
-    mtimeNs: bigint;
-    ctimeNs: bigint;
-    kind: "directory" | "file" | "link";
-  }> = [];
+  const observed: ContentEntryObservation[] = [];
   const visit = async (directory: string, relative: string): Promise<boolean> => {
     const entries = readdirSync(directory).sort();
     for (const name of entries) {
+      // Git removes the linked-worktree pointer as part of a partial removal; it is not user content.
+      if (!relative && name === ".git") continue;
       const path = join(directory, name);
       const childRelative = relative ? `${relative}/${name}` : name;
       const stat = lstatSync(path, { bigint: true, throwIfNoEntry: false });
       if (!stat) return false;
-      const kind = stat.isDirectory() ? "directory" : stat.isSymbolicLink() ? "link" : stat.isFile() ? "file" : undefined;
+      const kind = contentEntryKind(stat);
       if (!kind) return false;
-      observed.push({
-        path,
-        dev: stat.dev,
-        ino: stat.ino,
-        mode: stat.mode,
-        size: stat.size,
-        birthtimeNs: stat.birthtimeNs,
-        mtimeNs: stat.mtimeNs,
-        ctimeNs: stat.ctimeNs,
-        kind,
-      });
+      observed.push({ path, metadata: contentEntryMetadata(stat), kind });
       if (stat.isDirectory()) {
         hash.update(`d\0${childRelative}\0`);
         if (!(await visit(path, childRelative))) return false;
@@ -399,24 +466,11 @@ async function worktreeContentFingerprint(root: string): Promise<ContentFingerpr
   try {
     const rootStat = lstatSync(root, { bigint: true, throwIfNoEntry: false });
     if (!rootStat?.isDirectory()) return undefined;
-    observed.push({
-      path: root,
-      dev: rootStat.dev,
-      ino: rootStat.ino,
-      mode: rootStat.mode,
-      size: rootStat.size,
-      birthtimeNs: rootStat.birthtimeNs,
-      mtimeNs: rootStat.mtimeNs,
-      ctimeNs: rootStat.ctimeNs,
-      kind: "directory",
-    });
+    observed.push({ path: root, metadata: contentEntryMetadata(rootStat), kind: "directory" });
     if (!(await visit(root, ""))) return undefined;
     for (const before of observed) {
       const after = lstatSync(before.path, { bigint: true, throwIfNoEntry: false });
-      if (!after || after.dev !== before.dev || after.ino !== before.ino || after.mode !== before.mode ||
-          after.size !== before.size || after.birthtimeNs !== before.birthtimeNs || after.mtimeNs !== before.mtimeNs ||
-          after.ctimeNs !== before.ctimeNs ||
-          (after.isDirectory() ? "directory" : after.isSymbolicLink() ? "link" : after.isFile() ? "file" : undefined) !== before.kind) {
+      if (!after || contentEntryMetadata(after) !== before.metadata || contentEntryKind(after) !== before.kind) {
         return undefined;
       }
     }
@@ -466,50 +520,55 @@ async function finishRemoval(
   path: string,
   record: RemovalRecord,
   retries: number,
-  markerPath = removalMarkerPath(path),
+  journalOwner = journalOwnerPath(path),
 ): Promise<boolean> {
-  for (let attempt = 0; ; attempt++) {
-    try {
-      if (lstatSync(record.admin, { throwIfNoEntry: false }) || !matchesRemovalDirectory(path, record)) return false;
-      const empty = readdirSync(path).length === 0;
-      if (!empty && (!record.contentFingerprint || (await worktreeContentFingerprint(path)) !== record.contentFingerprint)) {
-        return false;
-      }
-      let quarantinePath: string;
-      do {
-        quarantinePath = `${path}.pi-removing-${randomUUID().slice(0, 8)}`;
-      } while (existsSync(quarantinePath));
-      renameSync(path, quarantinePath);
-      let removed = false;
+  if (!acquireRemovalLease(journalOwner)) return false;
+  try {
+    for (let attempt = 0; ; attempt++) {
       try {
-        const quarantineEmpty = readdirSync(quarantinePath).length === 0;
-        if (quarantineEmpty) {
-          if (!matchesRemovalDirectory(quarantinePath, record)) return false;
-          await rmdir(quarantinePath);
-        } else {
-          const fingerprint = record.contentFingerprint && await worktreeContentFingerprint(quarantinePath);
-          if (!fingerprint || fingerprint !== record.contentFingerprint ||
-              !matchesRemovalDirectory(quarantinePath, record)) return false;
-          await rm(quarantinePath, { recursive: true, maxRetries: retries, retryDelay: 100 });
-        }
-        removed = !existsSync(quarantinePath);
-        if (!removed) return false;
-      } finally {
-        if (!removed && existsSync(quarantinePath) && !existsSync(path)) {
-          try {
-            renameSync(quarantinePath, path);
-          } catch {
-            // A failed restore leaves the journal beside a discoverable quarantine directory.
+        if (lstatSync(record.admin, { throwIfNoEntry: false }) || !(await isSafeRemovalCandidate(path, record))) return false;
+        let quarantinePath: string;
+        do {
+          quarantinePath = `${path}.pi-removing-${randomUUID().slice(0, 8)}`;
+        } while (existsSync(quarantinePath));
+        renameSync(path, quarantinePath);
+        let removed = false;
+        try {
+          if (!(await isSafeRemovalCandidate(quarantinePath, record))) return false;
+          if (readdirSync(quarantinePath).length === 0) {
+            await rmdir(quarantinePath);
+          } else {
+            await rm(quarantinePath, { recursive: true, maxRetries: retries, retryDelay: 100 });
+          }
+          removed = !existsSync(quarantinePath);
+          if (!removed) return false;
+        } finally {
+          if (!removed && existsSync(quarantinePath) && !existsSync(path)) {
+            try {
+              renameSync(quarantinePath, path);
+            } catch (error) {
+              // A failed restore leaves the journal beside a discoverable quarantine directory.
+              console.warn(`Cannot restore quarantined worktree ${quarantinePath}: ${(error as Error).message}`);
+            }
           }
         }
+        clearRemovalMarkers(journalOwner);
+        return true;
+      } catch (error) {
+        if (attempt >= retries || !["EBUSY", "EPERM", "EACCES"].includes((error as NodeJS.ErrnoException).code ?? "")) return false;
+        await delay(100 * (attempt + 1));
       }
-      clearRemovalMarkers(markerPath);
-      return true;
-    } catch (error) {
-      if (attempt >= retries || !["EBUSY", "EPERM", "EACCES"].includes((error as NodeJS.ErrnoException).code ?? "")) return false;
-      await delay(100 * (attempt + 1));
     }
+  } finally {
+    removeMarker(journalOwner + REMOVAL_LOCK_SUFFIX);
   }
+}
+
+async function isSafeRemovalCandidate(path: string, record: RemovalRecord): Promise<boolean> {
+  if (!matchesRemovalDirectory(path, record)) return false;
+  if (readdirSync(path).length === 0) return true;
+  if (!record.contentFingerprint) return false;
+  return (await worktreeContentFingerprint(path)) === record.contentFingerprint && matchesRemovalDirectory(path, record);
 }
 
 async function removeWorktree(repoCwd: string, worktreePath: string): Promise<string | undefined> {
@@ -522,13 +581,17 @@ async function removeWorktree(repoCwd: string, worktreePath: string): Promise<st
       (!admin || !repo || (existing.repo === repo && existing.admin === admin))
       ? existing
       : undefined;
-  let createdRecord = false;
   if (!recorded && admin && repo && identity && !existing) {
     try {
-      const record = { repo, admin, identity };
+      const contentFingerprint = await worktreeContentFingerprint(worktreePath);
+      const record = {
+        repo,
+        admin,
+        identity,
+        ...(contentFingerprint ? { contentFingerprint } : {}),
+      };
       writeFileSync(worktreePath + PENDING_SUFFIX, JSON.stringify(record), { flag: "wx", mode: 0o600 });
       recorded = record;
-      createdRecord = true;
     } catch (error) {
       console.warn(`Cannot journal removal of ${worktreePath}: ${(error as Error).message}`);
     }
@@ -543,18 +606,6 @@ async function removeWorktree(repoCwd: string, worktreePath: string): Promise<st
   if (!existsSync(worktreePath)) {
     if (recorded || existing) clearRemovalMarkers(worktreePath);
     return undefined;
-  }
-  if (recorded && createdRecord && matchesRemovalDirectory(worktreePath, recorded)) {
-    const contentFingerprint = await worktreeContentFingerprint(worktreePath);
-    if (contentFingerprint) {
-      const updated = { ...recorded, contentFingerprint };
-      try {
-        writeFileSync(worktreePath + PENDING_SUFFIX, JSON.stringify(updated), { mode: 0o600 });
-        recorded = updated;
-      } catch (error) {
-        console.warn(`Cannot fingerprint removal residue ${worktreePath}: ${(error as Error).message}`);
-      }
-    }
   }
   if (recorded && await finishRemoval(worktreePath, recorded, 5)) return undefined;
   return failure;
@@ -583,9 +634,9 @@ export function findOrphanedWorktrees(rootOrOptions?: string | WorktreeRootOptio
   for (const name of names) {
     if (!name.startsWith("pi-agent-")) continue;
     const path = join(root, name);
-    const markerPath = removalMarkerPath(path);
-    if (markerPath !== path) {
-      const record = pendingRemoval(markerPath);
+    const journalOwner = journalOwnerPath(path);
+    if (journalOwner !== path) {
+      const record = pendingRemoval(journalOwner);
       if (record) {
         found.push({ path, repo: record.repo });
         continue;
@@ -619,13 +670,13 @@ export async function sweepOrphanedWorktrees(rootOrOptions?: string | WorktreeRo
   try {
     names = readdirSync(root);
     for (const name of names) {
-      const suffix = [PENDING_SUFFIX, REPORTED_SUFFIX, REMINDER_LOCK_SUFFIX].find(ext => name.endsWith(ext));
+      const suffix = [PENDING_SUFFIX, REPORTED_SUFFIX, REMINDER_LOCK_SUFFIX, REMOVAL_LOCK_SUFFIX].find(ext => name.endsWith(ext));
       if (suffix) {
         const stem = name.slice(0, -suffix.length);
         const path = join(root, stem);
         const hasQuarantine = names.some((candidate) => {
           const candidatePath = join(root, candidate);
-          return candidate !== stem && removalMarkerPath(candidatePath) === path && existsSync(candidatePath);
+          return candidate !== stem && journalOwnerPath(candidatePath) === path && existsSync(candidatePath);
         });
         if (stem.startsWith("pi-agent-") && !existsSync(path) && !hasQuarantine) removeMarker(join(root, name));
       } else if (name.startsWith(REPO_MARKER_PREFIX) && name.endsWith(".json")) {
@@ -658,29 +709,58 @@ export async function sweepOrphanedWorktrees(rootOrOptions?: string | WorktreeRo
   for (const repo of repos) await pruneWorktrees(repo);
   const reports: OrphanedWorktree[] = [];
   for (const item of orphaned) {
-    const markerPath = removalMarkerPath(item.path);
-    const pending = pendingRemoval(markerPath);
+    const journalOwner = journalOwnerPath(item.path);
+    const pending = pendingRemoval(journalOwner);
+    let candidatePath = item.path;
+    if (pending && removalLeaseActive(journalOwner)) {
+      candidatePath = findQuarantinedWorktree(root, journalOwner, pending) ?? candidatePath;
+      reports.push({ path: candidatePath, repo: item.repo });
+      continue;
+    }
     if (pending) {
-      if (!matchesRemovalDirectory(item.path, pending)) {
-        if (markerPath === item.path) {
-          clearRemovalMarkers(markerPath);
-          if (!linkedWorktreeAdminDir(item.path)) continue;
+      if (!matchesRemovalDirectory(candidatePath, pending)) {
+        if (journalOwner === item.path) {
+          const presence = directoryPresence(candidatePath);
+          if (presence === "present") {
+            clearRemovalMarkers(journalOwner);
+            if (!linkedWorktreeAdminDir(candidatePath)) continue;
+          } else if (presence === "missing") {
+            candidatePath = findQuarantinedWorktree(root, journalOwner, pending) ?? candidatePath;
+            if (candidatePath === item.path) {
+              clearRemovalMarkers(journalOwner);
+              continue;
+            }
+          }
         }
       } else {
-        if (await finishRemoval(item.path, pending, 1, markerPath)) continue;
-        if (!matchesRemovalDirectory(item.path, pending) && markerPath === item.path) {
-          clearRemovalMarkers(markerPath);
-          if (!linkedWorktreeAdminDir(item.path)) continue;
+        if (await finishRemoval(candidatePath, pending, 1, journalOwner)) continue;
+        if (!matchesRemovalDirectory(candidatePath, pending) && journalOwner === item.path) {
+          const presence = directoryPresence(candidatePath);
+          if (presence === "present") {
+            clearRemovalMarkers(journalOwner);
+            if (!linkedWorktreeAdminDir(candidatePath)) continue;
+          } else if (presence === "missing") {
+            candidatePath = findQuarantinedWorktree(root, journalOwner, pending) ?? candidatePath;
+            if (candidatePath === item.path) {
+              clearRemovalMarkers(journalOwner);
+              continue;
+            }
+          }
         }
       }
     }
-    const reportPath = restoreQuarantinedWorktree(item.path, markerPath);
-    if (!existsSync(reportPath) || hasLiveOwner(reportPath)) continue;
-    clearReminderMarkers(markerPath);
-    if (!existsSync(reportPath) || hasLiveOwner(reportPath)) continue;
+    const reportPath = restoreQuarantinedWorktree(candidatePath, journalOwner);
+    if (!isReportable(reportPath)) continue;
+    clearReminderMarkers(journalOwner);
+    // Marker cleanup can race with a concurrent task exit or another process removing the directory.
+    if (!isReportable(reportPath)) continue;
     reports.push({ path: reportPath, repo: item.repo });
   }
   return reports;
+}
+
+function isReportable(path: string): boolean {
+  return directoryPresence(path) !== "missing" && !hasLiveOwner(path);
 }
 
 function hasLiveOwner(path: string): boolean {
