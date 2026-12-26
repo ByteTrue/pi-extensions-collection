@@ -1,6 +1,6 @@
 # ADR 0005: Subagents write in an isolated worktree, following tintinweb/pi-subagents
 
-- Status: Accepted
+- Status: Accepted (startup recovery amended by ADR 0011)
 - Date: 2026-12-10
 
 ## Context
@@ -17,7 +17,7 @@ Reference implementation, read on 2026-12-10 from the default branch `master`: `
 2. **A detached worktree at the parent session's HEAD, in the OS temp directory** (`pi-agent-<task-id>-<uuid8>`). The child starts at the same relative path inside it, so a package-scoped `cwd` stays scoped. Git runs as an async child process, so parallel launches do not block on each other.
 3. **Isolation is a strict guarantee, not a hint.** Not a git repository, no commits, or a failed `git worktree add` fails the tool call. A child never runs unisolated.
 4. **The child's prompt names the worktree as an isolated copy** and says to work only there, even when other instructions name the main checkout.
-5. **The task's work is preserved on a branch, then the worktree is removed.** No changes leaves nothing behind. Uncommitted changes get a `--no-verify` preservation commit, a branch `pi-agent-<task-id>` is created at the worktree's HEAD, and the result names the branch with the `git merge` command. A branch name that is already taken gets a suffix; an existing branch is never moved. If the work cannot be preserved, or git refuses to remove the worktree, the worktree is kept and the result names its path and the reason. At session shutdown, worktree entries whose directory is gone are pruned; a worktree a killed process left behind stays on disk for inspection.
+5. **The task's work is preserved on a branch, then the worktree is removed.** No changes leaves nothing behind. Uncommitted changes get a `--no-verify` preservation commit, a branch `pi-agent-<task-id>` is created at the worktree's HEAD, and the result names the branch with the `git merge` command. A branch name that is already taken gets a suffix; an existing branch is never moved. If the work cannot be preserved, or git refuses to remove the worktree, the worktree is kept and the result names its path and the reason. Startup recovery may remove a leftover only after Git has unregistered it and its directory identity and recorded content fingerprint still match; changed contents and non-empty legacy records stay for inspection (ADR 0011). At session shutdown, worktree entries whose directory is gone are pruned.
 6. **A Continuation Message never gets a worktree.** A task whose worktree held changes is refused; its work is on its branch. A task whose worktree was clean continues in the parent checkout.
 7. **Out of scope:** enforcement (a child with shell access can leave its worktree), linking `node_modules`, requiring a clean source checkout, role frontmatter and project-level switches.
 
@@ -29,4 +29,4 @@ Reference implementation, read on 2026-12-10 from the default branch `master`: `
 
 ## Consequences
 
-A child cannot see uncommitted changes in the main checkout, so `isolation: "worktree"` must not be used to review a working-tree or staged diff. The preservation commit bypasses local pre-commit hooks; it is local-only and never pushed. Worktrees live in the OS temp directory and disappear on reboot; only the branch survives. A kept worktree stays in the temp directory until someone inspects and removes it. Unknown tool parameters are now rejected, so any caller passing a parameter this tool never had must drop it.
+A child cannot see uncommitted changes in the main checkout, so `isolation: "worktree"` must not be used to review a working-tree or staged diff. The preservation commit bypasses local pre-commit hooks; it is local-only and never pushed. Worktrees live in the OS temp directory and disappear on reboot; only the branch survives. A kept worktree stays in the temp directory until safe recovery or manual inspection. Unknown tool parameters are now rejected, so any caller passing a parameter this tool never had must drop it.

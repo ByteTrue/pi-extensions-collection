@@ -1,9 +1,18 @@
 import { execFile } from "node:child_process";
-import { randomUUID } from "node:crypto";
-import { createHash } from "node:crypto";
-import { rmdir } from "node:fs/promises";
+import { createHash, randomUUID } from "node:crypto";
+import {
+  createReadStream,
+  existsSync,
+  lstatSync,
+  readdirSync,
+  readFileSync,
+  readlinkSync,
+  unlinkSync,
+  utimesSync,
+  writeFileSync,
+} from "node:fs";
+import { rm, rmdir } from "node:fs/promises";
 import { setTimeout as delay } from "node:timers/promises";
-import { existsSync, lstatSync, utimesSync, readdirSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, normalize } from "node:path";
 import { promisify } from "node:util";
@@ -298,7 +307,7 @@ const PENDING_SUFFIX = ".pi-removal.json";
 const REPORTED_SUFFIX = ".pi-reported";
 const REMINDER_LOCK_SUFFIX = ".pi-reported.lock";
 const REMINDER_LOCK_STALE_MS = 60_000;
-interface RemovalRecord { repo: string; admin: string; identity: string }
+interface RemovalRecord { repo: string; admin: string; identity: string; contentIdentity?: string }
 
 function repositoryForAdmin(admin: string, path?: string): string | undefined {
   const worktrees = dirname(admin);
@@ -314,12 +323,55 @@ function directoryIdentity(path: string): string | undefined {
   return undefined;
 }
 
+/** Fingerprints a directory without following links so recovery can detect later edits. */
+async function worktreeContentIdentity(root: string): Promise<string | undefined> {
+  const hash = createHash("sha256");
+  const visit = async (directory: string, relative: string): Promise<boolean> => {
+    const entries = readdirSync(directory).sort();
+    for (const name of entries) {
+      const path = join(directory, name);
+      const childRelative = relative ? `${relative}/${name}` : name;
+      const stat = lstatSync(path, { throwIfNoEntry: false });
+      if (!stat) return false;
+      if (stat.isDirectory()) {
+        hash.update(`d\0${childRelative}\0`);
+        if (!(await visit(path, childRelative))) return false;
+      } else if (stat.isSymbolicLink()) {
+        const target = readlinkSync(path, "utf8");
+        hash.update(`l\0${childRelative}\0${target.length}\0${target}\0`);
+      } else if (stat.isFile()) {
+        hash.update(`f\0${childRelative}\0${stat.size}\0`);
+        for await (const chunk of createReadStream(path)) hash.update(chunk);
+        hash.update("\0");
+      } else {
+        return false;
+      }
+    }
+    return true;
+  };
+
+  try {
+    return (await visit(root, "")) ? hash.digest("hex") : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 function pendingRemoval(path: string): RemovalRecord | undefined {
   if (!existsSync(path + PENDING_SUFFIX)) return;
   try {
     const record = JSON.parse(readFileSync(path + PENDING_SUFFIX, "utf8"));
     if (typeof record.repo === "string" && typeof record.admin === "string" && typeof record.identity === "string" &&
-        repositoryForAdmin(record.admin, path) === record.repo) return record;
+        repositoryForAdmin(record.admin, path) === record.repo) {
+      return {
+        repo: record.repo,
+        admin: record.admin,
+        identity: record.identity,
+        ...(typeof record.contentIdentity === "string" && /^[a-f0-9]{64}$/i.test(record.contentIdentity)
+          ? { contentIdentity: record.contentIdentity }
+          : {}),
+      };
+    }
   } catch {
     // A damaged journal cannot authorize cleanup.
   }
@@ -335,7 +387,12 @@ async function finishRemoval(path: string, record: RemovalRecord, retries: numbe
   for (let attempt = 0; ; attempt++) {
     try {
       if (lstatSync(record.admin, { throwIfNoEntry: false }) || directoryIdentity(path) !== record.identity) return false;
-      await rmdir(path); // Atomic empty-only removal, even if a writer races recovery.
+      if (readdirSync(path).length === 0) {
+        await rmdir(path); // Atomic empty-only removal, even if a writer races recovery.
+      } else {
+        if (!record.contentIdentity || (await worktreeContentIdentity(path)) !== record.contentIdentity) return false;
+        await rm(path, { recursive: true, maxRetries: retries, retryDelay: 100 });
+      }
       clearRemovalMarkers(path);
       return true;
     } catch (error) {
@@ -354,11 +411,13 @@ async function removeWorktree(repoCwd: string, worktreePath: string): Promise<st
     existing && identity && existing.identity === identity && (!admin || !repo || (existing.repo === repo && existing.admin === admin))
       ? existing
       : undefined;
+  let createdRecord = false;
   if (!recorded && admin && repo && identity && !existing) {
     try {
       const record = { repo, admin, identity };
       writeFileSync(worktreePath + PENDING_SUFFIX, JSON.stringify(record), { flag: "wx", mode: 0o600 });
       recorded = record;
+      createdRecord = true;
     } catch (error) {
       console.warn(`Cannot journal removal of ${worktreePath}: ${(error as Error).message}`);
     }
@@ -373,6 +432,18 @@ async function removeWorktree(repoCwd: string, worktreePath: string): Promise<st
   if (!existsSync(worktreePath)) {
     if (recorded || existing) clearRemovalMarkers(worktreePath);
     return undefined;
+  }
+  if (recorded && createdRecord && directoryIdentity(worktreePath) === recorded.identity) {
+    const contentIdentity = await worktreeContentIdentity(worktreePath);
+    if (contentIdentity) {
+      const updated = { ...recorded, contentIdentity };
+      try {
+        writeFileSync(worktreePath + PENDING_SUFFIX, JSON.stringify(updated), { mode: 0o600 });
+        recorded = updated;
+      } catch (error) {
+        console.warn(`Cannot fingerprint removal residue ${worktreePath}: ${(error as Error).message}`);
+      }
+    }
   }
   if (recorded && await finishRemoval(worktreePath, recorded, 5)) return undefined;
   return failure;
@@ -414,8 +485,8 @@ export function findOrphanedWorktrees(rootOrOptions?: string | WorktreeRootOptio
 }
 
 /**
- * ADR 0005 protects interrupted tasks. Only finish an already-requested Git removal
- * when its registration has gone and the directory is empty.
+ * Only finish an already-requested Git removal after its registration is gone.
+ * Non-empty residue also needs the content fingerprint captured after Git's removal attempt.
  */
 export async function sweepOrphanedWorktrees(rootOrOptions?: string | WorktreeRootOptions): Promise<OrphanedWorktree[]> {
   const root = resolveWorktreeRoot(rootOrOptions);

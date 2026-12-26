@@ -454,7 +454,50 @@ describe("worktrees a crash left behind", () => {
     }
   });
 
-  it("recovers partial removal without .git but never deletes remaining files", async () => {
+  it("removes an unchanged non-empty worktree after its Git admin entry is gone", async () => {
+    const repo = makeRepo();
+    const root = makeWorktreeRoot();
+    const info = await createWorktree(repo, "sub_recover_unchanged", { worktreeRoot: root });
+    const admin = gitSync(info.path, "rev-parse", "--absolute-git-dir");
+    try {
+      gitSync(repo, "worktree", "lock", info.path);
+      expect(await cleanupWorktree(repo, info, "locked")).toMatchObject({ kind: "kept" });
+      expect(existsSync(info.path)).toBe(true);
+
+      removeDir(admin);
+
+      expect(await sweepOrphanedWorktrees(root)).not.toContainEqual({ path: info.path, repo });
+      expect(existsSync(info.path)).toBe(false);
+      expect(existsSync(info.path + ".pi-removal.json")).toBe(false);
+    } finally {
+      removeDir(info.path);
+      removeDir(repo);
+    }
+  });
+
+  it("keeps non-empty legacy removal journals without a content fingerprint", async () => {
+    const repo = makeRepo();
+    const root = makeWorktreeRoot();
+    const info = await createWorktree(repo, "sub_recover_legacy", { worktreeRoot: root });
+    const admin = gitSync(info.path, "rev-parse", "--absolute-git-dir");
+    try {
+      gitSync(repo, "worktree", "lock", info.path);
+      expect(await cleanupWorktree(repo, info, "locked")).toMatchObject({ kind: "kept" });
+      const journal = info.path + ".pi-removal.json";
+      const record = JSON.parse(readFileSync(journal, "utf8")) as Record<string, unknown>;
+      delete record.contentIdentity;
+      writeFileSync(journal, JSON.stringify(record));
+      removeDir(admin);
+
+      expect(await sweepOrphanedWorktrees(root)).toContainEqual({ path: info.path, repo });
+      expect(existsSync(info.path)).toBe(true);
+    } finally {
+      removeDir(info.path);
+      removeDir(repo);
+    }
+  });
+
+  it("preserves files changed after a removal fingerprint was recorded", async () => {
     const repo = makeRepo();
     const info = await createWorktree(repo, "sub_partial", { worktreeRoot: makeWorktreeRoot() });
     const root = dirname(info.path);
@@ -694,7 +737,7 @@ describe("worktrees a crash left behind", () => {
     }
   });
 
-  it("finds them from disk and never removes a directory, per ADR 0005", async () => {
+  it("keeps unjournaled directories found from disk, per ADR 0011", async () => {
     // The in-memory repo set is empty after a reload or restart, so the shutdown prune never
     // runs; a worktree's own .git file is the durable link back to its repository.
     const repo = makeRepo();
@@ -706,8 +749,7 @@ describe("worktrees a crash left behind", () => {
       writeFileSync(join(orphan, ".git"), `gitdir: ${join(repo, ".git", "worktrees", "nowhere")}\n`);
       mkdirSync(posixOrphan);
       writeFileSync(join(posixOrphan, ".git"), `gitdir: ${repo.replaceAll("\\", "/")}/.git/worktrees/nowhere\n`);
-      // The repository knows nothing about it; ADR 0005 still keeps it for inspection, so a
-      // sweep that must never delete is what protects another Pi process's live worktree.
+      // The repository knows nothing about it; without a removal journal, it remains for inspection.
       expect(findOrphanedWorktrees(root)).toEqual([
         { path: orphan, repo },
         { path: posixOrphan, repo },

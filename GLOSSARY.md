@@ -29,7 +29,7 @@ Any in-flight **Background Task** or **Subagent Task** registered in the shared 
 _Avoid_: Background job
 
 **Isolated Worktree**:
-A git worktree created for one **Subagent Task** so that concurrent writers do not share a HEAD, index or working tree. It is temporary: when the task settles, its work is preserved on a branch and the worktree is removed, unless the work could not be preserved or removed, in which case it stays on disk and the result says where.
+A git worktree created for one **Subagent Task** so that concurrent writers do not share a HEAD, index or working tree. Its work is preserved on a branch when the task settles; the temporary directory is removed or left for inspection when safe removal cannot be confirmed.
 _Avoid_: Sandbox, clone, worktree isolation
 
 **Completion Notice**:

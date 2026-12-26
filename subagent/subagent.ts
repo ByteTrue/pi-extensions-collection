@@ -424,10 +424,8 @@ export default function subagentExtension(pi: {
             recoveredOrphans = true;
             const leftovers = await coordinator.sweepWorktrees();
             if (leftovers.length) {
-              const paths = leftovers.map((item) => item.path).join("\n  ");
-              console.warn(
-                `Found ${leftovers.length} isolated worktree director${leftovers.length === 1 ? "y" : "ies"}. Check for unsaved work before deleting (daily reminder):\n  ${paths}`,
-              );
+              const noun = leftovers.length === 1 ? "worktree" : "worktrees";
+              activeUi?.setStatus?.("subagent", `sub: ${leftovers.length} leftover ${noun} need review`);
             }
           }
         },
