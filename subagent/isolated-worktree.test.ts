@@ -434,14 +434,14 @@ describe("subagent isolation: continuation (ADR 0005)", () => {
     }
   }, 20000);
 
-  it("shows one startup status for multiple leftover worktrees", async () => {
+  it("shows one non-turn Pi notification for multiple leftover worktrees on every startup", async () => {
     const repo = makeRepo();
     const first = join(tmpdir(), "pi-agent-sub_warn_a-11111111");
     const second = join(tmpdir(), "pi-agent-sub_warn_b-22222222");
     const unjournaled = join(tmpdir(), "pi-agent-sub_warn_c-33333333");
     const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
     const { handlers } = registerTools();
-    const statuses: Array<{ id: string; text: string | undefined }> = [];
+    const notifications: Array<{ message: string; type?: string }> = [];
     try {
       mkdirSync(first);
       writeFileSync(join(first, ".git"), `gitdir: ${join(repo, ".git", "worktrees", "missing-a")}\n`);
@@ -453,26 +453,26 @@ describe("subagent isolation: continuation (ADR 0005)", () => {
       writeFileSync(join(unjournaled, "unsaved.txt"), "keep me");
       await handlers.get("session_start")?.({}, {
         ...CTX,
-        ui: { setStatus: (id: string, text?: string) => statuses.push({ id, text }) },
+        ui: { notify: (message: string, type?: string) => notifications.push({ message, type }) },
       });
       const calls = warn.mock.calls.map(args => String(args[0])).filter(msg => msg.includes("isolated worktree"));
       expect(calls).toHaveLength(0);
-      expect(statuses.at(-1)).toEqual({
-        id: "subagent",
-        text: "sub: 3 leftover worktrees need review",
-      });
+      expect(notifications).toEqual([{
+        message: "3 leftover isolated worktrees need review. Worktree contents were kept for safety.",
+        type: "warning",
+      }]);
       expect(existsSync(first + ".pi-reported")).toBe(false);
 
-      const restartedStatuses: Array<{ id: string; text: string | undefined }> = [];
+      const restartedNotifications: Array<{ message: string; type?: string }> = [];
       const restarted = registerTools();
       await restarted.handlers.get("session_start")?.({}, {
         ...CTX,
-        ui: { setStatus: (id: string, text?: string) => restartedStatuses.push({ id, text }) },
+        ui: { notify: (message: string, type?: string) => restartedNotifications.push({ message, type }) },
       });
-      expect(restartedStatuses.at(-1)).toEqual({
-        id: "subagent",
-        text: "sub: 3 leftover worktrees need review",
-      });
+      expect(restartedNotifications).toEqual([{
+        message: "3 leftover isolated worktrees need review. Worktree contents were kept for safety.",
+        type: "warning",
+      }]);
     } finally {
       warn.mockRestore();
       removeDir(first + ".pi-reported");
@@ -484,7 +484,7 @@ describe("subagent isolation: continuation (ADR 0005)", () => {
     }
   });
 
-  it("delivers delayed startup status to the session active after recovery", async () => {
+  it("delivers a delayed startup notification to the session active after recovery", async () => {
     let finishRecovery!: () => void;
     const recovery = new Promise<void>((resolveRecovery) => { finishRecovery = resolveRecovery; });
     const recover = vi.spyOn(defaultTaskCoordinator, "recoverOrphans").mockReturnValue(recovery);
@@ -492,22 +492,22 @@ describe("subagent isolation: continuation (ADR 0005)", () => {
       { path: "C:/temp/retained", repo: "C:/repo" },
     ]);
     const { handlers } = registerTools();
-    const startupStatuses: Array<{ id: string; text: string | undefined }> = [];
-    const switchedStatuses: Array<{ id: string; text: string | undefined }> = [];
-    const ctxFor = (id: string, file: string, statuses: Array<{ id: string; text: string | undefined }>) => ({
+    const startupNotifications: Array<{ message: string; type?: string }> = [];
+    const switchedNotifications: Array<{ message: string; type?: string }> = [];
+    const ctxFor = (id: string, file: string, notifications: Array<{ message: string; type?: string }>) => ({
       sessionManager: { getSessionId: () => id, getSessionFile: () => file },
-      ui: { setStatus: (statusId: string, text?: string) => statuses.push({ id: statusId, text }) },
+      ui: { notify: (message: string, type?: string) => notifications.push({ message, type }) },
     });
     try {
-      const starting = handlers.get("session_start")?.({}, ctxFor("session-a", "a.jsonl", startupStatuses));
-      await handlers.get("session_switch")?.({}, ctxFor("session-b", "b.jsonl", switchedStatuses));
+      const starting = handlers.get("session_start")?.({}, ctxFor("session-a", "a.jsonl", startupNotifications));
+      await handlers.get("session_switch")?.({}, ctxFor("session-b", "b.jsonl", switchedNotifications));
       finishRecovery();
       await starting;
 
-      expect(startupStatuses.some(({ text }) => text?.includes("leftover"))).toBe(false);
-      expect(switchedStatuses).toContainEqual({
-        id: "subagent",
-        text: "sub: 1 leftover worktree needs review",
+      expect(startupNotifications).toHaveLength(0);
+      expect(switchedNotifications).toContainEqual({
+        message: "1 leftover isolated worktree needs review. Worktree contents were kept for safety.",
+        type: "warning",
       });
       expect(sweep).toHaveBeenCalledOnce();
     } finally {

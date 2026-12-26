@@ -426,7 +426,10 @@ export default function subagentExtension(pi: {
             if (leftovers.length) {
               const noun = leftovers.length === 1 ? "worktree" : "worktrees";
               const verb = leftovers.length === 1 ? "needs" : "need";
-              activeUi?.setStatus?.("subagent", `sub: ${leftovers.length} leftover ${noun} ${verb} review`);
+              activeUi?.notify?.(
+                `${leftovers.length} leftover isolated ${noun} ${verb} review. Worktree contents were kept for safety.`,
+                "warning",
+              );
             }
           }
         },

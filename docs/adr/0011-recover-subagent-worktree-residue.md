@@ -11,7 +11,7 @@ On Windows, Git can remove a worktree's administrative entry while leaving part 
 
 - Before requesting Git removal, record a stable content fingerprint with the removal journal and separately fingerprint the root `.git` pointer. Recovery accepts that pointer only unchanged or absent (Git may remove it during partial cleanup); a new or changed `.git` entry is retained. Recovery may recursively remove residue only after Git's administrative entry is gone, the directory identity still matches, and the content fingerprint is unchanged. A per-directory process lease with a heartbeat serializes cleanup; recovery atomically renames the directory to a temporary quarantine name and checks identity and content again before deletion.
 - Empty directories continue to use the existing identity and registration checks. Changed directories, unreadable directories, and non-empty legacy journals without a content fingerprint remain on disk for inspection.
-- Every startup scan summarizes retained directories in the Pi `subagent` status slot. Later subagent task status may replace the startup summary.
+- Every startup scan summarizes retained directories in one native Pi warning notification. It is a transient UI notification: it is not written into session history and does not trigger an agent turn.
 
 ## Considered options
 
@@ -20,4 +20,4 @@ On Windows, Git can remove a worktree's administrative entry while leaving part 
 
 ## Consequences
 
-Legacy removal records without a content fingerprint cannot authorize removal of non-empty directories. New content fingerprints require a directory read before each requested Git removal. A retained-directory status contains a count and no paths; the directory remains available for manual inspection.
+Legacy removal records without a content fingerprint cannot authorize removal of non-empty directories. New content fingerprints require a directory read before each requested Git removal. A retained-worktree notification contains a count and no paths; the directory remains available for manual inspection.
