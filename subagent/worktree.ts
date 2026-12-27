@@ -377,6 +377,21 @@ function originalWorktreePath(path: string): string {
   return base === name ? path : join(dirname(path), base);
 }
 
+/** Maps each original worktree path to quarantined copies found in one root listing. */
+function quarantineDirectoryIndex(root: string): Map<string, string[]> {
+  const index = new Map<string, string[]>();
+  for (const name of readdirSync(root)) {
+    if (!name.startsWith("pi-agent-") || !name.includes(".pi-removing-")) continue;
+    const candidate = join(root, name);
+    const originalPath = originalWorktreePath(candidate);
+    if (originalPath === candidate) continue;
+    const candidates = index.get(originalPath);
+    if (candidates) candidates.push(candidate);
+    else index.set(originalPath, [candidate]);
+  }
+  return index;
+}
+
 function restoreQuarantinedWorktree(path: string, originalPath: string): string {
   if (path === originalPath || !existsSync(path) || existsSync(originalPath)) return path;
   try {
@@ -607,6 +622,16 @@ function parseContentFingerprint(value: unknown): ContentFingerprint | undefined
     : undefined;
 }
 
+/** A non-empty directory whose legacy journal lacks a content fingerprint cannot be removed safely. */
+function nonEmptyLegacyResidue(path: string, record: RemovalRecord): boolean {
+  if (record.contentFingerprint) return false;
+  try {
+    return readdirSync(path).length > 0;
+  } catch {
+    return false;
+  }
+}
+
 function pendingRemoval(path: string): RemovalRecord | undefined {
   if (!existsSync(path + PENDING_SUFFIX)) return;
   try {
@@ -832,27 +857,37 @@ export async function sweepOrphanedWorktrees(rootOrOptions?: string | WorktreeRo
   // marker, one file per repository so concurrent processes never overwrite each other.
   const repos = new Set(orphaned.filter(item => item.repo && linkedWorktreeAdminDir(item.path)).map(item => item.repo));
   let markers: string[] = [];
+  const staleMarkers: Array<{ marker: string; path: string }> = [];
+  let names: string[] = [];
   try {
-    const names = readdirSync(root);
-    for (const name of names) {
-      const suffix = [PENDING_SUFFIX, REPORTED_SUFFIX, REMINDER_LOCK_SUFFIX, REMOVAL_LOCK_SUFFIX].find(ext => name.endsWith(ext));
-      if (suffix) {
-        const stem = name.slice(0, -suffix.length);
-        const path = join(root, stem);
-        const currentNames = readdirSync(root);
-        const hasQuarantine = currentNames.some((candidate) => {
-          const candidatePath = join(root, candidate);
-          return candidate !== stem && originalWorktreePath(candidatePath) === path && existsSync(candidatePath);
-        });
-        if (stem.startsWith("pi-agent-") && !existsSync(path) && !hasQuarantine && !removalLeaseActive(path)) {
-          removeMarker(join(root, name));
-        }
-      } else if (name.startsWith(REPO_MARKER_PREFIX) && name.endsWith(".json")) {
-        markers.push(name);
-      }
-    }
+    names = readdirSync(root);
   } catch {
-    markers = [];
+    names = [];
+  }
+  for (const name of names) {
+    const suffix = [PENDING_SUFFIX, REPORTED_SUFFIX, REMINDER_LOCK_SUFFIX, REMOVAL_LOCK_SUFFIX].find(ext => name.endsWith(ext));
+    if (!suffix) {
+      if (name.startsWith(REPO_MARKER_PREFIX) && name.endsWith(".json")) markers.push(name);
+      continue;
+    }
+    const stem = name.slice(0, -suffix.length);
+    if (!stem.startsWith("pi-agent-")) continue;
+    const path = join(root, stem);
+    if (!existsSync(path) && !removalLeaseActive(path)) {
+      staleMarkers.push({ marker: join(root, name), path });
+    }
+  }
+  if (staleMarkers.length > 0) {
+    try {
+      // One fresh listing covers every stale marker; a quarantine copy (whatever its random suffix) keeps them all.
+      const quarantined = quarantineDirectoryIndex(root);
+      for (const { marker, path } of staleMarkers) {
+        const hasQuarantine = (quarantined.get(path) ?? []).some(candidate => existsSync(candidate));
+        if (!hasQuarantine && !existsSync(path) && !removalLeaseActive(path)) removeMarker(marker);
+      }
+    } catch {
+      // Could not rescan the root for quarantined copies; keep markers until the next sweep.
+    }
   }
   for (const name of markers) {
     const marker = join(root, name);
@@ -887,7 +922,7 @@ export async function sweepOrphanedWorktrees(rootOrOptions?: string | WorktreeRo
       continue;
     }
     if (pending) {
-      if (matchesRemovalDirectory(candidatePath, pending)) {
+      if (matchesRemovalDirectory(candidatePath, pending) && !nonEmptyLegacyResidue(candidatePath, pending)) {
         const lease = acquireRemovalLease(originalPath);
         if (lease) {
           if (await finishRemoval(candidatePath, pending, 1, lease, originalPath)) continue;

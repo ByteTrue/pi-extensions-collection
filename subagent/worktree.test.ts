@@ -980,13 +980,14 @@ describe("worktrees a crash left behind", () => {
     const lease = info.path + ".pi-removal.lock";
     const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
     const realReadDir = vi.mocked(readdirSync).getMockImplementation()!;
-    let rootReads = 0;
     try {
       await expectKeptCleanup(repo, info);
       removeDir(admin);
       writeFileSync(lease, JSON.stringify({ pid: process.pid, token: "live-owner" }));
       vi.mocked(readdirSync).mockImplementation((path, ...args) => {
-        if (String(path) === root && ++rootReads === 5) throw Object.assign(new Error("denied"), { code: "EACCES" });
+        if (String(path) === root && new Error().stack?.includes("findQuarantinedWorktree")) {
+          throw Object.assign(new Error("denied"), { code: "EACCES" });
+        }
         return realReadDir(path, ...args);
       });
 
@@ -1053,6 +1054,31 @@ describe("worktrees a crash left behind", () => {
       writeFileSync(journal, JSON.stringify(record));
       expect(await sweepOrphanedWorktrees(root)).toContainEqual({ path: info.path, repo });
     } finally {
+      removeDir(info.path);
+      removeDir(repo);
+    }
+  });
+
+  it("reports non-empty legacy residue when reading its directory is denied", async () => {
+    const { repo, root, info, admin } = await makeLockedWorktree("sub_recover_legacy_denied");
+    const journal = info.path + ".pi-removal.json";
+    const realRead = vi.mocked(readdirSync).getMockImplementation()!;
+    try {
+      await expectKeptCleanup(repo, info);
+      const record = JSON.parse(readFileSync(journal, "utf8")) as Record<string, unknown>;
+      delete record.contentFingerprint;
+      writeFileSync(journal, JSON.stringify(record));
+      removeDir(admin);
+      vi.mocked(readdirSync).mockImplementation((path, ...args) => {
+        if (String(path) === info.path) throw Object.assign(new Error("denied"), { code: "EACCES" });
+        return realRead(path, ...args);
+      });
+
+      expect(await sweepOrphanedWorktrees(root)).toContainEqual({ path: info.path, repo });
+      expect(existsSync(info.path)).toBe(true);
+      expect(existsSync(journal)).toBe(true);
+    } finally {
+      vi.mocked(readdirSync).mockImplementation(realRead);
       removeDir(info.path);
       removeDir(repo);
     }
@@ -1403,6 +1429,57 @@ describe("worktrees a crash left behind", () => {
       removeDir(infoA.path);
       removeDir(infoB.path);
       removeDir(repo);
+    }
+  });
+
+  it("clears stale markers without rescanning the worktree root for each one", async () => {
+    const root = makeWorktreeRoot();
+    const markerPairs = 25;
+    try {
+      for (let i = 0; i < 200; i++) writeFileSync(join(root, `unrelated-${i}.tmp`), "");
+      for (let i = 0; i < markerPairs; i++) {
+        const stem = `pi-agent-sub_stale_${i}-${i.toString(16).padStart(8, "0")}`;
+        writeFileSync(join(root, `${stem}.pi-removal.json`), "{}");
+        writeFileSync(join(root, `${stem}.pi-reported`), "");
+      }
+      vi.mocked(readdirSync).mockClear();
+
+      expect(await sweepOrphanedWorktrees(root)).toEqual([]);
+
+      const rootScans = vi.mocked(readdirSync).mock.calls.filter(([path]) => path === root).length;
+      expect(rootScans).toBeLessThanOrEqual(3);
+      for (let i = 0; i < markerPairs; i++) {
+        const stem = `pi-agent-sub_stale_${i}-${i.toString(16).padStart(8, "0")}`;
+        expect(existsSync(join(root, `${stem}.pi-removal.json`))).toBe(false);
+        expect(existsSync(join(root, `${stem}.pi-reported`))).toBe(false);
+      }
+    } finally {
+      removeDir(root);
+    }
+  });
+
+  it("keeps stale markers when the root cannot be rescanned for quarantined copies", async () => {
+    const root = makeWorktreeRoot();
+    const stem = "pi-agent-sub_rescan_denied-12345678";
+    const journal = join(root, `${stem}.pi-removal.json`);
+    const reported = join(root, `${stem}.pi-reported`);
+    const realReadDir = vi.mocked(readdirSync).getMockImplementation()!;
+    try {
+      writeFileSync(journal, "{}");
+      writeFileSync(reported, "");
+      vi.mocked(readdirSync).mockImplementation((path, ...args) => {
+        if (String(path) === root && new Error().stack?.includes("quarantineDirectoryIndex")) {
+          throw Object.assign(new Error("denied"), { code: "EACCES" });
+        }
+        return realReadDir(path, ...args);
+      });
+
+      expect(await sweepOrphanedWorktrees(root)).toEqual([]);
+      expect(existsSync(journal)).toBe(true);
+      expect(existsSync(reported)).toBe(true);
+    } finally {
+      vi.mocked(readdirSync).mockImplementation(realReadDir);
+      removeDir(root);
     }
   });
 
