@@ -52,7 +52,7 @@ type HostApi = Parameters<typeof subagentExtension>[0];
 type EventHandler = Parameters<NonNullable<HostApi["on"]>>[1];
 
 /** Registers the extension the way the host does and returns the two tool entry points and its event handlers. */
-function registerTools(): { subagent: ToolExecute; steer: ToolExecute; handlers: Map<string, EventHandler> } {
+function registerTools(extra: Partial<HostApi> = {}): { subagent: ToolExecute; steer: ToolExecute; handlers: Map<string, EventHandler> } {
   const registered = new Map<string, JsonObject>();
   const handlers = new Map<string, EventHandler>();
   const prevChildEnv = process.env.PI_SUBAGENT_CHILD;
@@ -62,6 +62,7 @@ function registerTools(): { subagent: ToolExecute; steer: ToolExecute; handlers:
       registerTool: (tool: JsonObject) => registered.set(String(tool.name), tool),
       on: (name: string, handler: EventHandler) => void handlers.set(name, handler),
       sendMessage: () => {},
+      ...extra,
     });
   } finally {
     if (prevChildEnv !== undefined) process.env.PI_SUBAGENT_CHILD = prevChildEnv;
@@ -511,6 +512,57 @@ describe("subagent isolation: continuation (ADR 0005)", () => {
       });
       expect(sweep).toHaveBeenCalledOnce();
     } finally {
+      recover.mockRestore();
+      sweep.mockRestore();
+    }
+  });
+
+  it("skips the proactive worktree sweep in non-interactive print and json sessions", async () => {
+    const recover = vi.spyOn(defaultTaskCoordinator, "recoverOrphans").mockResolvedValue(undefined);
+    const sweep = vi.spyOn(defaultTaskCoordinator, "sweepWorktrees").mockResolvedValue([]);
+    try {
+      for (const mode of ["print", "json"] as const) {
+        const { handlers } = registerTools({ getSettings: () => ({}) });
+        await handlers.get("session_start")?.({}, { ...CTX, mode });
+      }
+      expect(recover).toHaveBeenCalledTimes(2);
+      expect(sweep).not.toHaveBeenCalled();
+
+      const { handlers } = registerTools({ getSettings: () => ({}) });
+      await handlers.get("session_start")?.({}, { ...CTX, mode: "tui" });
+      expect(sweep).toHaveBeenCalledWith({ cleanupPeriodDays: 30 });
+    } finally {
+      recover.mockRestore();
+      sweep.mockRestore();
+    }
+  });
+
+  it("passes cleanupPeriodDays to the worktree sweep and skips invalid or unreadable settings", async () => {
+    const recover = vi.spyOn(defaultTaskCoordinator, "recoverOrphans").mockResolvedValue(undefined);
+    const sweep = vi.spyOn(defaultTaskCoordinator, "sweepWorktrees").mockResolvedValue([]);
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      const configured = registerTools({ getSettings: () => ({ cleanupPeriodDays: 7 }) });
+      await configured.handlers.get("session_start")?.({}, { ...CTX, mode: "tui" });
+      expect(sweep).toHaveBeenLastCalledWith({ cleanupPeriodDays: 7 });
+
+      const defaulted = registerTools();
+      await defaulted.handlers.get("session_start")?.({}, { ...CTX, mode: "rpc" });
+      expect(sweep).toHaveBeenLastCalledWith({ cleanupPeriodDays: 30 });
+
+      sweep.mockClear();
+      const invalid = registerTools({ getSettings: () => ({ cleanupPeriodDays: 0 }) });
+      await invalid.handlers.get("session_start")?.({}, { ...CTX, mode: "tui" });
+      expect(sweep).not.toHaveBeenCalled();
+      expect(warn).toHaveBeenCalledWith(expect.stringContaining("cleanupPeriodDays must be a number >= 1"));
+
+      warn.mockClear();
+      const broken = registerTools({ getSettings: () => { throw new Error("unreadable settings"); } });
+      await broken.handlers.get("session_start")?.({}, { ...CTX, mode: "tui" });
+      expect(sweep).not.toHaveBeenCalled();
+      expect(warn).toHaveBeenCalledWith(expect.stringContaining("cannot read cleanupPeriodDays"));
+    } finally {
+      warn.mockRestore();
       recover.mockRestore();
       sweep.mockRestore();
     }

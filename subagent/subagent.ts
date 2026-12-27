@@ -18,6 +18,7 @@ import {
   isCodemodeActive,
   runSubagentConfigCommand,
 } from "./roles.js";
+import { resolveCleanupPeriodDays } from "./worktree.js";
 import { isObj, oneLine } from "./rpc-runner.js";
 import {
   defaultTaskCoordinator,
@@ -244,6 +245,7 @@ export default function subagentExtension(pi: {
   ) => void;
   on?: (event: string, handler: (event: unknown, ctx?: PiExtensionContext) => unknown) => void;
   getThinkingLevel?: () => string;
+  getSettings?: () => { cleanupPeriodDays?: unknown };
 }): void {
   if (process.env.PI_SUBAGENT_CHILD === "1") return;
 
@@ -422,14 +424,29 @@ export default function subagentExtension(pi: {
           await coordinator.recoverOrphans({ scanRunDirs: !recoveredOrphans });
           if (!recoveredOrphans) {
             recoveredOrphans = true;
-            const leftovers = await coordinator.sweepWorktrees();
-            if (leftovers.length) {
-              const noun = leftovers.length === 1 ? "worktree" : "worktrees";
-              const verb = leftovers.length === 1 ? "needs" : "need";
-              activeUi?.notify?.(
-                `${leftovers.length} leftover isolated ${noun} ${verb} review. Worktree contents were kept for safety.`,
-                "warning",
-              );
+            // Like Claude Code's -p runs, non-interactive sessions leave worktree cleanup to a
+            // later interactive session instead of sweeping on startup.
+            if (ctx?.mode !== "print" && ctx?.mode !== "json") {
+              let cleanupPeriodDays: number | undefined;
+              try {
+                cleanupPeriodDays = resolveCleanupPeriodDays(pi.getSettings?.());
+                if (cleanupPeriodDays === undefined) {
+                  console.warn("Skipping isolated worktree sweep: cleanupPeriodDays must be a number >= 1.");
+                }
+              } catch (error) {
+                console.warn(`Skipping isolated worktree sweep: cannot read cleanupPeriodDays: ${(error as Error).message}`);
+              }
+              if (cleanupPeriodDays !== undefined) {
+                const leftovers = await coordinator.sweepWorktrees({ cleanupPeriodDays });
+                if (leftovers.length) {
+                  const noun = leftovers.length === 1 ? "worktree" : "worktrees";
+                  const verb = leftovers.length === 1 ? "needs" : "need";
+                  activeUi?.notify?.(
+                    `${leftovers.length} leftover isolated ${noun} ${verb} review. Worktree contents were kept for safety.`,
+                    "warning",
+                  );
+                }
+              }
             }
           }
         },

@@ -51,12 +51,14 @@ import {
   cleanupWorktree,
   createWorktree,
   createWorktreeRepoTracker,
+  DEFAULT_CLEANUP_PERIOD_DAYS,
   describeWorktreeOutcome,
   discardWorktree,
   sweepOrphanedWorktrees,
   type OrphanedWorktree,
   type WorktreeCleanupResult,
   type WorktreeRepoTracker,
+  type WorktreeSweepOptions,
 } from "./worktree.js";
 
 export type {
@@ -84,6 +86,7 @@ export interface PiToolResult {
 export interface PiExtensionContext {
   cwd?: string;
   hasUI?: boolean;
+  mode?: "tui" | "rpc" | "json" | "print";
   model?: {
     provider?: string;
     id?: string;
@@ -307,7 +310,7 @@ export interface SubagentTaskCoordinator {
     parentSessionFile?: string,
   ): SubagentTaskRecord[];
   recoverOrphans(options?: { scanRunDirs?: boolean; orphanDir?: string }): Promise<void>;
-  sweepWorktrees(): Promise<OrphanedWorktree[]>;
+  sweepWorktrees(options?: Pick<WorktreeSweepOptions, "cleanupPeriodDays" | "now">): Promise<OrphanedWorktree[]>;
   pruneWorktrees(): Promise<void>;
 }
 
@@ -1598,7 +1601,14 @@ export function createTaskCoordinator(
         scanRunDirs: recoverOptions?.scanRunDirs,
         onFinalizeRunDir: finalizeInterruptedRun,
       }),
-    sweepWorktrees: () => sweepOrphanedWorktrees({ worktreeRoot: resolveWorktreeRoot() }),
+    sweepWorktrees: (sweepOptions) =>
+      sweepOrphanedWorktrees(
+        { worktreeRoot: resolveWorktreeRoot() },
+        {
+          cleanupPeriodDays: sweepOptions?.cleanupPeriodDays ?? DEFAULT_CLEANUP_PERIOD_DAYS,
+          ...(sweepOptions?.now !== undefined ? { now: sweepOptions.now } : {}),
+        },
+      ),
     pruneWorktrees: () => worktreeRepoTracker.prune(),
   };
 }

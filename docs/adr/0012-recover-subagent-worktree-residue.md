@@ -1,6 +1,6 @@
 # ADR 0012: Recover unchanged subagent worktree residue
 
-- Status: Accepted
+- Status: Accepted (cleanup period and non-interactive behavior amended by ADR 0013)
 - Date: 2026-12-26
 
 ## Context

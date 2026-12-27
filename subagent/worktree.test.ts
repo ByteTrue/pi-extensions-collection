@@ -4,7 +4,7 @@ import { chmodSync, createReadStream, existsSync, linkSync, lstatSync, mkdirSync
 import { rmdir } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
 import { tmpdir } from "node:os";
-import { cleanupWorktree, createWorktree, describeWorktreeOutcome, discardWorktree, findOrphanedWorktrees, pruneTrackedWorktrees, pruneWorktrees, rememberWorktreeRepo, sweepOrphanedWorktrees, trackWorktreeRepo, worktreeWorkPath, type WorktreeCleanupResult, type WorktreeInfo } from "./worktree.js";
+import { cleanupWorktree, createWorktree, DEFAULT_CLEANUP_PERIOD_DAYS, describeWorktreeOutcome, discardWorktree, findOrphanedWorktrees, pruneTrackedWorktrees, pruneWorktrees, rememberWorktreeRepo, resolveCleanupPeriodDays, sweepOrphanedWorktrees, trackWorktreeRepo, worktreeWorkPath, type WorktreeCleanupResult, type WorktreeInfo } from "./worktree.js";
 import { gitSync, makeRepo } from "./test-helpers/git-repo.js";
 
 vi.mock("node:fs", async (original) => {
@@ -30,6 +30,15 @@ vi.mock("node:fs/promises", async (original) => {
 /** Removes a temporary directory, retrying transient Windows file locks. */
 function removeDir(dir: string): void {
   rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+}
+
+const DAY_MS = 24 * 60 * 60 * 1000;
+
+/** Ages a residue directory and its removal journal together for cleanup-period tests. */
+function ageResidue(path: string, when: Date): void {
+  utimesSync(path, when, when);
+  const journal = path + ".pi-removal.json";
+  if (existsSync(journal)) utimesSync(journal, when, when);
 }
 
 const worktreeRoots: string[] = [];
@@ -115,6 +124,19 @@ describe("createWorktree", () => {
     } finally {
       if (info) removeDir(info.path);
       removeDir(repo);
+    }
+  });
+});
+
+describe("cleanupPeriodDays setting", () => {
+  it("defaults to 30 days and rejects values below 1 or of another type", () => {
+    expect(DEFAULT_CLEANUP_PERIOD_DAYS).toBe(30);
+    expect(resolveCleanupPeriodDays(undefined)).toBe(30);
+    expect(resolveCleanupPeriodDays({})).toBe(30);
+    expect(resolveCleanupPeriodDays({ cleanupPeriodDays: 1 })).toBe(1);
+    expect(resolveCleanupPeriodDays({ cleanupPeriodDays: 7.5 })).toBe(7.5);
+    for (const bad of [0, -1, Number.NaN, Infinity, "30", null, {}]) {
+      expect(resolveCleanupPeriodDays({ cleanupPeriodDays: bad })).toBeUndefined();
     }
   });
 });
@@ -506,6 +528,77 @@ describe("worktrees a crash left behind", () => {
     } finally {
       warn.mockRestore();
       removeDir(journal);
+      removeDir(info.path);
+      removeDir(repo);
+    }
+  });
+
+  it("keeps fresh residue until the cleanup period passes, then removes it", async () => {
+    const { repo, root, info, admin } = await makeLockedWorktree("sub_recover_aged");
+    const now = Date.UTC(2026, 11, 27);
+    try {
+      await expectKeptCleanup(repo, info);
+      removeDir(admin);
+      rmSync(join(info.path, ".git"));
+      ageResidue(info.path, new Date(now - 29 * DAY_MS));
+
+      expect(await sweepOrphanedWorktrees(root, { cleanupPeriodDays: 30, now })).toContainEqual({ path: info.path, repo });
+      expect(existsSync(info.path)).toBe(true);
+      expect(existsSync(info.path + ".pi-removal.json")).toBe(true);
+
+      ageResidue(info.path, new Date(now - 31 * DAY_MS));
+      expect(await sweepOrphanedWorktrees(root, { cleanupPeriodDays: 30, now })).not.toContainEqual({ path: info.path, repo });
+      expect(existsSync(info.path)).toBe(false);
+      expect(existsSync(info.path + ".pi-removal.json")).toBe(false);
+    } finally {
+      removeDir(info.path);
+      removeDir(repo);
+    }
+  });
+
+  it("keeps aged residue when a new file was added after partial Git removal", async () => {
+    const { repo, root, info, admin } = await makeLockedWorktree("sub_recover_aged_added");
+    const now = Date.UTC(2026, 11, 27);
+    try {
+      writeFileSync(join(info.path, "leftover.txt"), "ignored residue\n");
+      await expectKeptCleanup(repo, info);
+      removeDir(admin);
+      rmSync(join(info.path, ".git"));
+      rmSync(join(info.path, "README.md"));
+      writeFileSync(join(info.path, "new.txt"), "keep me\n");
+      ageResidue(info.path, new Date(now - 31 * DAY_MS));
+
+      expect(await sweepOrphanedWorktrees(root, { cleanupPeriodDays: 30, now })).toContainEqual({ path: info.path, repo });
+      expect(readFileSync(join(info.path, "new.txt"), "utf8")).toBe("keep me\n");
+    } finally {
+      removeDir(info.path);
+      removeDir(repo);
+    }
+  });
+
+  it("keeps aged residue when its cleanup age cannot be read", async () => {
+    const { repo, root, info, admin } = await makeLockedWorktree("sub_recover_age_unreadable");
+    const realLstat = vi.mocked(lstatSync).getMockImplementation()!;
+    const now = Date.UTC(2026, 11, 27);
+    try {
+      await expectKeptCleanup(repo, info);
+      removeDir(admin);
+      rmSync(join(info.path, ".git"));
+      ageResidue(info.path, new Date(now - 31 * DAY_MS));
+      vi.mocked(lstatSync).mockImplementation((candidate, options) => {
+        if (
+          (String(candidate) === info.path || String(candidate) === info.path + ".pi-removal.json") &&
+          !(options as { bigint?: boolean } | undefined)?.bigint
+        ) {
+          throw Object.assign(new Error("denied"), { code: "EACCES" });
+        }
+        return realLstat(candidate, options);
+      });
+
+      expect(await sweepOrphanedWorktrees(root, { cleanupPeriodDays: 30, now })).toContainEqual({ path: info.path, repo });
+      expect(existsSync(info.path)).toBe(true);
+    } finally {
+      vi.mocked(lstatSync).mockImplementation(realLstat);
       removeDir(info.path);
       removeDir(repo);
     }

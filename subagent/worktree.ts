@@ -76,6 +76,27 @@ export interface WorktreeRootOptions {
   repoTracker?: WorktreeRepoTracker;
 }
 
+/** Claude Code's default worktree cleanup retention period. */
+export const DEFAULT_CLEANUP_PERIOD_DAYS = 30;
+const DAY_MS = 24 * 60 * 60 * 1000;
+
+/** Reads `cleanupPeriodDays` from settings; missing uses 30 days, invalid or unreadable values disable the sweep. */
+export function resolveCleanupPeriodDays(settings?: { cleanupPeriodDays?: unknown }): number | undefined {
+  const value = settings?.cleanupPeriodDays;
+  if (value === undefined) return DEFAULT_CLEANUP_PERIOD_DAYS;
+  return typeof value === "number" && Number.isFinite(value) && value >= 1 ? value : undefined;
+}
+
+/** Options for a startup orphan sweep; omit `minAgeMs`/`cleanupPeriodDays` for immediate cleanup. */
+export interface WorktreeSweepOptions {
+  /** Retention period before an unchanged residue becomes eligible for automatic removal. */
+  cleanupPeriodDays?: number;
+  /** Explicit age override (tests and callers that already computed the period); wins over cleanupPeriodDays. */
+  minAgeMs?: number;
+  /** Clock override for deterministic age checks. */
+  now?: number;
+}
+
 function resolveWorktreeRoot(rootOrOptions?: string | WorktreeRootOptions): string {
   if (typeof rootOrOptions === "string") return rootOrOptions;
   return rootOrOptions?.worktreeRoot ?? tmpdir();
@@ -661,6 +682,26 @@ function nonEmptyLegacyResidue(path: string, record: RemovalRecord): boolean {
   }
 }
 
+/** Residue becomes eligible only after its latest directory or journal timestamp is at least the retention period old. */
+function oldEnoughForCleanup(
+  path: string,
+  originalPath: string,
+  minAgeMs: number,
+  now: number,
+): boolean {
+  if (minAgeMs <= 0) return true;
+  let latest = 0;
+  for (const candidate of [path, originalPath + PENDING_SUFFIX]) {
+    try {
+      const stat = lstatSync(candidate, { throwIfNoEntry: false });
+      if (stat) latest = Math.max(latest, stat.mtimeMs);
+    } catch {
+      // An unreadable timestamp cannot establish that the residue is old enough; keep it.
+    }
+  }
+  return latest > 0 && now - latest >= minAgeMs;
+}
+
 function pendingRemoval(path: string): RemovalRecord | undefined {
   if (!existsSync(path + PENDING_SUFFIX)) return;
   try {
@@ -893,10 +934,18 @@ export function findOrphanedWorktrees(rootOrOptions?: string | WorktreeRootOptio
 
 /**
  * Finish an explicitly requested Git removal only after registration disappears.
- * Non-empty residue must still match its pre-removal content snapshot.
+ * Non-empty residue must still match its pre-removal content snapshot and be old enough
+ * for the configured cleanup period.
  */
-export async function sweepOrphanedWorktrees(rootOrOptions?: string | WorktreeRootOptions): Promise<OrphanedWorktree[]> {
+export async function sweepOrphanedWorktrees(
+  rootOrOptions?: string | WorktreeRootOptions,
+  sweepOptions: WorktreeSweepOptions = {},
+): Promise<OrphanedWorktree[]> {
   const root = resolveWorktreeRoot(rootOrOptions);
+  const now = sweepOptions.now ?? Date.now();
+  const minAgeMs =
+    sweepOptions.minAgeMs ??
+    (sweepOptions.cleanupPeriodDays !== undefined ? sweepOptions.cleanupPeriodDays * DAY_MS : 0);
   const orphaned = findOrphanedWorktrees(root);
   // A repository whose every worktree directory is gone cannot be found from disk, and its
   // administrative entries then live forever. Each repository this extension has used leaves one
@@ -968,7 +1017,11 @@ export async function sweepOrphanedWorktrees(rootOrOptions?: string | WorktreeRo
       continue;
     }
     if (pending) {
-      if (matchesRemovalDirectory(candidatePath, pending) && !nonEmptyLegacyResidue(candidatePath, pending)) {
+      if (
+        matchesRemovalDirectory(candidatePath, pending) &&
+        !nonEmptyLegacyResidue(candidatePath, pending) &&
+        oldEnoughForCleanup(candidatePath, originalPath, minAgeMs, now)
+      ) {
         const lease = acquireRemovalLease(originalPath);
         if (lease) {
           if (await finishRemoval(candidatePath, pending, 1, lease, originalPath)) continue;
