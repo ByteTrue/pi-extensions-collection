@@ -320,6 +320,7 @@ interface RemovalRecord {
   identity: string;
   contentFingerprint?: ContentFingerprint;
   gitPointerFingerprint?: ContentFingerprint | null;
+  contentManifest?: Map<string, string>;
 }
 interface RemovalLease { lockPath: string; token: string; timer: NodeJS.Timeout }
 interface RemovalLeaseRecord { pid: number; token: string }
@@ -328,6 +329,7 @@ interface ContentEntryObservation { path: string; metadata: string; kind: Conten
 interface WorktreeContentSnapshot {
   contentFingerprint: ContentFingerprint;
   gitPointerFingerprint: ContentFingerprint | null;
+  entries: Map<string, string>;
 }
 
 function repositoryForAdmin(admin: string, path?: string): string | undefined {
@@ -553,11 +555,12 @@ function releaseRemovalLease(lease: RemovalLease): void {
 /** Fingerprints a stable directory snapshot without following links. */
 async function worktreeContentSnapshot(root: string): Promise<WorktreeContentSnapshot | undefined> {
   const hash = createHash("sha256");
+  const entries = new Map<string, string>();
   const observed: ContentEntryObservation[] = [];
   let gitPointerFingerprint: ContentFingerprint | null = null;
   const visit = async (directory: string, relative: string): Promise<boolean> => {
-    const entries = readdirSync(directory).sort();
-    for (const name of entries) {
+    const names = readdirSync(directory).sort();
+    for (const name of names) {
       if (!relative && name === ".git") continue;
       const path = join(directory, name);
       const childRelative = relative ? `${relative}/${name}` : name;
@@ -569,18 +572,26 @@ async function worktreeContentSnapshot(root: string): Promise<WorktreeContentSna
       switch (kind) {
         case "directory":
           hash.update(`d\0${childRelative}\0`);
+          entries.set(childRelative, "d");
           if (!(await visit(path, childRelative))) return false;
           break;
         case "link": {
           const target = readlinkSync(path, "utf8");
           hash.update(`l\0${childRelative}\0${target.length}\0${target}\0`);
+          entries.set(childRelative, `l:${createHash("sha256").update(target).digest("hex")}`);
           break;
         }
-        case "file":
+        case "file": {
           hash.update(`f\0${childRelative}\0${stat.size}\0`);
-          for await (const chunk of createReadStream(path)) hash.update(chunk);
+          const fileHash = createHash("sha256");
+          for await (const chunk of createReadStream(path)) {
+            hash.update(chunk);
+            fileHash.update(chunk);
+          }
           hash.update("\0");
+          entries.set(childRelative, `f:${fileHash.digest("hex")}`);
           break;
+        }
       }
     }
     return true;
@@ -610,7 +621,7 @@ async function worktreeContentSnapshot(root: string): Promise<WorktreeContentSna
         return undefined;
       }
     }
-    return { contentFingerprint: hash.digest("hex") as ContentFingerprint, gitPointerFingerprint };
+    return { contentFingerprint: hash.digest("hex") as ContentFingerprint, gitPointerFingerprint, entries };
   } catch {
     return undefined;
   }
@@ -620,6 +631,24 @@ function parseContentFingerprint(value: unknown): ContentFingerprint | undefined
   return typeof value === "string" && /^[a-f0-9]{64}$/i.test(value)
     ? (value as ContentFingerprint)
     : undefined;
+}
+
+function parseContentManifest(value: unknown): Map<string, string> | undefined {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return undefined;
+  const manifest = new Map<string, string>();
+  for (const [relative, entry] of Object.entries(value)) {
+    if (!relative || typeof entry !== "string" || !/^(?:d|[fl]:[a-f0-9]{64})$/.test(entry)) return undefined;
+    manifest.set(relative, entry);
+  }
+  return manifest.size > 0 ? manifest : undefined;
+}
+
+function serializeRemovalRecord(record: RemovalRecord): string {
+  const { contentManifest, ...rest } = record;
+  return JSON.stringify({
+    ...rest,
+    ...(contentManifest ? { contentManifest: Object.fromEntries(contentManifest) } : {}),
+  });
 }
 
 /** A non-empty directory whose legacy journal lacks a content fingerprint cannot be removed safely. */
@@ -642,12 +671,14 @@ function pendingRemoval(path: string): RemovalRecord | undefined {
       const gitPointerFingerprint =
         record.gitPointerFingerprint === null ? null : parseContentFingerprint(record.gitPointerFingerprint);
       if (record.gitPointerFingerprint !== undefined && gitPointerFingerprint === undefined) return undefined;
+      const contentManifest = parseContentManifest(record.contentManifest);
       return {
         repo: record.repo,
         admin: record.admin,
         identity: record.identity,
         ...(contentFingerprint ? { contentFingerprint } : {}),
         ...(record.gitPointerFingerprint !== undefined ? { gitPointerFingerprint } : {}),
+        ...(contentManifest ? { contentManifest } : {}),
       };
     }
   } catch {
@@ -715,13 +746,27 @@ async function finishRemoval(
   }
 }
 
+function currentEntriesAreUnchangedSubset(
+  current: ReadonlyMap<string, string>,
+  manifest: ReadonlyMap<string, string>,
+): boolean {
+  for (const [relative, entry] of current) {
+    if (manifest.get(relative) !== entry) return false;
+  }
+  return true;
+}
+
 async function isSafeRemovalCandidate(path: string, record: RemovalRecord): Promise<boolean> {
   if (!matchesRemovalDirectory(path, record)) return false;
   if (readdirSync(path).length === 0) return true;
   if (!record.contentFingerprint || record.gitPointerFingerprint === undefined) return false;
   const current = await worktreeContentSnapshot(path);
-  if (!current || current.contentFingerprint !== record.contentFingerprint) return false;
+  if (!current) return false;
   if (current.gitPointerFingerprint !== null && current.gitPointerFingerprint !== record.gitPointerFingerprint) return false;
+  const contentMatches =
+    current.contentFingerprint === record.contentFingerprint ||
+    (record.contentManifest !== undefined && currentEntriesAreUnchangedSubset(current.entries, record.contentManifest));
+  if (!contentMatches) return false;
   return matchesRemovalDirectory(path, record);
 }
 
@@ -749,9 +794,10 @@ async function removeWorktree(repoCwd: string, worktreePath: string): Promise<st
           ...(snapshot ? {
             contentFingerprint: snapshot.contentFingerprint,
             gitPointerFingerprint: snapshot.gitPointerFingerprint,
+            contentManifest: snapshot.entries,
           } : {}),
         };
-        writeFileSync(worktreePath + PENDING_SUFFIX, JSON.stringify(record), { flag: "wx", mode: 0o600 });
+        writeFileSync(worktreePath + PENDING_SUFFIX, serializeRemovalRecord(record), { flag: "wx", mode: 0o600 });
         recorded = record;
       } catch (error) {
         console.warn(`Cannot journal removal of ${worktreePath}: ${(error as Error).message}`);

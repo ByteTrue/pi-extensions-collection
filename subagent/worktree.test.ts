@@ -1,6 +1,6 @@
 import { afterEach, describe, it, expect, vi } from "vitest";
 import { spawn, spawnSync } from "node:child_process";
-import { chmodSync, createReadStream, existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, renameSync, unlinkSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import { chmodSync, createReadStream, existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, renameSync, symlinkSync, unlinkSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { rmdir } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
 import { tmpdir } from "node:os";
@@ -147,6 +147,32 @@ describe("cleanupWorktree", () => {
       expect(gitSync(repo, "rev-parse", "HEAD")).toBe(info.baseSha);
     } finally {
       removeDir(info.path);
+      removeDir(repo);
+    }
+  });
+
+  it("removes a worktree whose gitignored node_modules is a directory link", async () => {
+    const repo = makeRepo();
+    const root = makeWorktreeRoot();
+    const target = mkdtempSync(join(tmpdir(), "subagent-link-target-"));
+    try {
+      writeFileSync(join(repo, ".gitignore"), "node_modules\n");
+      gitSync(repo, "add", "-A");
+      gitSync(repo, "commit", "-q", "-m", "ignore node_modules");
+      const info = await createWorktree(repo, "sub_link_removal", { worktreeRoot: root });
+      mkdirSync(join(target, "pkg"), { recursive: true });
+      writeFileSync(join(target, "pkg", "index.js"), "export {};\n");
+      symlinkSync(target, join(info.path, "node_modules"), process.platform === "win32" ? "junction" : "dir");
+      expect(gitSync(info.path, "status", "--porcelain")).toBe("");
+
+      await expect(cleanupWorktree(repo, info, "linked dependencies")).resolves.toEqual({ kind: "clean" });
+
+      expect(existsSync(info.path)).toBe(false);
+      expect(readFileSync(join(target, "pkg", "index.js"), "utf8")).toBe("export {};\n");
+      expect(gitSync(repo, "worktree", "list", "--porcelain")).not.toContain(basename(info.path));
+    } finally {
+      removeDir(target);
+      removeDir(root);
       removeDir(repo);
     }
   });
@@ -497,6 +523,63 @@ describe("worktrees a crash left behind", () => {
       expect(await sweepOrphanedWorktrees(root)).not.toContainEqual({ path: info.path, repo });
       expect(existsSync(info.path)).toBe(false);
       expect(existsSync(info.path + ".pi-removal.json")).toBe(false);
+    } finally {
+      removeDir(info.path);
+      removeDir(repo);
+    }
+  });
+
+  it("removes residue left after Git deleted tracked files when remaining entries match the journal manifest", async () => {
+    const { repo, root, info, admin } = await makeLockedWorktree("sub_recover_partial_git");
+    try {
+      writeFileSync(join(info.path, "leftover.txt"), "ignored residue\n");
+      await expectKeptCleanup(repo, info);
+      removeDir(admin);
+      rmSync(join(info.path, ".git"));
+      rmSync(join(info.path, "README.md"));
+
+      expect(await sweepOrphanedWorktrees(root)).not.toContainEqual({ path: info.path, repo });
+      expect(existsSync(info.path)).toBe(false);
+      expect(existsSync(info.path + ".pi-removal.json")).toBe(false);
+    } finally {
+      removeDir(info.path);
+      removeDir(repo);
+    }
+  });
+
+  it("keeps residue when a new file appears after Git partial removal", async () => {
+    const { repo, root, info, admin } = await makeLockedWorktree("sub_recover_partial_added");
+    try {
+      writeFileSync(join(info.path, "leftover.txt"), "ignored residue\n");
+      await expectKeptCleanup(repo, info);
+      removeDir(admin);
+      rmSync(join(info.path, ".git"));
+      rmSync(join(info.path, "README.md"));
+      writeFileSync(join(info.path, "new.txt"), "keep me\n");
+
+      expect(await sweepOrphanedWorktrees(root)).toContainEqual({ path: info.path, repo });
+      expect(readFileSync(join(info.path, "new.txt"), "utf8")).toBe("keep me\n");
+    } finally {
+      removeDir(info.path);
+      removeDir(repo);
+    }
+  });
+
+  it("ignores a damaged content manifest and keeps partial residue", async () => {
+    const { repo, root, info, admin } = await makeLockedWorktree("sub_recover_partial_bad_manifest");
+    const journal = info.path + ".pi-removal.json";
+    try {
+      writeFileSync(join(info.path, "leftover.txt"), "ignored residue\n");
+      await expectKeptCleanup(repo, info);
+      const record = JSON.parse(readFileSync(journal, "utf8")) as Record<string, unknown>;
+      record.contentManifest = { "leftover.txt": "not-a-digest" };
+      writeFileSync(journal, JSON.stringify(record));
+      removeDir(admin);
+      rmSync(join(info.path, ".git"));
+      rmSync(join(info.path, "README.md"));
+
+      expect(await sweepOrphanedWorktrees(root)).toContainEqual({ path: info.path, repo });
+      expect(readFileSync(join(info.path, "leftover.txt"), "utf8")).toBe("ignored residue\n");
     } finally {
       removeDir(info.path);
       removeDir(repo);
