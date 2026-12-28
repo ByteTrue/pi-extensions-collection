@@ -63,9 +63,9 @@ describe("background_status tool", () => {
     expect(text).toContain("Use the read tool");
   });
 
-  it("teaches that waiting is a text-only reply in its snippet and description", async () => {
+  it("offers a single progress check and a text-only way to wait", async () => {
     const { statusTool } = await createFixture();
-    expect(String(statusTool.promptSnippet)).toContain("End your turn to wait; do not poll.");
+    expect(String(statusTool.promptSnippet)).toContain("once");
     expect(String(statusTool.description)).toContain("reply with text and no tool call");
   });
 

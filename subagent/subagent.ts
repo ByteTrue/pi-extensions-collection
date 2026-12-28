@@ -532,14 +532,12 @@ export default function subagentExtension(pi: {
   pi.registerTool?.({
     name: "subagent",
     label: "Subagent",
-    description: `Delegate ONE self-contained task to an isolated child agent session. 'agent' is required: pass the name of a role from the roster in the system prompt, matching its trigger description to the job; roles come from .pi/agents/ (project, trusted projects only) and ~/.pi/agent/agents/ (global). 'description' is a short 3-5 word label shown to the user.\n\nThe call returns at once with a task id and child sessionID; the result arrives later as a new message that starts your next turn, and a report over about 40,000 characters arrives as a path to read — until then, continue with other work or end your turn. Do not sleep, poll, or ask the child for status, and work on tasks that do not overlap with the child's files. Children share your working directory unless 'cwd' or 'isolation' says otherwise: when several children will write to one repository, pass isolation: "worktree" so each works in its own git worktree. To run several tasks at once, make multiple subagent calls in the same message; use subagent_status to check one, subagent_steer to add mid-run guidance or to continue a settled task (including one that stopped at a role budget or stall limit — a Continuation Message starts a new run of the same child session using the role's current configuration), and subagent_stop to stop one. Tool access and any turn or timeout limits belong strictly to the role's Markdown frontmatter, never to this call.`,
-    promptSnippet:
-      "Delegate a self-contained job to a roster role in an isolated child session; the call returns at once and the result arrives later as a new message.",
+    description: "Delegate one task to a child session. 'agent' is required. Choose from the system prompt roster (built-ins, trusted .pi/agents/, ~/.pi/agent/agents/). For parallel writers or an isolated checkout, pass isolation: 'worktree' directly to subagent. Pi creates the worktree from HEAD. The role sets tools and budgets. Returns task ID and sessionID immediately. Completion starts a new turn. A report over about 40,000 characters arrives as a path to read.",
+    promptSnippet: "Delegate to a named role in a separate session.",
     promptGuidelines: [
-      "Use subagent when the job is self-contained and large enough to repay the child reading its own context; keep short or interleaved work in this session",
-      "Pass 'agent' with a roster role whose trigger description matches the job — e.g. 'explore' for a read-only codebase search; there is no anonymous child",
-      "Pass 'description' as a short 3-5 word label: it titles the child session and the completion notice",
-      "After a subagent starts, continue with non-overlapping work or end your turn; its output arrives as a new message that starts your next turn",
+      "Use subagent when the job is self-contained and worth a fresh context. Keep short or interleaved work here.",
+      "For parallel tasks, issue one subagent call per task in the same message. Children share your checkout by default.",
+      "After dispatch, continue non-overlapping work or end your turn with a text-only reply.",
     ],
     parameters: {
       type: "object",
@@ -592,9 +590,8 @@ export default function subagentExtension(pi: {
     name: "subagent_steer",
     label: "Steer Subagent",
     description:
-      "Send a message to one subagent task by id. To a running task it is a Steer Message: Pi incorporates it at the next safe point without interrupting the current tool or restarting the task (a queued receipt means Pi accepted it, not that the model has consumed it). To a task that already settled — completed, failed, or stopped at a role budget or stall limit — it is a Continuation Message: it starts a new run of the same child session with a fresh budget from the role's current frontmatter and returns a new task id linked by revivedFrom.",
-    promptSnippet:
-      "Steer one running subagent task, or continue a settled one with a Continuation Message.",
+      "Guide a running child at the next safe point. A queued receipt confirms acceptance. The child finishes any current tool before acting on guidance. For a settled task, resume the same child session with a fresh role budget. The new task ID links to the previous one via revivedFrom.",
+    promptSnippet: "Steer a running child or resume a settled one.",
     parameters: {
       type: "object",
       properties: {
@@ -652,7 +649,7 @@ export default function subagentExtension(pi: {
     name: "subagent_status",
     label: "Subagent Status",
     description:
-      "Check one subagent task by id: status, elapsed time, current activity (running tool, turns, token/cost, model), recent tool calls, and the child session log path — read that file for the full model behaviour history. The full result is reported automatically as a new message when the task completes, so don't poll.",
+      "Inspect progress on request: elapsed time, activity, turns, usage, model, recent tools and the session log path. Results arrive automatically.",
     promptSnippet: "Check one subagent task.",
     parameters: {
       type: "object",
@@ -694,7 +691,7 @@ export default function subagentExtension(pi: {
     name: "subagent_stop",
     label: "Stop Subagent",
     description:
-      "Stop a running subagent task by id. The child is cancelled and the call returns at once; the cancellation notice arrives later as its own message. A task that has already settled is reported as such rather than stopped. Use it when the task is on the wrong track or no longer needed: a task stopped at a role budget or stall limit is a resumable failure, and subagent_steer continues it with a fresh budget. The id comes from the subagent call or subagent_status.",
+      "Request cancellation of a running child and return immediately. Its cancellation notice follows separately. Settled tasks return their status. To resume after a budget or stall limit, use subagent_steer.",
     promptSnippet: "Stop one subagent task.",
     parameters: {
       type: "object",

@@ -354,7 +354,9 @@ describe("subagent unit tests", () => {
     expect(guidelines).toContain("Use subagent when the job is self-contained");
     expect(guidelines).not.toContain("Delegate any self-contained job");
     expect(guidelines).not.toContain("Omit 'agent' for a plain child");
-    expect(guidelines).toContain("Pass 'description'");
+    expect(String(main.description)).toContain("isolation: 'worktree'");
+    expect(guidelines).toContain("end your turn");
+    expect(String((props.description as JsonObject).description)).toContain("3-5 word");
     const agentParam = props.agent as JsonObject;
     expect(String(agentParam.description)).toContain("Required agent role");
     expect(String(agentParam.description)).not.toContain("Omit it for a plain child");
