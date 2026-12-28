@@ -1,3 +1,5 @@
+> Historical measurements. The Goal extension and its evaluation script were retired after `5bab179`.
+
 # What the budget constants cost, measured
 
 Four numbers in this repository were guesses. Two audit rounds flagged all four as `measure`:

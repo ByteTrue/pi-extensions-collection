@@ -25,7 +25,7 @@ Spell a field name on these surfaces as the host ecosystem that consumes it spel
 
 ## Tool parameters
 
-A registered tool refuses a parameter its schema does not declare. Models invent parameters, and one a tool accepts and drops is a silent wrong answer: the caller believes it asked for something. Refuse in the schema (`additionalProperties: false`) wherever the schema carries no strict-sampling constraint; where it must stay inside the strict subset (`ask-user`), refuse in `execute`. Every tool has a test that passes an unknown key and expects a failure.
+A registered tool refuses a parameter its schema does not declare. Models invent parameters, and one a tool accepts and drops is a silent wrong answer: the caller believes it asked for something. Refuse in the schema (`additionalProperties: false`) wherever the schema carries no strict-sampling constraint; where it must stay inside the strict subset, refuse in `execute`. Every tool has a test that passes an unknown key and expects a failure.
 
 ## Host-dependent tests
 
