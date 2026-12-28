@@ -590,8 +590,8 @@ export default function subagentExtension(pi: {
     name: "subagent_steer",
     label: "Steer Subagent",
     description:
-      "Guide a running child at the next safe point. A queued receipt confirms acceptance. The child finishes any current tool before acting on guidance. For a settled task, resume the same child session with a fresh role budget. The new task ID links to the previous one via revivedFrom.",
-    promptSnippet: "Steer a running child or resume a settled one.",
+      "Guide a running child at the next safe point. A queued receipt confirms acceptance. The child finishes any current tool before acting on guidance. For a settled task, continue the same child session with a fresh role budget. The new task ID links to the previous one via revivedFrom.",
+    promptSnippet: "Steer a running child or continue a settled one.",
     parameters: {
       type: "object",
       properties: {
@@ -691,7 +691,7 @@ export default function subagentExtension(pi: {
     name: "subagent_stop",
     label: "Stop Subagent",
     description:
-      "Request cancellation of a running child and return immediately. Its cancellation notice follows separately. Settled tasks return their status. To resume after a budget or stall limit, use subagent_steer.",
+      "Request cancellation of a running child and return immediately. Its cancellation notice follows separately. Settled tasks return their status. To continue after a budget or stall limit, use subagent_steer.",
     promptSnippet: "Stop one subagent task.",
     parameters: {
       type: "object",
