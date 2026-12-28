@@ -5,10 +5,11 @@ import {
   type MessageRenderer,
 } from "@earendil-works/pi-coding-agent";
 import { Box, Text } from "@earendil-works/pi-tui";
-import { registerBackgroundWork } from "../shared/background-work.js";
+import { noticeKey, ownsTask, registerBackgroundWork } from "../shared/background-work.js";
 import {
   attachCompletionDelivery,
   type CompletionFormatAdapter,
+  type CompletionLifecycleEventTarget,
   type ManagedCompletionController,
 } from "../shared/completion-delivery.js";
 import {
@@ -22,7 +23,6 @@ import { resolveCleanupPeriodDays } from "./worktree.js";
 import { isObj, oneLine } from "./rpc-runner.js";
 import {
   defaultTaskCoordinator,
-  ownsTask,
   subagentManager,
   type BackgroundSubagentTask,
   type JsonObject,
@@ -217,36 +217,16 @@ registerBackgroundWork("subagent", (sessionId, sessionFile) =>
     })),
 );
 
-export default function subagentExtension(pi: {
+type SubagentHost = Partial<Pick<ExtensionAPI,
+  "registerCommand" | "registerMessageRenderer" | "getThinkingLevel" | "getActiveTools" | "sendUserMessage"
+>> & {
+  getSettings?: () => ReturnType<ExtensionAPI["getSettings"]> & { cleanupPeriodDays?: unknown };
   registerTool?: (tool: JsonObject) => void;
-  registerCommand?: (
-    name: string,
-    opts: {
-      description?: string;
-      handler: (args: string, ctx: ExtensionCommandContext) => unknown;
-    },
-  ) => void;
-  registerShortcut?: (
-    key: string,
-    opts: {
-      description?: string;
-      handler: (ctx: PiExtensionContext) => unknown;
-    },
-  ) => void;
-  registerMessageRenderer?: ExtensionAPI["registerMessageRenderer"];
-  sendMessage?: (
-    message: {
-      customType?: string;
-      content: string;
-      display?: boolean;
-      details?: unknown;
-    },
-    opts?: { deliverAs?: "followUp" | "steer"; triggerTurn?: boolean },
-  ) => void;
   on?: (event: string, handler: (event: unknown, ctx?: PiExtensionContext) => unknown) => void;
-  getThinkingLevel?: () => string;
-  getSettings?: () => { cleanupPeriodDays?: unknown };
-}): void {
+  sendMessage?: CompletionLifecycleEventTarget["sendMessage"];
+};
+
+export default function subagentExtension(pi: SubagentHost): void {
   if (process.env.PI_SUBAGENT_CHILD === "1") return;
 
   const renderExit: MessageRenderer = (message, { expanded, outputPad, keyText }, theme) => {
@@ -307,29 +287,23 @@ export default function subagentExtension(pi: {
     }
   };
 
+  // A context without a model can still follow a model_select event.
   let activeParentModel: string | undefined;
-  let activeParentThinking: string | undefined;
 
-  const trackSessionModel = (modelObj?: { provider?: string; id?: string }) => {
+  const trackSessionModel = (modelObj: PiExtensionContext["model"]) => {
     if (modelObj?.provider && modelObj?.id) {
       activeParentModel = `${modelObj.provider}/${modelObj.id}`;
     }
   };
 
-  const resolveInheritedModel = (ctx?: PiExtensionContext): string | undefined => {
-    if (ctx?.model?.provider && ctx?.model?.id) {
-      activeParentModel = `${ctx.model.provider}/${ctx.model.id}`;
-      return activeParentModel;
-    }
-    if (activeParentModel) return activeParentModel;
-    return resolveEnvOrContextModel(ctx);
+  const inheritedOptions = (ctx?: PiExtensionContext) => {
+    trackSessionModel(ctx?.model);
+    return {
+      inheritedModel: activeParentModel ?? resolveEnvOrContextModel(),
+      inheritedThinking: pi.getThinkingLevel?.() ?? process.env.PI_REASONING_LEVEL?.trim(),
+      codemodeActive: isCodemodeActive(pi),
+    };
   };
-
-  const resolveInheritedThinking = (): string | undefined =>
-    pi.getThinkingLevel?.() ??
-    activeParentThinking ??
-    process.env.PI_REASONING_LEVEL?.trim() ??
-    undefined;
 
   const batchHeader = (batch: readonly BackgroundSubagentTask[], suffix: string): string => {
     const failed = batch.filter((task) => task.status === "failed").length;
@@ -373,8 +347,6 @@ export default function subagentExtension(pi: {
     summaryDetails: (task) => coordinator.toSummaryDetails(task),
   };
 
-  const noticeKey = (id: string, file?: string) =>
-    file === undefined ? id : JSON.stringify(["file", file]);
   let recoveredOrphans = false;
   const completions: ManagedCompletionController<BackgroundSubagentTask> =
     attachCompletionDelivery<BackgroundSubagentTask>({
@@ -495,9 +467,7 @@ export default function subagentExtension(pi: {
       parentSessionFile: activeParentSessionFile,
       hasExplicitSessionId: Boolean(explicitSessionId),
       projectTrusted: ctx?.isProjectTrusted?.() ?? false,
-      inheritedThinking: resolveInheritedThinking(),
-      inheritedModel: resolveInheritedModel(ctx),
-      codemodeActive: isCodemodeActive(pi),
+      ...inheritedOptions(ctx),
     };
   };
 
@@ -505,11 +475,9 @@ export default function subagentExtension(pi: {
     description:
       "Browse subagent tasks, steer one with /subagent steer <id> <message>, or stop one with /subagent stop <id>",
     handler: async (args: string, ctx: ExtensionCommandContext) => {
-      syncContext(ctx as unknown as PiExtensionContext);
+      syncContext(ctx);
       await runSubagentCommand(ctx, args, {
-        inheritedModel: resolveInheritedModel(ctx as unknown as PiExtensionContext),
-        inheritedThinking: resolveInheritedThinking(),
-        codemodeActive: isCodemodeActive(pi),
+        ...inheritedOptions(ctx),
         fallbackSessionId: completions.sessionId() ?? undefined,
       });
       updateStatus();
@@ -520,12 +488,8 @@ export default function subagentExtension(pi: {
     description:
       "Configure built-in roles (explore, general) or create custom subagent role Markdown files",
     handler: async (args: string, ctx: ExtensionCommandContext) => {
-      syncContext(ctx as unknown as PiExtensionContext);
-      await runSubagentConfigCommand(
-        pi as unknown as Pick<ExtensionAPI, "sendUserMessage">,
-        args,
-        ctx as unknown as PiExtensionContext,
-      );
+      syncContext(ctx);
+      await runSubagentConfigCommand(pi as Pick<ExtensionAPI, "sendUserMessage">, args, ctx);
     },
   });
 
@@ -760,12 +724,7 @@ export default function subagentExtension(pi: {
   });
 
   pi.on?.("model_select", (event) => {
-    const ev = event as { model?: { provider?: string; id?: string } };
+    const ev = event as Pick<PiExtensionContext, "model">;
     trackSessionModel(ev?.model);
-  });
-
-  pi.on?.("thinking_level_select", (event) => {
-    const ev = event as { level?: string };
-    if (ev?.level) activeParentThinking = ev.level;
   });
 }

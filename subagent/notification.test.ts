@@ -52,8 +52,8 @@ function harness() {
   return { sent, options, handlers, renderers, failNextSend: () => { sendFailures++; }, failSendOnCall: (call: number) => { failOnCall = call; } };
 }
 
-const ctxFor = (sessionId: string) => ({
-  sessionManager: { getSessionId: () => sessionId },
+const ctxFor = (sessionId: string, file?: string) => ({
+  sessionManager: { getSessionId: () => sessionId, getSessionFile: () => file },
   ui: { setStatus: () => {} },
 });
 
@@ -176,6 +176,27 @@ describe("subagent completion delivery", () => {
       }
     }
     await subagentManager.clearSession(parent);
+  });
+
+  it("delivers a pending completion only to the original file after a fork and reload", async () => {
+    const id = "same-id";
+    const owner = ctxFor(id, "owner.jsonl");
+    const original = harness();
+    await original.handlers.get("session_start")?.({}, owner);
+    subagentManager.register({ ...task("sub_fork", id), parentSessionFile: "owner.jsonl" });
+    await original.handlers.get("session_shutdown")?.({ reason: "reload" }, owner);
+    subagentManager.complete("sub_fork", "private result", false);
+
+    const fork = harness();
+    const copy = ctxFor(id, "fork.jsonl");
+    await fork.handlers.get("session_start")?.({}, copy);
+    await fork.handlers.get("session_shutdown")?.({ reason: "reload" }, copy);
+    expect(fork.sent).toHaveLength(0);
+    const reopened = harness();
+    await reopened.handlers.get("session_start")?.({}, owner);
+    await vi.waitFor(() => expect(reopened.sent).toHaveLength(1));
+    expect(reopened.sent[0]?.content).toContain("private result");
+    await subagentManager.clearSession(id, undefined, "owner.jsonl");
   });
 
   it("requeues a completion that lands between reload shutdown and the new session_start", async () => {
