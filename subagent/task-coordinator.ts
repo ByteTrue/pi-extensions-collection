@@ -11,7 +11,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { runningBackgroundWork, type BackgroundWorkItem } from "../shared/background-work.js";
+import { ownsTask, runningBackgroundWork, type BackgroundWorkItem } from "../shared/background-work.js";
 import { DEFAULT_COMPLETION_BATCH_CAP_CHARS } from "../shared/completion-delivery.js";
 import {
   createProcessSupervisor,
@@ -21,10 +21,8 @@ import {
   subagentOrphanDir,
 } from "../shared/process-supervision.js";
 import {
-  buildAgentRosterText,
   buildSubagentPrompt,
   formatDuration,
-  isCodemodeActive,
   resolveAgentDir as defaultResolveAgentDir,
   resolveAgentRole as defaultResolveAgentRole,
   resolveRunConfig as defaultResolveRunConfig,
@@ -170,16 +168,6 @@ export interface SubagentTaskRecord {
 
 export type BackgroundSubagentTask = SubagentTaskRecord;
 
-export function ownsTask(
-  owner: { parentSessionId?: unknown; parentSessionFile?: unknown },
-  sessionId: string,
-  sessionFile?: string,
-): boolean {
-  return sessionFile !== undefined
-    ? owner.parentSessionFile === sessionFile
-    : owner.parentSessionId === sessionId;
-}
-
 export interface TaskMetadataProjection {
   id: string;
   status: SubagentTaskRecord["status"];
@@ -196,8 +184,6 @@ export interface SubagentRolesAdapter {
   resolveAgentRole(cwd: string, name: string, projectTrusted: boolean): AgentConfig;
   resolveRunConfig: typeof defaultResolveRunConfig;
   buildSubagentPrompt: typeof buildSubagentPrompt;
-  buildAgentRosterText: typeof buildAgentRosterText;
-  isCodemodeActive: typeof isCodemodeActive;
 }
 
 export interface SubagentTaskCoordinatorOptions {
@@ -1074,8 +1060,6 @@ export function createTaskCoordinator(
     resolveAgentRole: options.roles?.resolveAgentRole ?? defaultResolveAgentRole,
     resolveRunConfig: options.roles?.resolveRunConfig ?? defaultResolveRunConfig,
     buildSubagentPrompt: options.roles?.buildSubagentPrompt ?? buildSubagentPrompt,
-    buildAgentRosterText: options.roles?.buildAgentRosterText ?? buildAgentRosterText,
-    isCodemodeActive: options.roles?.isCodemodeActive ?? isCodemodeActive,
   };
   const resolveOrphanDir = (): string => options.orphanDir ?? subagentOrphanDir();
   const resolveWorktreeRoot = (): string => options.worktreeRoot ?? tmpdir();

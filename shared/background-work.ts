@@ -1,3 +1,18 @@
+// A fork can share its parent's ID. When the host provides a file, only that file matches.
+export function ownsTask(
+  owner: { parentSessionId?: unknown; parentSessionFile?: unknown },
+  sessionId: string,
+  sessionFile?: string,
+): boolean {
+  return sessionFile !== undefined
+    ? owner.parentSessionFile === sessionFile
+    : owner.parentSessionId === sessionId;
+}
+
+export function noticeKey(sessionId: string, sessionFile?: string): string {
+  return sessionFile === undefined ? sessionId : JSON.stringify(["file", sessionFile]);
+}
+
 export interface BackgroundWorkItem {
   kind: "shell" | "subagent";
   id: string;

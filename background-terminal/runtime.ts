@@ -15,6 +15,7 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import {
   createBackgroundWorkRegistry,
+  ownsTask,
   registerBackgroundWork as registerGlobalBackgroundWork,
   runningBackgroundWork,
   type BackgroundWorkItem,
@@ -30,16 +31,6 @@ import {
 } from "../shared/process-supervision.js";
 
 export { runningBackgroundWork, type BackgroundWorkItem };
-
-function ownsBackgroundTask(
-  task: Pick<BackgroundTask, "parentSessionId" | "parentSessionFile">,
-  sessionId: string,
-  sessionFile?: string,
-): boolean {
-  return sessionFile !== undefined
-    ? task.parentSessionFile === sessionFile
-    : task.parentSessionId === sessionId;
-}
 
 // ---------------------------------------------------------------------------
 // background shell execution
@@ -654,14 +645,14 @@ export class BackgroundManager {
 
   get(id: string, parentSessionId: string, parentSessionFile?: string): BackgroundTask | null {
     const task = this.tasks.get(id);
-    if (!task || task.retired || !ownsBackgroundTask(task, parentSessionId, parentSessionFile))
+    if (!task || task.retired || !ownsTask(task, parentSessionId, parentSessionFile))
       return null;
     return this.toPublic(task);
   }
 
   list(parentSessionId: string, parentSessionFile?: string): BackgroundTask[] {
     return this.listAll().filter((task) =>
-      ownsBackgroundTask(task, parentSessionId, parentSessionFile),
+      ownsTask(task, parentSessionId, parentSessionFile),
     );
   }
 
@@ -675,7 +666,7 @@ export class BackgroundManager {
 
   kill(id: string, parentSessionId: string, parentSessionFile?: string): boolean {
     const task = this.tasks.get(id);
-    if (!task || !ownsBackgroundTask(task, parentSessionId, parentSessionFile)) return false;
+    if (!task || !ownsTask(task, parentSessionId, parentSessionFile)) return false;
     if (task.status !== "running") return false;
     // A stopped task still reports its outcome; only session cleanup is silent
     // (the session is ending, so there is no recipient).
@@ -733,7 +724,7 @@ export class BackgroundManager {
     return Array.from(this.tasks.values())
       .filter(
         (task) =>
-          ownsBackgroundTask(task, parentSessionId, parentSessionFile) && task.notificationPending,
+          ownsTask(task, parentSessionId, parentSessionFile) && task.notificationPending,
       )
       .map((task) => this.toPublic(task));
   }
@@ -765,7 +756,7 @@ export class BackgroundManager {
     parentSessionFile?: string,
   ): Promise<void> {
     const tasks = Array.from(this.tasks.values()).filter((task) =>
-      ownsBackgroundTask(task, parentSessionId, parentSessionFile),
+      ownsTask(task, parentSessionId, parentSessionFile),
     );
 
     for (const task of tasks) {

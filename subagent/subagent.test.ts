@@ -10,6 +10,7 @@ import { rpcRunner, type ProgressDetails, type RunState } from "./rpc-runner.js"
 import subagentExtension, { subagentManager, type JsonObject } from "./subagent.js";
 import {
   acquireSubagentSession,
+  defaultTaskCoordinator,
   normalizeTask,
   SubagentTaskManager,
   toMessageDetails,
@@ -47,6 +48,49 @@ afterEach(() => {
 });
 
 describe("subagent unit tests", () => {
+  it("inherits current model, thinking and active tools on each launch", async () => {
+    vi.stubEnv("PI_SUBAGENT_CHILD", undefined);
+    vi.stubEnv("PI_REASONING_LEVEL", "medium");
+    const launch = vi.spyOn(defaultTaskCoordinator, "launch").mockResolvedValue({ content: [] });
+    const tools = new Map<string, JsonObject>();
+    let thinking: "low" | "high" = "low";
+    let active = ["read"];
+    try {
+      const pi = {
+        registerTool: (tool: JsonObject) => tools.set(String(tool.name), tool),
+        getThinkingLevel: () => thinking,
+        getActiveTools: () => active,
+      };
+      subagentExtension(pi);
+      const execute = tools.get("subagent")!.execute as (...args: unknown[]) => Promise<unknown>;
+      const ctx = { model: { provider: "test", id: "first" } };
+      const input = { task: "inspect", agent: "explore", description: "Inspect source files" };
+      const run = () => execute("id", input, undefined, undefined, ctx);
+      await run();
+      expect(launch.mock.calls[0]![0]).toMatchObject({
+        inheritedModel: "test/first", inheritedThinking: "low", codemodeActive: false,
+      });
+      ctx.model = { provider: "other", id: "second" };
+      thinking = "high";
+      active = ["codemode"];
+      await run();
+      expect(launch.mock.calls[1]![0]).toMatchObject({
+        inheritedModel: "other/second", inheritedThinking: "high", codemodeActive: true,
+      });
+
+      const partial = { registerTool: pi.registerTool };
+      subagentExtension(partial);
+      const fallback = tools.get("subagent")!.execute as typeof execute;
+      await fallback("id", input, undefined, undefined, ctx);
+      expect(launch.mock.calls[2]![0]).toMatchObject({
+        inheritedModel: "other/second", inheritedThinking: "medium", codemodeActive: false,
+      });
+    } finally {
+      launch.mockRestore();
+      vi.unstubAllEnvs();
+    }
+  });
+
   it("fails a subagent call with an unknown agent role before starting a task (issue 097)", async () => {
     const registered = new Map<string, JsonObject>();
     const prevChildEnv = process.env.PI_SUBAGENT_CHILD;

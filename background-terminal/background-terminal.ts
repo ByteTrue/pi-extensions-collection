@@ -12,7 +12,7 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import { Box, Text } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
-import { type BackgroundWorkRegistry } from "../shared/background-work.js";
+import { noticeKey, type BackgroundWorkRegistry } from "../shared/background-work.js";
 import {
   attachCompletionDelivery,
   createCompletionDeliveryHub,
@@ -62,10 +62,6 @@ export const reapOrphans = (onOrphan?: (task: BackgroundTask) => boolean): Promi
   defaultRuntime.reapOrphans(onOrphan);
 
 const PENDING_EXITS_KEY = Symbol.for("@bytetrue/pi-background-terminal.pending-exits.v2");
-
-function backgroundNoticeKey(sessionId: string, sessionFile?: string): string {
-  return sessionFile === undefined ? sessionId : JSON.stringify(["file", sessionFile]);
-}
 
 export interface RegisterBackgroundTerminalOptions {
   runtime?: BackgroundTerminalRuntime;
@@ -513,8 +509,8 @@ export default function registerBackgroundTerminal(
     pi: pi as unknown as CompletionLifecycleEventTarget,
     onDelivered: (task) => runtime.manager.notificationDelivered(task.id),
     noticeScope: {
-      current: (sessionId) => backgroundNoticeKey(sessionId, activeSessionFile),
-      task: (task) => backgroundNoticeKey(task.parentSessionId, task.parentSessionFile),
+      current: (sessionId) => noticeKey(sessionId, activeSessionFile),
+      task: (task) => noticeKey(task.parentSessionId, task.parentSessionFile),
     },
     pendingOnSessionStart: (sessionId) =>
       runtime.manager.pendingNotifications(sessionId, activeSessionFile),
