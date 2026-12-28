@@ -38,7 +38,7 @@ export function createBackgroundWorkRegistry(
   };
 }
 
-// Process-global registry shared across goal, background-terminal, and subagent (reload-safe).
+// Process-global registry shared across background-terminal and subagent (reload-safe).
 const WORK_REGISTRY_KEY = Symbol.for("pi-extensions.background-work");
 const workGlobal = globalThis as unknown as Record<symbol, Map<string, BackgroundWorkProvider> | undefined>;
 const defaultRegistry = createBackgroundWorkRegistry((workGlobal[WORK_REGISTRY_KEY] ??= new Map()));

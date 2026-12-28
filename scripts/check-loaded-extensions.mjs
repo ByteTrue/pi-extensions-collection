@@ -27,16 +27,12 @@ try {
   const extensions = await load();
   assert.deepEqual(paths(extensions), expectedPaths);
   assert.deepEqual(names(extensions, "tools"), [
-    "ask_user", "background_kill", "background_run", "background_status",
-    "cron_create", "cron_delete", "cron_list",
-    "goal_create", "goal_get", "goal_update",
-    "schedule_wakeup",
+    "background_kill", "background_run", "background_status",
     "subagent", "subagent_status", "subagent_steer", "subagent_stop",
   ]);
-  assert.deepEqual(names(extensions, "commands"), ["background", "goal", "loop", "subagent", "subagent-config"]);
+  assert.deepEqual(names(extensions, "commands"), ["background", "subagent", "subagent-config"]);
 
-  // A subagent child session loads the same package but exposes neither a dialog tool
-  // nobody can answer, nor goal management, nor a second level of subagents.
+  // Children retain background commands but cannot spawn nested agents.
   process.env.PI_SUBAGENT_CHILD = "1";
   const childExtensions = await load();
   assert.deepEqual(paths(childExtensions), expectedPaths);

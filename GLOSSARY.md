@@ -25,7 +25,7 @@ A detached shell command managed by the `background-terminal` extension within a
 _Avoid_: Daemon job, BySpace terminal
 
 **Background Work**:
-Any in-flight **Background Task** or **Subagent Task** registered in the shared process-global registry so `goal` can hold continuations and completion notices can report still-running work.
+Any in-flight **Background Task** or **Subagent Task** registered in the shared process-global registry so completion notices can report still-running work.
 _Avoid_: Background job
 
 **Isolated Worktree**:
@@ -43,19 +43,3 @@ _Avoid_: PID lockfile, crash ledger
 **Subagent Role**:
 A Markdown document with YAML frontmatter defining a named **Subagent Task** preset (model, thinking level, tools, budgets, and system prompt) resolved across built-in, global, and trusted-project scopes.
 _Avoid_: Agent profile, worker preset
-
-**Session Goal**:
-A durable, session-scoped objective tracked by the `goal` extension across turns through a six-state lifecycle (`active`, `paused`, `blocked`, `usage_limited`, `budget_limited`, `complete`) until verified complete, stopped, or cleared.
-_Avoid_: Ralph loop, autopilot, goal task
-
-**Goal Continuation**:
-An automatic steering turn injected when an active **Session Goal** reaches idle with no in-flight **Background Work**, carrying current budget accounting and completion or blocked audit rules.
-_Avoid_: Nudge, reminder turn, auto-prompt
-
-**Scheduled Loop**:
-A session-scoped recurring or one-shot prompt scheduled via a 5-field local-time cron expression in the `loop` extension, firing only while the session is idle with no catch-up.
-_Avoid_: Cron daemon, background loop
-
-**Self-Paced Wakeup**:
-A single dynamic next-turn timer (`60`–`3600` seconds) scheduled by the model via `schedule_wakeup` inside a prompt-only `/loop`, cleared on cancellation, completion, or session restart.
-_Avoid_: Sleep timer, polling callback

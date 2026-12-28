@@ -2,7 +2,7 @@
 
 # 🧩 pi-extensions-collection
 
-**Battle-tested extensions for the [Pi coding agent](https://pi.dev) — one install, six upgrades.**
+**Battle-tested extensions for the [Pi coding agent](https://pi.dev) — one install, three extensions.**
 
 [![CI](https://github.com/ByteTrue/pi-extensions-collection/actions/workflows/ci.yml/badge.svg)](https://github.com/ByteTrue/pi-extensions-collection/actions/workflows/ci.yml)
 [![Pi](https://img.shields.io/badge/Pi-latest-blue)](https://pi.dev)
@@ -11,8 +11,8 @@
 
 </div>
 
-> Background tasks that wake the agent when they finish. Goals that survive
-> compaction. Loops that run on a schedule. Subagents you can steer mid-run.
+> Background tasks that wake the agent when they finish. A 120-second
+> foreground shell timeout. Subagents you can steer mid-run.
 > The pieces Pi leaves out, in one git package.
 
 Pi clones this repo, installs the dependencies each extension declares, and
@@ -21,9 +21,7 @@ there is no build step.
 
 ### Highlights
 
-- 🚀 **One command** installs all six extensions; `pi config` toggles each one
-- 🎯 **Aligned with the best**: `goal` follows Codex's lifecycle, `loop`
-  follows Claude Code's scheduler, `subagent` borrows opencode's roles
+- 🚀 **One command** installs all three extensions; `pi config` toggles each one
 - 🪟 **Windows + Ubuntu CI** against the latest Pi, with real extension loading
   verified before types and tests
 - 🔒 **No build step, no npm publishing** — what you read in the repo is what runs
@@ -56,6 +54,11 @@ also pick up the new code.
 > removes untracked files. Develop in a separate checkout and load the file you
 > are changing with `pi -e`.
 
+This release removes Ask, Goal and Loop. Finish active goals and cancel schedules
+before updating. Existing session records stay on disk, but goals and schedules
+will no longer run. Remove obsolete tool names from explicit role or CLI tool lists.
+Pin the previous revision (`5bab179`) if you still need those extensions.
+
 ### Turn an extension off
 
 `pi config` toggles individual extensions. The setting is a filter on the
@@ -71,9 +74,6 @@ file, tests, and README. Follow the links for the full reference.
 | --- | --- |
 | [`background-terminal`](./background-terminal/) | Pure-background command execution: `background_run` returns immediately, and the exit wakes the agent with a `<shell>` notice. No lifetime cap; tasks are killed at session exit. Built-in `bash`/`powershell` stay untouched |
 | [`bash-timeout`](./bash-timeout/) | Fixed, unconditional 120s timeout for the built-in `bash`/`powershell` tools — whatever `timeout` the model passes (including `0`, milliseconds, or huge guesses) is overwritten with 120; a `before_agent_start` section tells the model the kill is fixed and, when `background_run` is active, points longer commands there (two event hooks; registers no tools) |
-| [`ask-user`](./ask-user/) | `ask_user` tool for single- or multi-select decision questions, with an in-place checklist and back-navigation |
-| [`goal`](./goal/) | Codex-aligned **Session Goal**: one durable objective per session with a six-state lifecycle, token/wall-clock accounting, budget guards, and automatic continuation turns until completion is verified |
-| [`loop`](./loop/) | Claude Code-aligned **Scheduled Loop** and **Self-Paced Wakeup**: recurring or one-shot prompts on a 5-field local-time cron schedule, dispatched only while the session is idle, with no catch-up |
 | [`subagent`](./subagent/) | Isolated child sessions whose results arrive as new messages, with mid-run steering, live progress, budget guards, and the built-in `general` and `explore` roles |
 
 ## Development
@@ -90,7 +90,7 @@ npm test
 Try an extension straight from the checkout, without installing it:
 
 ```bash
-pi -e ./goal/goal.ts
+pi -e ./bash-timeout/bash-timeout.ts
 ```
 
 Run `npm install` first if you added a runtime dependency; Pi resolves it from

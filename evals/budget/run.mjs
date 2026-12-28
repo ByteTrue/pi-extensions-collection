@@ -1,6 +1,5 @@
 #!/usr/bin/env node
-// Measures the three active budget constants against real Pi runs instead of guesses:
-//   goal MAX_ROUNDS (50), goal MAX_STALLS (3), subagent's stall watchdog (10 min).
+// Measures event gaps in real Pi runs for the subagent stall watchdog.
 // Context/compaction metrics are still recorded for historical comparison with the removed
 // auto-compact 400k threshold (see docs/adr/0008-drop-auto-compact-extension.md).
 //

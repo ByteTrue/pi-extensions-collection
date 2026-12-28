@@ -775,9 +775,7 @@ export function createCompletionDeliveryHub(
         return hooks?.onAgentStart?.(event, ctx);
       });
 
-      // A goal loop keeps `agentBusy` true across continuations and only settles when the
-      // whole loop stops. Flush at each turn boundary so a finished task reaches the next
-      // continuation instead of waiting for the goal to end.
+      // Flush between turns so continued runs see completions before the agent settles.
       pi.on?.("turn_end", () => {
         flush();
       });
