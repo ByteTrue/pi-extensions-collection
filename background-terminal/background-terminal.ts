@@ -91,17 +91,13 @@ function registerBackgroundRunTool(pi: ExtensionAPI, taskManager: BackgroundMana
   pi.registerTool({
     name: "background_run",
     label: "Run Command in Background",
-    description: `Starts a shell command in the background and returns immediately with a task id; the command keeps running on its own. Use it for work that should run hands-off — builds, test suites, dev servers, watch mode. When you need the output to decide your next step, use bash instead. After it starts, continue with other work or end your turn: its exit — natural, failed, or killed — arrives as a new message that starts your next turn. That notification is how you wait. There is no lifetime cap: tasks run until they exit, background_kill stops them, or the session ends. The exit notice includes recent output. Read the log file only for missing details, not to wait for completion.`,
-    promptSnippet: `Start a command in the background; its exit arrives later as a new message. Use bash when you need the result now.`,
+    description: "Start a hands-off command such as a build, test suite, server or watcher. Returns a task ID and log path immediately. Read the log for details missing from the exit notice.",
+    promptSnippet: "Start a background command. Use bash for immediate results.",
     // Positive-first wording (decision 001): each line says what to do; the wait model is stated
     // explicitly because a bare "do not poll" left a vacuum the model filled with `sleep`.
     promptGuidelines: [
-      "Use background_run for work that should run hands-off — builds, test suites, dev servers, watch mode — anything you can leave running while you do other things",
-      "When you need a command's output to decide your next step, use bash — it blocks and returns the output",
-      "After background_run returns, the command is already running: continue with other work or end your turn. Its exit arrives as a new message that starts your next turn — that notification is how you wait. If nothing else is ready, end your turn instead of repeatedly checking background_status or reading the log",
-      "To wait on background work, reply with text and no tool call — that ends the turn. Text alongside a background_status call does not end the turn. Ending the turn does not end the task; the exit notice wakes you in a new turn",
-      "Background tasks have no lifetime cap; stop one with background_kill when it is no longer needed, and Pi kills every task when the session exits",
-      "For a long-running command you do not need to block on, use background_run instead of tying up bash",
+      "After background_run, continue other work. To wait, reply with text and no tool call. This ends your turn while the task keeps running. Its exit notice wakes you.",
+      "Background tasks run until they exit, background_kill stops them or the session ends.",
     ],
     parameters: Type.Object(
       {
@@ -145,7 +141,7 @@ function registerBackgroundRunTool(pi: ExtensionAPI, taskManager: BackgroundMana
               `status: running`,
               `Output file: ${task.outputPath}`,
               "No lifetime cap; it runs until it exits, background_kill stops it, or the session ends.",
-              "Its exit will arrive as a new message with recent output. Do not poll or sleep on it: continue with other work, or end your turn instead of rereading the log.",
+              "The exit notice includes recent output. Continue other work or end your turn.",
             ].join("\n"),
           },
         ],
@@ -203,8 +199,8 @@ function registerBackgroundStatusTool(pi: ExtensionAPI, taskManager: BackgroundM
     name: "background_status",
     label: "Background Task Status",
     description:
-      "Check a background task by id. Returns status, exit code, output-file path, line count, and recent output. Use once for a progress check. Unchanged running previews are abbreviated. To wait, reply with text and no tool call; the exit notice arrives automatically and wakes you in a new turn.",
-    promptSnippet: "Check one background task. End your turn to wait; do not poll.",
+      "Get status, exit code, log path, line count and recent output. Unchanged previews are abbreviated. To wait, reply with text and no tool call.",
+    promptSnippet: "Check a background task once for progress.",
     parameters: Type.Object(
       {
         id: Type.String({ minLength: 1, description: "Task id from background_run." }),
@@ -269,7 +265,7 @@ function registerBackgroundKillTool(pi: ExtensionAPI, taskManager: BackgroundMan
     name: "background_kill",
     label: "Stop Background Task",
     description:
-      "Stop a running background task by id. Pi terminates the process and waits up to five seconds for it to exit, so the call can block briefly; the result reports whether the stop was confirmed, and an unconfirmed stop is an error that leaves the task tracked. A task that already finished is reported as already done rather than stopped. Use it when a build, dev server or watch process is no longer wanted, and leave a task running when you still need its output, because the exit notice carries that output. The id comes from background_run or background_status.",
+      "Stop a task and wait up to five seconds for confirmation. An unconfirmed stop returns an error and keeps tracking the task. Finished tasks return their existing status.",
     promptSnippet: "Stop one background task.",
     parameters: Type.Object(
       {

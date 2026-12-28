@@ -61,9 +61,10 @@ describe("background_run tool", () => {
     const guidelines = (runTool.promptGuidelines ?? []).join("\n");
     expect(description).not.toMatch(/\btimeout\b|timed-out/i);
     expect(guidelines).not.toMatch(/\btimeout\b|renew a long-running/i);
-    expect(guidelines).toContain("reply with text and no tool call — that ends the turn");
-    expect(guidelines).toContain("Text alongside a background_status call does not end the turn");
-    expect(guidelines).toContain("Ending the turn does not end the task; the exit notice wakes you in a new turn");
+    expect(guidelines).toContain("reply with text and no tool call");
+    expect(guidelines).toContain("ends your turn");
+    expect(guidelines).toContain("keeps running");
+    expect(guidelines).toContain("wakes you");
   });
 
   it("returns a task id immediately and never blocks, even for a long command", { timeout: 10_000 }, async () => {
@@ -75,7 +76,8 @@ describe("background_run tool", () => {
     expect(text).toMatch(/Started in background: bg_[0-9a-f]+/);
     expect(text).toContain("status: running");
     expect(text).toContain("No lifetime cap");
-    expect(text).toContain("Do not poll or sleep on it");
+    expect(text).toContain("end your turn");
+    expect(text).toContain("recent output");
 
     const id = text.match(/bg_[0-9a-f]+/)?.[0];
     expect(runtime.manager.get(id!, SESSION)?.status).toBe("running");
