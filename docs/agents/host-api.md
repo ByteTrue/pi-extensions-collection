@@ -49,7 +49,7 @@ A child agent session (`subagent`, `PI_SUBAGENT_CHILD=1`) runs `pi --mode rpc`, 
 
 Hosts that do answer dialogs also run `--mode rpc`, so `ctx.mode` cannot tell a headless child from a live host, and the extension API has no mode or context at registration time.
 
-- Detect a child through the environment: `process.env.PI_SUBAGENT_CHILD === "1"`. A tool that must not run in a child returns before `pi.registerTool` (as subagent does), and an execute path that can still be reached answers with an error result instead of opening a dialog.
+- Detect a child through the environment: `process.env.PI_SUBAGENT_CHILD === "1"`. A tool that must not run in a child returns before `pi.registerTool` (ask-user and subagent do), and an execute path that can still be reached answers with an error result instead of opening a dialog.
 - Fire-and-forget UI methods (`notify`, `setStatus`, `setWidget`, `setTitle`, `set_editor_text`) are emitted as `extension_ui_request` events with an id as well; `ctx.ui.custom()` returns `undefined` in RPC.
 - A launcher that drives a child over RPC has to answer every `extension_ui_request` with `{"type":"extension_ui_response","id":<id>,"cancelled":true}`. `cancelled` settles `select` / `input` / `editor` with `undefined` and `confirm` with `false`, and Pi drops a response to an id it is not waiting on. `subagent` dismisses every request from its children (`dismissExtensionUiRequest` in `subagent/subagent.ts`).
 

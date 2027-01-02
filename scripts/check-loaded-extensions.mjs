@@ -27,6 +27,7 @@ try {
   const extensions = await load();
   assert.deepEqual(paths(extensions), expectedPaths);
   assert.deepEqual(names(extensions, "tools"), [
+    "ask_user",
     "background_kill", "background_run", "background_status",
     "subagent", "subagent_status", "subagent_steer", "subagent_stop",
   ]);

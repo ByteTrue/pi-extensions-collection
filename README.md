@@ -2,7 +2,7 @@
 
 # 🧩 pi-extensions-collection
 
-**Battle-tested extensions for the [Pi coding agent](https://pi.dev) — one install, three extensions.**
+**Battle-tested extensions for the [Pi coding agent](https://pi.dev) — one install, four extensions.**
 
 [![CI](https://github.com/ByteTrue/pi-extensions-collection/actions/workflows/ci.yml/badge.svg)](https://github.com/ByteTrue/pi-extensions-collection/actions/workflows/ci.yml)
 [![Pi](https://img.shields.io/badge/Pi-latest-blue)](https://pi.dev)
@@ -12,8 +12,8 @@
 </div>
 
 > Background tasks that wake the agent when they finish. A 120-second
-> foreground shell timeout. Subagents you can steer mid-run.
-> The pieces Pi leaves out, in one git package.
+> foreground shell timeout. Structured questions you answer with arrow keys.
+> Subagents you can steer mid-run. The pieces Pi leaves out, in one git package.
 
 Pi clones this repo, installs the dependencies each extension declares, and
 loads every entry in the root `pi` manifest. Nothing is published to npm, and
@@ -21,7 +21,7 @@ there is no build step.
 
 ### Highlights
 
-- 🚀 **One command** installs all three extensions; `pi config` toggles each one
+- 🚀 **One command** installs all four extensions; `pi config` toggles each one
 - 🪟 **Windows + Ubuntu CI** against the latest Pi, with real extension loading
   verified before types and tests
 - 🔒 **No build step, no npm publishing** — what you read in the repo is what runs
@@ -54,7 +54,7 @@ also pick up the new code.
 > removes untracked files. Develop in a separate checkout and load the file you
 > are changing with `pi -e`.
 
-This release removes Ask, Goal and Loop. Finish active goals and cancel schedules
+This release removes Goal and Loop. Finish active goals and cancel schedules
 before updating. Existing session records stay on disk, but goals and schedules
 will no longer run. Remove obsolete tool names from explicit role or CLI tool lists.
 Pin the previous revision (`5bab179`) if you still need those extensions.
@@ -72,6 +72,7 @@ file, tests, and README. Follow the links for the full reference.
 
 | Extension | What it does |
 | --- | --- |
+| [`ask-user`](./ask-user/) | `ask_user` tool for single- or multi-select decision questions, with an in-place checklist and back-navigation |
 | [`background-terminal`](./background-terminal/) | Pure-background command execution: `background_run` returns immediately, and the exit wakes the agent with a `<shell>` notice. No lifetime cap; tasks are killed at session exit. Built-in `bash`/`powershell` stay untouched |
 | [`bash-timeout`](./bash-timeout/) | Fixed, unconditional 120s timeout for the built-in `bash`/`powershell` tools — whatever `timeout` the model passes (including `0`, milliseconds, or huge guesses) is overwritten with 120; a `before_agent_start` section tells the model the kill is fixed and, when `background_run` is active, points longer commands there (two event hooks; registers no tools) |
 | [`subagent`](./subagent/) | Isolated child sessions whose results arrive as new messages, with mid-run steering, live progress, budget guards, and the built-in `general` and `explore` roles |

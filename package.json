@@ -5,12 +5,14 @@
   "description": "Extensions for Pi coding agent, installed as one git package. No npm publishing, no build step; dependencies are installed by Pi.",
   "type": "module",
   "workspaces": [
+    "ask-user",
     "background-terminal",
     "bash-timeout",
     "subagent"
   ],
   "pi": {
     "extensions": [
+      "./ask-user/ask-user.ts",
       "./background-terminal/background-terminal.ts",
       "./bash-timeout/bash-timeout.ts",
       "./subagent/subagent.ts"
