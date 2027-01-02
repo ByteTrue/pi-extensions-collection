@@ -7,10 +7,9 @@ pi-extensions-collection: Pi coding-agent extensions installed as one git packag
 - `npm test` — root gates (`scripts/*.test.mjs`, the manifest check, the `allowScripts` check and the package-load check), `typecheck`, plus every workspace's tests
 - `npm run typecheck` — TypeScript across all workspaces
 - `npm run hooks` — once per clone: points git at `.githooks` (`core.hooksPath`), so every later commit runs the root node tests and typecheck; CI runs the full matrix
-- Cross-repo RPC contract test (when modifying `background-terminal` or `subagent` host-facing events/commands): run `npm run test:byspace` (requires the sibling `../byspace` checkout; environment overrides are supported). On Windows, `npm run test:byspace` executes `%TEMP%\go-build*\pi.test.exe`, which local antivirus software (e.g., Huorong) may block with `Access is denied`.
 - Windows worktrees reusing `node_modules` via `mklink /J`: unlink the junction with `cmd /c rmdir "<wt>\node_modules"` before `git worktree remove` (never `Remove-Item -Recurse`).
 - Load-sensitive suite: subagent's tests spawn child Pi processes and git, so a spawn-heavy test file slows every file running beside it; read `subagent/vitest.config.ts` before adding one
-- Commit bodies name the repo-level checks that were run and their outcome (`npm run test:byspace`), so a reviewer reading only the diff and the log can see them
+- Commit bodies name the repo-level checks that were run and their outcome (`npm test`), so a reviewer reading only the diff and the log can see them
 - Budget eval: `node evals/budget/run.mjs` measures real Pi runs for the subagent stall watchdog and writes `docs/research/budget-eval.json`. It uses the local `pi` binary (`PI_BIN` overrides), costs tokens and is excluded from `npm test`.
 - Pi host API — reading its source, checking its behaviour, writing a `ctx.ui.custom` dialog, or fetching an RPC host's repo (pi-subagents, PASEO, BySpace) at a release ref: see `docs/agents/host-api.md`.
 
